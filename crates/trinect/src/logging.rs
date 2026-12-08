@@ -37,12 +37,19 @@ fn install(dir: &Path) {
             return;
         }
     };
+    // The panic hook writes to its own handle: a `RUST_LOG` that leaves out
+    // `trinect` would filter a `log::error!` away, and the default hook,
+    // which printed to standard error, is gone.
+    let panic_file = match file.try_clone() {
+        Ok(clone) => clone,
+        Err(error) => {
+            eprintln!("{}: {error}", dir.display());
+            return;
+        }
+    };
     let installed = env_logger::Builder::new()
         .parse_filters(&std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.into()))
-        .format(|out, record| {
-            let time = chrono::Local::now().format("%F %T%.3f");
-            writeln!(out, "{time} {:<5} {} {}", record.level(), record.target(), record.args())
-        })
+        .format(|out, record| write_record(out, record.level(), record.target(), record.args()))
         .target(env_logger::Target::Pipe(Box::new(FileAndStderr(file))))
         .try_init();
     if installed.is_err() {
@@ -50,10 +57,28 @@ fn install(dir: &Path) {
     }
     // Replaces the default hook: the record reaches standard error too, so
     // the message is not printed twice.
-    std::panic::set_hook(Box::new(|info| {
-        log::error!("{info}\n{}", Backtrace::force_capture());
+    std::panic::set_hook(Box::new(move |info| {
+        let mut record = Vec::new();
+        let backtrace = Backtrace::force_capture();
+        let _ = write_record(
+            &mut record,
+            log::Level::Error,
+            module_path!(),
+            &format_args!("{info}\n{backtrace}"),
+        );
+        let _ = FileAndStderr(&panic_file).write(&record);
     }));
     log::info!("trinect {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+}
+
+fn write_record(
+    out: &mut impl Write,
+    level: log::Level,
+    target: &str,
+    args: &std::fmt::Arguments,
+) -> io::Result<()> {
+    let time = chrono::Local::now().format("%F %T%.3f");
+    writeln!(out, "{time} {level:<5} {target} {args}")
 }
 
 /// Moves the earlier runs one place down and opens the file of this run.
@@ -77,9 +102,9 @@ fn open(dir: &Path) -> io::Result<File> {
 /// Each record goes whole to the file, unbuffered so a crash loses
 /// nothing, and to standard error for a run from a terminal. A release
 /// build on Windows has no standard error, so its failures are ignored.
-struct FileAndStderr(File);
+struct FileAndStderr<F>(F);
 
-impl Write for FileAndStderr {
+impl<F: Write> Write for FileAndStderr<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.write_all(bytes)?;
         let _ = io::stderr().write_all(bytes);
@@ -121,24 +146,42 @@ mod tests {
 
     /// The logger and the panic hook are global, so the panic happens in a
     /// child process that runs only `panicking_child`.
-    #[test]
-    fn a_panic_is_written_to_the_log() {
-        let dir = temp_dir("panic");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+    fn panic_in_child(name: &str, rust_log: Option<&str>) -> String {
+        let dir = temp_dir(name);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", "logging::tests::panicking_child", "--nocapture", "--test-threads=1"])
             .env(PANIC_DIR, &dir)
             .env_remove("RUST_LOG")
             .stderr(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success());
+            .stdout(std::process::Stdio::null());
+        if let Some(rust_log) = rust_log {
+            child.env("RUST_LOG", rust_log);
+        }
+        assert!(!child.status().unwrap().success());
         let log = fs::read_to_string(dir.join("trinect.log")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        log
+    }
+
+    #[test]
+    fn a_panic_is_written_to_the_log() {
+        let log = panic_in_child("panic", None);
         assert!(log.contains("INFO  trinect::logging trinect"), "{log}");
         assert!(log.contains("ERROR trinect::logging"), "{log}");
         assert!(log.contains("the window thread fell over"), "{log}");
         assert!(log.contains("panicking_child"), "the backtrace names the function: {log}");
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The panic does not go through the filter of `RUST_LOG`.
+    #[test]
+    fn a_panic_is_written_with_a_filter_that_leaves_trinect_out() {
+        for rust_log in ["off", "russh=debug"] {
+            let log = panic_in_child(&format!("panic-{rust_log}"), Some(rust_log));
+            assert!(!log.contains("INFO"), "{rust_log}: {log}");
+            assert!(log.contains("ERROR trinect::logging"), "{rust_log}: {log}");
+            assert!(log.contains("the window thread fell over"), "{rust_log}: {log}");
+        }
     }
 
     #[test]
