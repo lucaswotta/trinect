@@ -280,14 +280,26 @@ impl Sftp {
                 self.session.write(target.as_str(), contents).await?;
                 Ok(false)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // Fails as well when the link is gone; the file left then
+                // can be read by the user only.
+                let _ = self.session.remove_file(temp.as_str()).await;
+                Err(error)
+            }
         }
     }
 
     /// Writes `contents` to `temp` with the owner and permissions of
     /// `original`.
     async fn write_beside(&self, temp: &str, contents: &[u8], original: Option<&Entry>) -> Result<(), Error> {
-        let mut file = self.open_write(temp, 0).await?;
+        // Until the original's mode is applied, the contents of a file
+        // others cannot read are readable by the user only. A temporary
+        // file left by an interrupted save would keep its own mode, so it
+        // is removed and created anew.
+        let _ = self.session.remove_file(temp).await;
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        let attributes = FileAttributes { permissions: original.map(|_| 0o600), ..FileAttributes::empty() };
+        let mut file = self.session.open_with_flags_and_attributes(temp, flags, attributes).await?;
         file.write_all(contents).await?;
         // Waits for the server to confirm every write.
         file.shutdown().await?;
