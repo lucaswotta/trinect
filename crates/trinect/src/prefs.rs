@@ -59,6 +59,11 @@ pub struct Preferences {
     /// connection id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_layouts: BTreeMap<String, PinnedLayout>,
+    /// The widths and heights a session of each connection had when it
+    /// closed, by connection id, after a divider was moved; the next
+    /// session of it opens with them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_layouts: BTreeMap<String, Layout>,
 }
 
 /// The columns a connection opens with when its layout is pinned.
@@ -146,6 +151,7 @@ impl Default for Preferences {
             layout: Layout::default(),
             ui_scale: 100,
             pinned_layouts: BTreeMap::new(),
+            column_layouts: BTreeMap::new(),
         }
     }
 }
@@ -480,6 +486,10 @@ mod tests {
             pinned_layouts: BTreeMap::from([(
                 "web301".into(),
                 PinnedLayout { minimized: [true, false, false], layout: Layout::default() },
+            )]),
+            column_layouts: BTreeMap::from([(
+                "db117".into(),
+                Layout { ssh_width: 900.0, ..Layout::default() },
             )]),
         };
         let text = toml::to_string_pretty(&prefs).unwrap();

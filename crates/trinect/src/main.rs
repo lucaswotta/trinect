@@ -51,7 +51,7 @@ mod vault;
 mod vnc_view;
 mod wall;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -968,7 +968,8 @@ impl Trinect {
         };
         let spawn = self.connect_task(ctx, target);
         if let Some(tab) = self.sessions.get_mut(id) {
-            tab.state = TabState::Connecting(spawn(id));
+            let state = std::mem::replace(&mut tab.state, TabState::Connecting(spawn(id)));
+            remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &state);
         }
     }
 
@@ -980,6 +981,8 @@ impl Trinect {
         if let TabState::Connecting(task) = &state {
             task.abort();
         }
+        // A session that drops before its tab closes keeps its columns too.
+        remember_layout(&mut self.prefs.column_layouts, connection.as_deref(), &state);
         self.keep_snapshot(&name, connection.as_deref(), &state);
     }
 
@@ -1271,7 +1274,12 @@ impl Trinect {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
                     let mut session = session;
-                    session.columns.defaults = self.prefs.layout;
+                    session.columns.defaults = tab
+                        .connection
+                        .as_ref()
+                        .and_then(|id| self.prefs.column_layouts.get(id))
+                        .copied()
+                        .unwrap_or(self.prefs.layout);
                     let saved = tab.connection.as_ref().and_then(|id| self.catalog.get(id));
                     if let (Some(connection), Some((_, view))) = (saved, session.vnc.as_mut()) {
                         view.view_only = self.catalog.opens_view_only(connection);
@@ -1410,6 +1418,7 @@ impl Trinect {
     fn close_tab(&mut self, id: TabId) {
         let Some(tab) = self.sessions.close(id) else { return };
         self.keep_snapshot(&tab.name, tab.connection.as_deref(), &tab.state);
+        remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &tab.state);
         match tab.state {
             TabState::Connecting(task) => task.abort(),
             TabState::Failed(_) => {}
@@ -3061,9 +3070,10 @@ impl Trinect {
         info.push((t!("session-info-tags"), tags.join(" ")));
         info.retain(|(_, value)| !value.is_empty());
         let pinned = self.prefs.pinned_layouts.contains_key(&connection.id);
-        let custom = columns.is_some_and(|columns| {
-            columns.widths != [0.0; 3] || columns.heights != [0.0; 3] || columns.maximized.is_some()
-        });
+        let custom = self.prefs.column_layouts.contains_key(&connection.id)
+            || columns.is_some_and(|columns| {
+                columns.widths != [0.0; 3] || columns.heights != [0.0; 3] || columns.maximized.is_some()
+            });
         HeadMeta { group: Some(group), info, notes: connection.notes.clone(), pinned, custom }
     }
 
@@ -3075,16 +3085,10 @@ impl Trinect {
         let now = Instant::now();
         match ask {
             LayoutAsk::UseAsDefault => {
-                let widths = stored_or(columns.widths, columns.defaults.widths());
-                let heights = stored_or(columns.heights, columns.defaults.heights());
-                self.prefs.layout = prefs::Layout {
-                    sftp_width: widths[0],
-                    ssh_width: widths[2],
-                    sftp_height: heights[0],
-                    ssh_height: heights[2],
-                };
-                let text =
-                    t!("session-layout-default-done", sftp = widths[0].round(), ssh = widths[2].round());
+                let layout = column_layout(columns);
+                self.prefs.layout = layout;
+                let (sftp, ssh) = (layout.sftp_width.round(), layout.ssh_width.round());
+                let text = t!("session-layout-default-done", sftp = sftp, ssh = ssh);
                 self.notices.push(NoticeKind::Ok, text, None, now);
             }
             LayoutAsk::Pin => {
@@ -3109,6 +3113,7 @@ impl Trinect {
             LayoutAsk::Reset => {
                 if let Some(connection) = &tab.connection {
                     self.prefs.pinned_layouts.remove(connection);
+                    self.prefs.column_layouts.remove(connection);
                 }
                 let services = session.services;
                 let columns = &mut session.columns;
@@ -3507,6 +3512,11 @@ impl eframe::App for Trinect {
                 eprintln!("{error}");
             }
         }
+        // Quitting closes the sessions too.
+        for (_, tab) in self.sessions.iter() {
+            remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &tab.state);
+        }
+        self.save_prefs_if_changed();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -3780,16 +3790,37 @@ fn quick_connection(session: &OpenSession) -> Connection {
 
 /// The columns of a session as a connection keeps them when pinned.
 fn pinned_layout(columns: &Columns) -> prefs::PinnedLayout {
-    let widths = stored_or(columns.widths, columns.defaults.widths());
-    let heights = stored_or(columns.heights, columns.defaults.heights());
     prefs::PinnedLayout {
         minimized: [columns.sftp, columns.vnc, columns.ssh],
-        layout: prefs::Layout {
-            sftp_width: widths[0],
-            ssh_width: widths[2],
-            sftp_height: heights[0],
-            ssh_height: heights[2],
-        },
+        layout: column_layout(columns),
+    }
+}
+
+/// The widths and heights the columns have, a divider not moved at its
+/// default.
+fn column_layout(columns: &Columns) -> prefs::Layout {
+    let widths = stored_or(columns.widths, columns.defaults.widths());
+    let heights = stored_or(columns.heights, columns.defaults.heights());
+    prefs::Layout {
+        sftp_width: widths[0],
+        ssh_width: widths[2],
+        sftp_height: heights[0],
+        ssh_height: heights[2],
+    }
+}
+
+/// Keeps the columns of a closing session for the next one of its
+/// connection, once a divider was moved: a terminal-only server and a
+/// screen that matters each keep their own widths.
+fn remember_layout(
+    layouts: &mut BTreeMap<String, prefs::Layout>,
+    connection: Option<&str>,
+    state: &TabState,
+) {
+    let (Some(id), TabState::Open(session)) = (connection, state) else { return };
+    let columns = &session.columns;
+    if columns.widths != [0.0; 3] || columns.heights != [0.0; 3] {
+        layouts.insert(id.to_owned(), column_layout(columns));
     }
 }
 
@@ -6005,12 +6036,23 @@ mod tests {
     /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
     /// the screen; nothing is connected.
     fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+        let session = test_session(app, vnc, terminal);
+        app.sessions.open_with(|_| Tab {
+            name: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            connection: None,
+            form: None,
+            state: TabState::Open(Box::new(session)),
+        })
+    }
+
+    fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
         let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
         let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
         let terminal = terminal.then(|| {
             TerminalColumn::new(Arc::clone(&link), app.runtime.handle().clone(), "127.0.0.1".into())
         });
-        let session = OpenSession {
+        OpenSession {
             name: "127.0.0.1".into(),
             address: "ops@127.0.0.1:22".into(),
             services: Services { sftp: false, vnc, ssh: terminal.is_some() },
@@ -6025,14 +6067,58 @@ mod tests {
             vnc_route: vnc.then_some((true, 5900, 22)),
             vnc_failed: None,
             ssh_failed: None,
+        }
+    }
+
+    #[test]
+    fn a_connection_opens_with_the_columns_its_last_session_closed_with() {
+        let runtime = Runtime::new().unwrap();
+        let task = runtime.spawn(async {});
+        let mut app = Trinect::new(runtime, None);
+        let tab = open_session_tab(&mut app, false, true);
+        let untouched = open_session_tab(&mut app, false, true);
+        for id in [tab, untouched] {
+            app.sessions.get_mut(id).unwrap().connection = Some(format!("db{}", id == tab));
+        }
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
         };
-        app.sessions.open_with(|_| Tab {
-            name: "127.0.0.1".into(),
+        session.columns.widths[2] = 900.0;
+        app.close_tab(tab);
+        app.close_tab(untouched);
+        let kept = app.prefs.column_layouts.get("dbtrue").copied().unwrap();
+        assert_eq!(kept, prefs::Layout { ssh_width: 900.0, ..app.prefs.layout });
+        assert!(!app.prefs.column_layouts.contains_key("dbfalse"), "no divider moved");
+
+        let again = app.sessions.open_with(|_| Tab {
+            name: "db".into(),
             host: "127.0.0.1".into(),
-            connection: None,
+            connection: Some("dbtrue".into()),
             form: None,
-            state: TabState::Open(Box::new(session)),
-        })
+            state: TabState::Connecting(task),
+        });
+        let session = test_session(&app, false, true);
+        app.tx.send(Message::Connected(again, Box::new(session))).unwrap();
+        app.handle_messages(&egui::Context::default());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(again) else {
+            panic!("the session opened")
+        };
+        assert_eq!(session.columns.defaults, kept);
+    }
+
+    #[test]
+    fn a_session_that_drops_before_its_tab_closes_keeps_its_columns() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let tab = open_session_tab(&mut app, false, true);
+        app.sessions.get_mut(tab).unwrap().connection = Some("db117".into());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
+        session.columns.widths[2] = 700.0;
+        app.fail(tab, failure::Stage::Lost, "closed".into());
+        app.close_tab(tab);
+        let kept = app.prefs.column_layouts.get("db117").map(|layout| layout.ssh_width);
+        assert_eq!(kept, Some(700.0));
     }
 
     #[test]
