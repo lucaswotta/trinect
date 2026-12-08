@@ -16,7 +16,7 @@ vnc-error-no-security = o servidor não oferece nenhuma autenticação que o { -
 vnc-error-password-required = o servidor pede senha. Salve a senha VNC em Editar > VNC
 vnc-error-auth-failed = senha VNC recusada
 vnc-error-auth-failed-reason = o servidor recusou o login: { $reason }
-vnc-error-credential-too-long = o usuário ou a senha VNC passa de 255 bytes, o limite do RSA-AES
+vnc-error-credential-too-long = o usuário ou a senha VNC é longo demais para o tipo de segurança do servidor: o RSA-AES aceita até 255 bytes em cada um, o MS-Logon II até 255 bytes de usuário e 63 de senha
 vnc-error-tls = falha no TLS: { $detail }
 vnc-error-ca-required = o servidor só aceita VeNCrypt com certificado X509. Preencha o certificado da CA em Editar > VNC
 vnc-error-invalid-ca = o certificado da CA definido em Editar > VNC não pôde ser lido: { $detail }
@@ -27,6 +27,7 @@ vnc-error-timeout = o servidor VNC parou de responder
 vnc-error-protocol = o servidor VNC mandou dados fora do protocolo ({ $detail })
 vnc-error-rsa-aes-withdrawn = o servidor, cuja chave RSA-AES está salva, deixou de oferecer RSA-AES (ofereceu os tipos { $types }); pode haver alguém respondendo no lugar dele, e nenhuma senha foi enviada. Se a troca no servidor foi intencional, remova a chave em Configurações > Chaves de host salvas
 vnc-error-encryption-withdrawn = ao reconectar, o servidor deixou de oferecer a segurança cifrada com que a sessão abriu; pode haver alguém respondendo no lugar dele. A sessão foi encerrada sem mandar a senha
+vnc-error-ms-logon-without-tunnel = o servidor só oferece MS-Logon II, cuja troca de chaves deixa qualquer um no caminho ler a conta do Windows. Conecte por um túnel SSH para usá-lo; nada foi enviado
 # wall
 wall-batch = Abrir no mural
 wall-batch-hint = Acompanhar as telas ao vivo, até { $max }

@@ -76,6 +76,7 @@ pub fn vnc_error(error: &trinect_rfb::Error) -> String {
         Error::UntrustedServerKey(_) => t!("vnc-server-key-untrusted"),
         Error::RsaAesWithdrawn(offered) => t!("vnc-error-rsa-aes-withdrawn", types = security_types(offered)),
         Error::EncryptionWithdrawn(_) => t!("vnc-error-encryption-withdrawn"),
+        Error::MsLogonWithoutPrivateLink => t!("vnc-error-ms-logon-without-tunnel"),
     }
 }
 
@@ -345,6 +346,7 @@ mod tests {
             Error::Protocol("x".into()),
             Error::RsaAesWithdrawn(vec![2]),
             Error::EncryptionWithdrawn(vec![2]),
+            Error::MsLogonWithoutPrivateLink,
         ];
         for error in errors {
             let text = vnc_error(&error);

@@ -24,8 +24,11 @@ pub fn vnc_auth_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
 /// which carries a Windows account: an 8-byte Diffie-Hellman exchange
 /// whose shared secret is the DES key, and IV, that encrypts the user name
 /// (256 bytes) and the password (64 bytes) in CBC mode. Both fields end in
-/// a NUL and the rest is random. The 64-bit exchange only keeps the
-/// password from a passive listener; the session itself is not encrypted.
+/// a NUL and the rest is random. A 64-bit discrete logarithm is solved in
+/// seconds and the server picks the parameters, so anyone who sees or
+/// answers the exchange reads the account: it is only safe over a private
+/// link. A value that does not fit with its NUL is refused rather than cut,
+/// which the server would report as a wrong password.
 ///
 /// `generator`, `modulus` and `server_public` are the server's three
 /// big-endian values; `private` is the client's secret exponent.
@@ -37,20 +40,22 @@ pub fn ms_logon_ii_response(
     username: &str,
     password: &str,
     fill: &mut dyn FnMut(&mut [u8]),
-) -> Vec<u8> {
+) -> Result<Vec<u8>, crate::Error> {
+    if username.len() >= 256 || password.len() >= 64 {
+        return Err(crate::Error::CredentialTooLong);
+    }
     let public = pow_mod(generator, private, modulus);
     let secret = pow_mod(server_public, private, modulus).to_be_bytes();
     let mut response = public.to_be_bytes().to_vec();
     for (value, size) in [(username, 256), (password, 64)] {
         let mut field = vec![0u8; size];
         fill(&mut field);
-        let bytes = &value.as_bytes()[..value.len().min(size - 1)];
-        field[..bytes.len()].copy_from_slice(bytes);
-        field[bytes.len()] = 0;
+        field[..value.len()].copy_from_slice(value.as_bytes());
+        field[value.len()] = 0;
         des_cbc_encrypt(&secret, &mut field);
         response.extend_from_slice(&field);
     }
-    response
+    Ok(response)
 }
 
 /// `base` to the `exponent` modulo `modulus`, which must not be zero.

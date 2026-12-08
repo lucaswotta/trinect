@@ -63,8 +63,8 @@ pub enum Error {
     #[error("authentication failed: {}", if .0.is_empty() { "wrong password" } else { .0.as_str() })]
     AuthFailed(String),
     /// RSA-AES carries the user name and the password in at most 255 bytes
-    /// each.
-    #[error("the user name or the password is longer than 255 bytes")]
+    /// each; MS-Logon II in 255 and 63.
+    #[error("the user name or the password is longer than the security type carries")]
     CredentialTooLong,
     #[error("TLS: {0}")]
     Tls(String),
@@ -111,6 +111,11 @@ pub enum Error {
     /// sent.
     #[error("on reconnecting the server no longer offers encrypted security (offered {0:?})")]
     EncryptionWithdrawn(Vec<u32>),
+    /// The server offers only MS-Logon II and `Config::private_link` is
+    /// not set; the account was not sent, since anyone who sees or answers
+    /// the 64-bit exchange reads it.
+    #[error("server only offers MS-Logon II, which exposes the account outside a private link")]
+    MsLogonWithoutPrivateLink,
 }
 
 impl Error {
@@ -184,6 +189,11 @@ pub struct Config {
     /// already trusted: it has shown it speaks RSA-AES, so an answer with
     /// only weaker types is refused before any credential goes out.
     pub require_rsa_aes: bool,
+    /// The stream runs over a link already private, such as an SSH tunnel.
+    /// Only then is MS-Logon II used: its 64-bit Diffie-Hellman, with
+    /// parameters the server picks, hands the account to anyone in the
+    /// path.
+    pub private_link: bool,
 }
 
 /// Link supervision and backoff. The wait before an attempt starts at
@@ -632,7 +642,7 @@ async fn authenticate(
         let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind)).find(usable) else {
             let offered = offered.iter().copied().map(u32::from).collect();
             return Err(match preference(config).iter().any(usable) {
-                true => refusal(offered, config),
+                true => refusal(offered, config, encrypted_only),
                 false => Error::NoSupportedSecurity(offered),
             });
         };
@@ -640,7 +650,7 @@ async fn authenticate(
         chosen
     };
     if !allowed(security) {
-        return Err(refusal(vec![u32::from(security)], config));
+        return Err(refusal(vec![u32::from(security)], config, encrypted_only));
     }
 
     match security {
@@ -680,8 +690,11 @@ async fn authenticate(
 /// Whether the client may authenticate with `kind`, a type it supports.
 /// With `encrypted_only`, only the types that can encrypt with a checked
 /// identity pass: RSA-AES with a key check and VeNCrypt with a CA, which
-/// then uses only its X509 subtypes.
+/// then uses only its X509 subtypes. MS-Logon II needs a private link.
 fn allowed(kind: u8, config: &Config, encrypted_only: bool) -> bool {
+    if kind == SECURITY_MS_LOGON_II && !config.private_link {
+        return false;
+    }
     let rsa_aes = matches!(kind, RA2 | RA2NE | RA2_256 | RA2NE_256);
     let encrypts = match kind {
         RA2 | RA2_256 => config.server_key_check.is_some(),
@@ -692,12 +705,14 @@ fn allowed(kind: u8, config: &Config, encrypted_only: bool) -> bool {
 }
 
 /// Why the server's supported types were all turned down by `allowed`.
-fn refusal(offered: Vec<u32>, config: &Config) -> Error {
+fn refusal(offered: Vec<u32>, config: &Config, encrypted_only: bool) -> Error {
     let rsa_aes = offered.iter().any(|&kind| matches!(kind, 5 | 6 | 129 | 130));
     if config.require_rsa_aes && !rsa_aes {
         Error::RsaAesWithdrawn(offered)
-    } else {
+    } else if encrypted_only {
         Error::EncryptionWithdrawn(offered)
+    } else {
+        Error::MsLogonWithoutPrivateLink
     }
 }
 
@@ -762,7 +777,7 @@ async fn ms_logon_ii<S: AsyncRead + AsyncWrite + Unpin>(
         let mut rng = rand::rng();
         let private = rng.random::<u64>();
         let mut fill = |field: &mut [u8]| rng.fill(field);
-        ms_logon_ii_response(generator, modulus, server_public, private, username, password, &mut fill)
+        ms_logon_ii_response(generator, modulus, server_public, private, username, password, &mut fill)?
     };
     stream.write_all(&response).await?;
     Ok(())

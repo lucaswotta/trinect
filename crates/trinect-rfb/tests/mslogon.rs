@@ -82,6 +82,7 @@ async fn ms_logon_ii_sends_the_windows_account_encrypted() {
     let config = Config {
         username: Some("DOMINIO\\ana".into()),
         password: Some("segredo".into()),
+        private_link: true,
         ..Config::default()
     };
     let session = connect(client_io, config, |_| {}).await.unwrap();
@@ -102,7 +103,7 @@ async fn ms_logon_ii_without_a_user_name_fails_clearly() {
         server.write_all(&[1u8; 24]).await.unwrap();
         let _ = server.read_to_end(&mut Vec::new()).await;
     });
-    let config = Config { password: Some("segredo".into()), ..Config::default() };
+    let config = Config { password: Some("segredo".into()), private_link: true, ..Config::default() };
     let result = connect(client_io, config, |_| {}).await;
     assert!(matches!(result, Err(Error::UsernameRequired)), "{:?}", result.err());
 }
@@ -119,7 +120,69 @@ async fn ms_logon_ii_with_a_zero_modulus_is_a_protocol_error() {
         server.write_all(&[0u8; 24]).await.unwrap();
         let _ = server.read_to_end(&mut Vec::new()).await;
     });
-    let config = Config { username: Some("ana".into()), password: Some("x".into()), ..Config::default() };
+    let config = Config {
+        username: Some("ana".into()),
+        password: Some("x".into()),
+        private_link: true,
+        ..Config::default()
+    };
     let result = connect(client_io, config, |_| {}).await;
     assert!(matches!(result, Err(Error::Protocol(_))), "{:?}", result.err());
+}
+
+/// Anyone in the path can answer with only type 113, pick the parameters
+/// and read the account; outside a private link the client must not even
+/// choose the type.
+#[tokio::test]
+async fn ms_logon_ii_outside_a_private_link_sends_nothing() {
+    for minor in [b"RFB 003.003\n", b"RFB 003.008\n"] {
+        let (client_io, mut server) = duplex(4096);
+        let server = tokio::spawn(async move {
+            server.write_all(minor).await.unwrap();
+            read_n(&mut server, 12).await;
+            match minor[10] {
+                b'3' => server.write_all(&113u32.to_be_bytes()).await.unwrap(),
+                _ => server.write_all(&[1, 113]).await.unwrap(),
+            }
+            let mut sent = Vec::new();
+            let _ = server.read_to_end(&mut sent).await;
+            sent
+        });
+        let config = Config {
+            username: Some("ana".into()),
+            password: Some("segredo".into()),
+            ..Config::default()
+        };
+        let result = connect(client_io, config, |_| {}).await;
+        assert!(matches!(result, Err(Error::MsLogonWithoutPrivateLink)), "{:?}", result.err());
+        assert_eq!(server.await.unwrap(), b"", "the client wrote after the type list");
+    }
+}
+
+/// A Windows password over 63 bytes used to be cut before encryption and
+/// came back as a wrong password.
+#[tokio::test]
+async fn ms_logon_ii_refuses_a_password_it_cannot_carry() {
+    let (client_io, mut server) = duplex(4096);
+    let server = tokio::spawn(async move {
+        server.write_all(b"RFB 003.008\n").await.unwrap();
+        read_n(&mut server, 12).await;
+        server.write_all(&[1, 113]).await.unwrap();
+        read_n(&mut server, 1).await;
+        for value in [GENERATOR, MODULUS, 7] {
+            server.write_all(&value.to_be_bytes()).await.unwrap();
+        }
+        let mut sent = Vec::new();
+        let _ = server.read_to_end(&mut sent).await;
+        sent
+    });
+    let config = Config {
+        username: Some("ana".into()),
+        password: Some("x".repeat(64)),
+        private_link: true,
+        ..Config::default()
+    };
+    let result = connect(client_io, config, |_| {}).await;
+    assert!(matches!(result, Err(Error::CredentialTooLong)), "{:?}", result.err());
+    assert_eq!(server.await.unwrap(), b"");
 }

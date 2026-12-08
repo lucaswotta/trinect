@@ -16,7 +16,7 @@ vnc-error-no-security = the server offers no authentication { -app-name } suppor
 vnc-error-password-required = the server asks for a password. Save the VNC password under Edit > VNC
 vnc-error-auth-failed = VNC password refused
 vnc-error-auth-failed-reason = the server refused the login: { $reason }
-vnc-error-credential-too-long = the VNC user name or password is longer than 255 bytes, the limit of RSA-AES
+vnc-error-credential-too-long = the VNC user name or password is too long for the server's security type: RSA-AES takes up to 255 bytes each, MS-Logon II up to 255 bytes of user name and 63 of password
 vnc-error-tls = TLS failure: { $detail }
 vnc-error-ca-required = the server only accepts VeNCrypt with an X509 certificate. Fill in the CA certificate under Edit > VNC
 vnc-error-invalid-ca = the CA certificate set under Edit > VNC could not be read: { $detail }
@@ -27,6 +27,7 @@ vnc-error-timeout = the VNC server stopped responding
 vnc-error-protocol = the VNC server sent data outside the protocol ({ $detail })
 vnc-error-rsa-aes-withdrawn = the server, whose RSA-AES key is saved, no longer offers RSA-AES (it offered types { $types }); someone may be answering in its place, and no password was sent. If the change on the server was intended, remove its key under Settings > Saved host keys
 vnc-error-encryption-withdrawn = on reconnecting, the server no longer offered the encrypted security the session opened with; someone may be answering in its place. The session was closed without sending the password
+vnc-error-ms-logon-without-tunnel = the server only offers MS-Logon II, whose key exchange lets anyone in the path read the Windows account. Connect through an SSH tunnel to use it; nothing was sent
 # wall
 wall-batch = Open in the wall
 wall-batch-hint = Watch the screens live, up to { $max }

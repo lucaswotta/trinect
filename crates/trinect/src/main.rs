@@ -5561,6 +5561,7 @@ pub(crate) async fn open_vnc(
         tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
         require_rsa_aes: trust.rsa_aes_known(&host, vnc_port),
+        private_link: link.is_some(),
         ..Config::default()
     };
     let described = match link {
