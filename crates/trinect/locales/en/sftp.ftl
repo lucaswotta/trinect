@@ -7,6 +7,7 @@ sftp-conflict-keep-server-hint = Stops re-sending this file
 sftp-open-remote-failed = Could not open { $remote }: { $error }
 sftp-read-failed = Could not read { $path }: { $error }
 sftp-open-local-failed = Could not open { $path }: { $error }
+sftp-create-local-failed = { $path } was not created: { $error }
 sftp-edit-in-place = { $remote } was rewritten in place: the server did not allow replacing it at once, and a dropped link during the upload leaves the file incomplete.
 sftp-invalid-file-name = invalid file name
 sftp-no-text-editor = no default text editor (text/plain) was found

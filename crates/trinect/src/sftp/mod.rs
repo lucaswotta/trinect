@@ -690,13 +690,29 @@ impl SftpColumn {
             self.error = Some(t!("sftp-unsafe-names", names = entry.path.as_str()));
         }
         let Some(name) = name else { return };
-        let target = unique_local(dir, &name);
+        // A download still to finish owns its path though nothing is on
+        // the disk yet; `rename` at its end would replace the other file.
+        let queued: Vec<PathBuf> = self
+            .transfers
+            .jobs()
+            .into_iter()
+            .filter(|job| job.request.direction == Direction::Download && job.state != JobState::Done)
+            .map(|job| job.request.local)
+            .collect();
+        let target = unique_local(dir, &name, &queued);
         if entry.kind != EntryKind::Dir {
             self.transfers.push(Request {
                 direction: Direction::Download,
                 local: target,
                 remote: entry.path,
             });
+            return;
+        }
+        // Made before the listing, which runs apart: a second folder of the
+        // same name downloaded meanwhile then finds it taken.
+        if let Err(error) = std::fs::create_dir_all(&target) {
+            let path = target.display().to_string();
+            self.error = Some(t!("sftp-create-local-failed", path = path.as_str(), error = error.to_string()));
             return;
         }
         let path = entry.path.clone();
@@ -2223,13 +2239,14 @@ fn local_name(name: &str, windows: bool) -> Option<String> {
     }
 }
 
-/// `dir/name`, or `dir/name (2).ext` and so on when it exists. A name whose
-/// `.part` exists is taken too: the download would overwrite that file.
-fn unique_local(dir: &Path, name: &str) -> PathBuf {
+/// `dir/name`, or `dir/name (2).ext` and so on when it exists or is in
+/// `queued`. A name whose `.part` exists is taken too: the download would
+/// overwrite that file.
+fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
     let free = |path: &PathBuf| {
         let mut part = path.as_os_str().to_owned();
         part.push(transfer::PART_SUFFIX);
-        !path.exists() && !Path::new(&part).exists()
+        !path.exists() && !Path::new(&part).exists() && !queued.contains(path)
     };
     let first = dir.join(name);
     if free(&first) {
@@ -2363,15 +2380,17 @@ mod tests {
     fn local_names_do_not_overwrite_existing_files() {
         let dir = std::env::temp_dir().join(format!("trinect-unique-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unique_local(&dir, "a.txt"), dir.join("a.txt"));
+        assert_eq!(unique_local(&dir, "a.txt", &[]), dir.join("a.txt"));
         std::fs::write(dir.join("a.txt"), "").unwrap();
         std::fs::write(dir.join("a (2).txt"), "").unwrap();
-        assert_eq!(unique_local(&dir, "a.txt"), dir.join("a (3).txt"));
+        assert_eq!(unique_local(&dir, "a.txt", &[]), dir.join("a (3).txt"));
         std::fs::write(dir.join(".bashrc"), "").unwrap();
-        assert_eq!(unique_local(&dir, ".bashrc"), dir.join(".bashrc (2)"));
+        assert_eq!(unique_local(&dir, ".bashrc", &[]), dir.join(".bashrc (2)"));
         // The download writes `<name>.part`, which may be a file of the user.
         std::fs::write(dir.join("app.log.part"), "").unwrap();
-        assert_eq!(unique_local(&dir, "app.log"), dir.join("app (2).log"));
+        assert_eq!(unique_local(&dir, "app.log", &[]), dir.join("app (2).log"));
+        // Another download of the same name, still in the queue.
+        assert_eq!(unique_local(&dir, "b.log", &[dir.join("b.log")]), dir.join("b (2).log"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

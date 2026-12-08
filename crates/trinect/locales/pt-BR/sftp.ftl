@@ -7,6 +7,7 @@ sftp-conflict-keep-server-hint = Para de reenviar este arquivo
 sftp-open-remote-failed = { $remote } não foi aberto: { $error }
 sftp-read-failed = { $path } não foi lido: { $error }
 sftp-open-local-failed = { $path } não abriu: { $error }
+sftp-create-local-failed = { $path } não foi criada: { $error }
 sftp-edit-in-place = { $remote } foi regravado no lugar: o servidor não permitiu trocá-lo de uma vez, e uma queda durante o envio deixa o arquivo incompleto.
 sftp-invalid-file-name = nome de arquivo inválido
 sftp-no-text-editor = nenhum editor de texto padrão (text/plain) foi encontrado
