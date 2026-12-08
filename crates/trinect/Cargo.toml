@@ -27,6 +27,11 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 sys-locale = "0.3"
+# russh, winit and wgpu already log through `log`; env_logger writes
+# their records to the log file. No color or humantime: the records go
+# to a file and carry a chrono timestamp.
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 # Paused time in the port_check tests.

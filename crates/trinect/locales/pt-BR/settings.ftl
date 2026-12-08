@@ -124,7 +124,9 @@ settings-pane-session = Sessão
 settings-pane-keyboard = Teclado
 settings-pane-about = Sobre
 settings-privacy-note = Sozinho, o app só acessa a rede para testar se as máquinas do catálogo respondem (abre e fecha uma conexão TCP) e não procura atualizações. Fora isso, abre as conexões que você pede e sincroniza o catálogo da equipe quando você manda. Senhas ficam no cofre do sistema, nunca no catálogo nem nas preferências.
-settings-diagnostics-note = O log vai para a saída de erro; RUST_LOG=debug mostra cada passo das conexões.
+settings-diagnostics-note = Cada execução grava o log em trinect.log, nesta pasta; as cinco anteriores ficam em trinect.1.log a trinect.5.log, e um travamento deixa ali a mensagem e o backtrace. O log detalhado, ou RUST_LOG=debug, mostra cada passo das conexões; RUST_LOG prevalece sobre a opção.
+settings-diagnostics-verbose = Log detalhado das conexões (vale a partir da próxima abertura)
+settings-diagnostics-open = Abrir pasta de logs
 settings-about-description = Cliente de acesso remoto que junta VNC, SSH e SFTP para o mesmo host numa janela.
 settings-about-version = Versão
 settings-about-license = Licença

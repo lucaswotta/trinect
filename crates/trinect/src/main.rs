@@ -21,6 +21,7 @@ mod icons;
 mod import;
 mod import_view;
 mod keyboard;
+mod logging;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -125,8 +126,13 @@ fn main() -> eframe::Result {
     };
     // Before anything reads the folders: preferences, known_hosts, logs.
     let migration = migrate::run();
+    // The log starts before the folders are checked, so the preference is
+    // read here once more; a file that cannot be read keeps the default.
+    let verbose_log =
+        config_dir().is_some_and(|dir| Preferences::load(&dir.join(PREFERENCES_FILE)).0.verbose_log);
+    logging::init(verbose_log);
     for failed in &migration.failed {
-        eprintln!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
+        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
     }
     // Without the copy the new folder would start empty and the next start
     // would no longer copy the old one, so nothing is saved this time.
