@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::{self, Catalog, Connection, DEFAULT_SSH_PORT, DEFAULT_VNC_PORT, Services};
 use crate::i18n::t;
+use crate::team;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -681,7 +682,9 @@ pub fn duplicate_of(
 }
 
 /// A group of the source lands inside `destination`; an existing group
-/// with the same last name is reused.
+/// with the same last name is reused when it is of the same place
+/// (personal, or the team of `destination`): a team group picked that way
+/// would send the connection to the team, or lose it at a read-only sync.
 pub fn target_group(catalog: &Catalog, destination: &str, origin: &str) -> String {
     let origin = catalog::clean_folder(origin);
     if origin.is_empty() {
@@ -692,7 +695,13 @@ pub fn target_group(catalog: &Catalog, destination: &str, origin: &str) -> Strin
         return full;
     }
     let last = origin.rsplit('/').next().unwrap_or_default();
-    catalog.folders.iter().find(|folder| folder.rsplit('/').next() == Some(last)).cloned().unwrap_or(full)
+    let place = team::team_id(destination);
+    catalog
+        .folders
+        .iter()
+        .find(|folder| team::team_id(folder) == place && folder.rsplit('/').next() == Some(last))
+        .cloned()
+        .unwrap_or(full)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +709,18 @@ pub enum OnDuplicate {
     Skip,
     Update,
     Copy,
+}
+
+/// Whether "Update" may change the connection `row` duplicates: one of a
+/// read-only team takes the team file back at the next sync.
+pub fn updatable(catalog: &Catalog, row: &Row) -> bool {
+    !row.duplicate.as_deref().and_then(|id| catalog.get(id)).is_some_and(|c| catalog.read_only(&c.folder))
+}
+
+/// The choice for a duplicate row as applied: "Update" of a connection
+/// that cannot change skips the row.
+pub fn effective(catalog: &Catalog, row: &Row, how: OnDuplicate) -> OnDuplicate {
+    if how == OnDuplicate::Update && !updatable(catalog, row) { OnDuplicate::Skip } else { how }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -732,7 +753,7 @@ pub fn apply(
     for (row, &(picked, on_duplicate)) in rows.iter().zip(choices) {
         let how = match &row.duplicate {
             _ if !picked => OnDuplicate::Skip,
-            Some(_) => on_duplicate,
+            Some(_) => effective(catalog, row, on_duplicate),
             None => OnDuplicate::Copy,
         };
         if how == OnDuplicate::Skip {
@@ -1101,6 +1122,41 @@ mod tests {
         assert_eq!(catalog.connections.len(), 1);
         assert!(catalog.connections[0].services.vnc);
         assert_eq!(catalog.connections[0].name, "Estação 403 antigo");
+    }
+
+    #[test]
+    fn a_read_only_team_is_never_where_an_import_lands() {
+        let mut catalog = existing();
+        catalog.teams.push(team::Source {
+            id: s("eq"),
+            name: s("Equipe"),
+            kind: team::Kind::Folder,
+            source: s("equipe.toml"),
+            mode: team::Mode::Ro,
+            synced: None,
+            unloaded: false,
+        });
+        catalog.folders = vec![s("@eq/Sala 204")];
+        catalog.connections[0].folder = s("@eq/Sala 204");
+        catalog.normalize();
+        let entries = read(Source::MRemoteNg, &fixture("confCons.xml")).unwrap();
+        let (rows, _) = plan(&entries, &catalog);
+        assert_eq!(rows[0].duplicate.as_deref(), Some("old"));
+        assert!(!updatable(&catalog, &rows[0]), "only copy or skip");
+        let copy_name = |name: &str| format!("{name} (cópia)");
+        let labels = Labels { copy_name: &copy_name, notes: "notas" };
+        let outcome = apply(
+            &mut catalog,
+            &rows,
+            &[(true, OnDuplicate::Update), (true, OnDuplicate::Skip)],
+            "",
+            &labels,
+        );
+        assert_eq!((outcome.added, outcome.updated, outcome.skipped), (1, 0, 1));
+        assert_eq!(catalog.get("old").unwrap().name, "Estação 403 antigo", "the team copy is untouched");
+        outcome.groups.iter().for_each(|group| assert!(!group.starts_with('@'), "{group}"));
+        let outcome = apply(&mut catalog, &rows[..1], &[(true, OnDuplicate::Copy)], "", &labels);
+        assert_eq!(outcome.groups, ["Salas/Sala 204"], "the team group of the same name is not reused");
     }
 
     #[test]
