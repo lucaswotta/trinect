@@ -548,18 +548,7 @@ async fn authenticate(
         }
         let mut offered = vec![0u8; usize::from(count)];
         stream.read_exact(&mut offered).await?;
-        // VeNCrypt is the only type that encrypts, but without a CA only its
-        // TLS subtypes are possible, and TigerVNC and x11vnc run those with
-        // anonymous Diffie-Hellman, which rustls does not implement. Their
-        // default "TLSVnc,VncAuth" must still connect, through VncAuth.
-        // RSA-AES encrypts without a CA, so it goes before VncAuth, the
-        // AES-256 types first.
-        let preference = if config.tls.ca_pem.is_some() {
-            [SECURITY_VENCRYPT, SECURITY_NONE, RA2_256, RA2, RA2NE_256, RA2NE, SECURITY_VNC]
-        } else {
-            [SECURITY_NONE, RA2_256, RA2, RA2NE_256, RA2NE, SECURITY_VNC, SECURITY_VENCRYPT]
-        };
-        let Some(chosen) = preference.into_iter().find(|kind| offered.contains(kind)) else {
+        let Some(chosen) = preference(config).into_iter().find(|kind| offered.contains(kind)) else {
             return Err(Error::NoSupportedSecurity(offered.into_iter().map(u32::from).collect()));
         };
         stream.write_u8(chosen).await?;
@@ -593,6 +582,37 @@ async fn authenticate(
         }
         other => Err(Error::NoSupportedSecurity(vec![u32::from(other)])),
     }
+}
+
+/// Security types the client accepts, best first.
+///
+/// VeNCrypt X509 encrypts and checks the server, but needs a CA; without
+/// one only its TLS subtypes are possible, and TigerVNC and x11vnc run
+/// those with anonymous Diffie-Hellman, which rustls does not implement.
+/// Their default "TLSVnc,VncAuth" must still connect, through VncAuth.
+/// RSA-AES encrypts without a CA, the AES-256 type first, but always asks
+/// for the password: with one configured it goes before None, so a server
+/// that also allows None still gets an encrypted session; without one None
+/// is the way in.
+fn preference(config: &Config) -> Vec<u8> {
+    let has_ca = config.tls.ca_pem.is_some();
+    let has_password = config.password.is_some();
+    let mut order = Vec::with_capacity(7);
+    if has_ca {
+        order.push(SECURITY_VENCRYPT);
+    }
+    if has_password {
+        order.extend([RA2_256, RA2]);
+    }
+    order.push(SECURITY_NONE);
+    if !has_password {
+        order.extend([RA2_256, RA2]);
+    }
+    order.extend([RA2NE_256, RA2NE, SECURITY_VNC]);
+    if !has_ca {
+        order.push(SECURITY_VENCRYPT);
+    }
+    order
 }
 
 /// DES challenge-response of security type 2, also used inside VeNCrypt.
