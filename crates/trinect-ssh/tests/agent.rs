@@ -21,7 +21,7 @@ impl Drop for Agent {
 }
 
 #[tokio::test]
-async fn agent_keys_then_password() {
+async fn agent_keys_and_the_configured_credentials() {
     let dir = TempDir::new("agent");
     let socket = dir.0.join("agent.sock");
     let agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&socket).stdout(Stdio::null()).spawn();
@@ -56,4 +56,32 @@ async fn agent_keys_then_password() {
         assert!(added.success(), "ssh-add {name}");
     }
     Connection::open(&config, accept_all()).await.unwrap();
+
+    // More refused agent keys than the server allows must not use up the
+    // attempts before the password or the key file set for the connection.
+    let removed = Command::new("ssh-add").arg("-D").env("SSH_AUTH_SOCK", &socket).output().unwrap();
+    assert!(removed.status.success(), "ssh-add -D");
+    for number in 0..7 {
+        let key = dir.0.join(format!("alheia{number}"));
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap();
+        assert!(made.success(), "ssh-keygen {number}");
+        let added =
+            Command::new("ssh-add").arg("-q").arg(&key).env("SSH_AUTH_SOCK", &socket).status().unwrap();
+        assert!(added.success(), "ssh-add {number}");
+    }
+    let strict = start_server_with_limit("host_a", ALL_METHODS, 6).await;
+    let strict_config = Config { port: strict, ..config.clone() };
+    let with_password = Config { password: Some(PASSWORD.into()), ..strict_config.clone() };
+    Connection::open(&with_password, accept_all()).await.unwrap();
+    let with_key = Config { key_file: Some(fixture("id_ed25519")), ..strict_config.clone() };
+    Connection::open(&with_key, accept_all()).await.unwrap();
+
+    // With only the agent, the cause names the server's limit.
+    let error = Connection::open(&strict_config, accept_all()).await.err().unwrap();
+    let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
+    assert!(tried.last().unwrap().contains("MaxAuthTries"), "{tried:?}");
 }

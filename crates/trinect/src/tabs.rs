@@ -94,6 +94,10 @@ impl<T> Tabs<T> {
         self.open.iter().map(|(id, session)| (*id, session))
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (TabId, &mut T)> {
+        self.open.iter_mut().map(|(id, session)| (*id, session))
+    }
+
     pub fn len(&self) -> usize {
         self.open.len()
     }

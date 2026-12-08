@@ -8,7 +8,7 @@ use russh::client::{ChannelOpenHandle, Msg};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::{Connection, Error};
+use crate::{Connection, Error, Link};
 
 /// `-R` listening ports on the server and where each one leads here.
 pub(crate) type RemoteMap = Arc<Mutex<HashMap<u32, (String, u16)>>>;
@@ -80,7 +80,20 @@ impl Forwarding {
         self.listen
     }
 
+    /// Whether it no longer carries anything: its connection closed or the
+    /// link replaced it. A `-L` then refuses every socket, and the server
+    /// dropped the port of a `-R`.
+    pub fn is_stale(&self, link: &Link) -> bool {
+        self.connection.is_closed() || link.replaced(&self.connection)
+    }
+
+    /// Stops it and waits until a `-L` lets its port go, so the forward can
+    /// start again on the same port.
     pub async fn stop(mut self) {
+        if let Some(accept) = self.accept.take() {
+            accept.abort();
+            let _ = accept.await;
+        }
         if self.direction == Direction::Remote {
             self.forget();
             // A closed connection already released the port.

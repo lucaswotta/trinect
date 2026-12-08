@@ -20,8 +20,10 @@ pub const USER: &str = "ops";
 pub const PASSWORD: &str = "secret";
 pub const PASSPHRASE: &str = "frase de teste";
 
+/// Through the crate folder's parent, so the tests of `trinect`, which
+/// include this module, find the keys too.
 pub fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../trinect-ssh/tests/fixtures/keys").join(name)
 }
 
 pub fn public_key(name: &str) -> PublicKey {
@@ -169,9 +171,20 @@ pub const HANGING_PORT: u16 = 1;
 
 /// Serves SSH on a local port with `host_key` and the given methods.
 pub async fn start_server(host_key: &str, methods: &[MethodKind]) -> u16 {
+    start_server_with_limit(host_key, methods, server::Config::default().max_auth_attempts).await
+}
+
+/// As `start_server`, dropping the connection after `max_auth_attempts`
+/// refused attempts, as OpenSSH's `MaxAuthTries`.
+pub async fn start_server_with_limit(
+    host_key: &str,
+    methods: &[MethodKind],
+    max_auth_attempts: usize,
+) -> u16 {
     let config = Arc::new(server::Config {
         keys: vec![russh::keys::load_secret_key(fixture(host_key), None).unwrap()],
         methods: MethodSet::from(methods),
+        max_auth_attempts,
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..server::Config::default()
@@ -242,6 +255,9 @@ pub fn config(port: u16, known_hosts: &TempDir) -> Config {
         port,
         use_agent: false,
         known_hosts: known_hosts.0.join("known_hosts"),
+        // Keys the developer's own `ssh` trusts must not answer the
+        // questions the tests count.
+        system_known_hosts: None,
         ..Config::new("127.0.0.1", USER).unwrap()
     }
 }

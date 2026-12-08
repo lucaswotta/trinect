@@ -157,6 +157,7 @@ failure-guidance = { $cause ->
 }
 session-ssh-failed = { $reason }. A tela de { $name } abriu direto na porta do VNC, sem túnel. Clique em SFTP ou SSH no cabeçalho para ver o motivo.
 session-vnc-failed = A tela de { $name } não abriu: { $reason }. Terminal e arquivos seguem disponíveis.
+session-vnc-lost = A tela de { $name } caiu: { $reason }. Terminal e arquivos seguem abertos.
 failure-retry = Tentar de novo
 failure-edit = Editar conexão
 failure-copy = Copiar detalhes
