@@ -473,6 +473,118 @@ mod tests {
     use super::ssh_server::*;
     use super::*;
 
+    fn forward(remote: bool, listen: u16, auto: bool) -> Forward {
+        Forward { remote, listen, host: "db".into(), port: 5432, auto, note: String::new() }
+    }
+
+    /// A port nothing listens on, so a connection fails at once.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Ports over a link to `port`, inside `runtime`.
+    fn ports(runtime: &tokio::runtime::Runtime, port: u16, dir: &TempDir, forwards: &[Forward]) -> Ports {
+        let link = Arc::new(Link::new(config(port, dir), accept_all()));
+        runtime.block_on(Ports::connect(link, forwards))
+    }
+
+    #[test]
+    fn forward_text_shows_the_direction_and_both_ends() {
+        assert_eq!(forward_text(&forward(false, 8080, false)), "-L 8080 → db:5432");
+        assert_eq!(forward_text(&forward(true, 2222, false)), "-R 2222 → db:5432");
+    }
+
+    #[test]
+    fn forwards_not_marked_to_start_wait_stopped() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let dir = TempDir::new("ports-stopped");
+        let ports = ports(&runtime, closed_port(), &dir, &[forward(false, 8080, false)]);
+        assert!(matches!(ports.forwards[0].state, State::Stopped));
+        assert!(!ports.forwards[0].adhoc);
+        assert_eq!(ports.active(), 0);
+        assert!(ports.errors().is_empty());
+    }
+
+    #[test]
+    fn a_forward_that_fails_on_connect_is_reported_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let dir = TempDir::new("ports-failed");
+        let ports =
+            ports(&runtime, closed_port(), &dir, &[forward(false, 8080, true), forward(true, 9090, false)]);
+        assert!(matches!(ports.forwards[0].state, State::Error(_)));
+        assert_eq!(ports.active(), 0);
+        assert_eq!(ports.errors().len(), 1, "only the forward that tried to start");
+    }
+
+    #[test]
+    fn an_adhoc_forward_needs_valid_ports_and_a_host() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let dir = TempDir::new("ports-adhoc");
+        let mut ports = ports(&runtime, closed_port(), &dir, &[]);
+        let ctx = egui::Context::default();
+        for (listen, port) in [("0", "80"), ("70000", "80"), ("abc", "80"), ("8080", ""), ("8080", "0")] {
+            ports.draft.listen = listen.into();
+            ports.draft.port = port.into();
+            ports.add_adhoc(&ctx);
+            assert!(ports.draft.error.is_some(), "{listen} → {port} was taken");
+        }
+        ports.draft.listen = "8080".into();
+        ports.draft.port = "80".into();
+        ports.draft.host = "  ".into();
+        ports.add_adhoc(&ctx);
+        assert!(ports.draft.error.is_some(), "an empty host was taken");
+        assert!(ports.forwards.is_empty());
+
+        ports.draft.host = " web ".into();
+        ports.draft.remote = true;
+        ports.add_adhoc(&ctx);
+        assert!(ports.draft.error.is_none());
+        assert!(
+            ports.draft.listen.is_empty() && ports.draft.port.is_empty(),
+            "the fields clear for the next"
+        );
+        let added = &ports.forwards[0];
+        assert!(added.adhoc && !added.forward.auto);
+        assert_eq!(forward_text(&added.forward), "-R 8080 → web:80");
+        assert!(matches!(added.state, State::Starting(_)), "an added forward starts at once");
+
+        // The link has no server, so the start ends in an error.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while matches!(ports.forwards[0].state, State::Starting(_)) {
+            assert!(Instant::now() < deadline, "the start never finished");
+            std::thread::sleep(Duration::from_millis(10));
+            ports.poll(&ctx);
+        }
+        assert!(matches!(ports.forwards[0].state, State::Error(_)));
+    }
+
+    #[test]
+    fn stopping_an_active_forward_frees_its_port() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (port, echo) =
+            runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let dir = TempDir::new("ports-stop");
+        let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+        let link = Arc::new(Link::new(config, accept_all()));
+        let listen = closed_port();
+        let forward = Forward { port: echo, host: "127.0.0.1".into(), ..forward(false, listen, true) };
+        let mut ports = runtime.block_on(Ports::connect(link, &[forward]));
+        assert_eq!(ports.active(), 1);
+
+        ports.stop(0);
+        assert!(matches!(ports.forwards[0].state, State::Stopped));
+        assert_eq!(ports.active(), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpListener::bind(("127.0.0.1", listen)).is_err() {
+            assert!(Instant::now() < deadline, "the listener kept the port");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_forward_whose_connection_dropped_starts_again_on_the_new_one() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
