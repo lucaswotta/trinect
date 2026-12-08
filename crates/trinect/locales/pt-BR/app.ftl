@@ -248,6 +248,8 @@ session-ports-active = Portas · { $count } { $count ->
    *[other] ativas
 }
 session-ports-hint = Encaminhamentos de porta desta sessão
+session-summary = { $host } · ligada há { $uptime } · disco { $used } de { $size }
+session-summary-hint = Lido ao entrar por SSH:
 ports-title = Portas de { $name }
 ports-route = Tudo passa cifrado pela conexão SSH com { $host }. Ao desconectar, todos param.
 ports-route-jump = Tudo passa cifrado pela conexão SSH com { $host }, que passa pelo salto { $jump }. Ao desconectar, todos param.

@@ -26,6 +26,9 @@ pub struct Preferences {
     /// Tight and ZRLE compression 0..=9; `None` leaves it to the server.
     pub compress_level: Option<u8>,
     pub auto_reconnect: bool,
+    /// Host name, uptime and disk read once after the SSH login, for the
+    /// session header.
+    pub machine_summary: bool,
     /// "Abrir todas" with more connections than this asks first; 0 never
     /// asks.
     pub open_many_ask_above: usize,
@@ -136,6 +139,7 @@ impl Default for Preferences {
             jpeg_quality: None,
             compress_level: None,
             auto_reconnect: true,
+            machine_summary: true,
             open_many_ask_above: 10,
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
@@ -466,6 +470,7 @@ mod tests {
             jpeg_quality: Some(6),
             compress_level: Some(2),
             auto_reconnect: false,
+            machine_summary: false,
             open_many_ask_above: 25,
             verbose_log: true,
             thumbnail_quality: ThumbnailQuality::High,

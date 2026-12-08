@@ -22,6 +22,7 @@ mod import;
 mod import_view;
 mod keyboard;
 mod logging;
+mod machine_summary;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -73,6 +74,7 @@ use crate::form::ConnectForm;
 use crate::grab::KeyboardGrab;
 use crate::i18n::t;
 use crate::icons::Icon;
+use crate::machine_summary::MachineSummary;
 use crate::notices::{Kind as NoticeKind, Notices};
 use crate::prefs::{Language, Preferences};
 use crate::settings_view::SettingsView;
@@ -220,6 +222,8 @@ struct OpenSession {
     /// Why the terminal and SFTP of the connection are not in this
     /// session: the screen opened and the SSH login did not.
     ssh_failed: Option<SshFailed>,
+    /// Read once after the SSH login, when the preferences ask for it.
+    summary: Option<machine_summary::MachineSummary>,
 }
 
 impl OpenSession {
@@ -303,6 +307,8 @@ enum Message {
     /// was tried. The tab fails too.
     LoginRefused(TabId, bool),
     Session(TabId, Event),
+    /// The machine the SSH login of the tab reaches.
+    Summary(TabId, machine_summary::MachineSummary),
     /// A vault operation in the background ended.
     Vault(Result<(), String>),
     Fonts(Vec<MonoFont>),
@@ -1308,6 +1314,11 @@ impl Trinect {
                     if !failed.is_empty() {
                         self.notices.error(failed.join(" "), Instant::now());
                     }
+                    if self.prefs.machine_summary
+                        && let Some(ssh) = &session.ssh
+                    {
+                        read_summary(&self.runtime, &self.tx, ctx, id, Arc::clone(&ssh.link));
+                    }
                     tab.state = TabState::Open(session);
                     let connection = tab.connection.clone();
                     if let Some(attempt) = self.logins.remove(&id)
@@ -1353,6 +1364,11 @@ impl Trinect {
                     }
                 }
                 Message::Session(id, event) => self.session_event(ctx, id, event),
+                Message::Summary(id, summary) => {
+                    if let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) {
+                        session.summary = Some(summary);
+                    }
+                }
                 Message::Fonts(fonts) => self.fonts = Some(fonts),
             }
         }
@@ -3172,6 +3188,7 @@ impl Trinect {
                     jump: jump.as_ref(),
                     vnc: connection.and_then(vnc_route),
                     ports: None,
+                    summary: None,
                     meta: &meta,
                 };
                 let head = session_head(ui, head);
@@ -3196,6 +3213,7 @@ impl Trinect {
                     jump: jump.as_ref(),
                     vnc: connection.and_then(vnc_route),
                     ports: None,
+                    summary: None,
                     meta: &meta,
                 };
                 let head = session_head(ui, head);
@@ -3559,6 +3577,28 @@ impl eframe::App for Trinect {
     }
 }
 
+/// Reads the summary of the machine on a channel of its own, apart from
+/// the terminal; a server that cannot answer leaves the header as is.
+fn read_summary(
+    runtime: &Runtime,
+    tx: &mpsc::Sender<Message>,
+    ctx: &egui::Context,
+    tab: TabId,
+    link: Arc<Link>,
+) {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    runtime.spawn(async move {
+        let ran = async { link.connection().await?.exec(machine_summary::COMMAND, None).await }.await;
+        let summary = ran.ok().and_then(|ran| {
+            MachineSummary::parse(&String::from_utf8_lossy(&ran.output)).filter(|_| ran.code == Some(0))
+        });
+        if let Some(summary) = summary {
+            let _ = tx.send(Message::Summary(tab, summary));
+            ctx.request_repaint();
+        }
+    });
+}
+
 /// The action that opens the catalog connection again, when there is one.
 fn reopen(connection: Option<String>) -> Option<notices::Action<NoticeAction>> {
     connection.map(|id| notices::Action { label: t!("app-reopen"), run: NoticeAction::Reopen(id) })
@@ -3868,6 +3908,7 @@ fn session_ui(
             (*tunnel, *vnc, *ssh, session.host.as_str(), encrypted.map(|(rfb, _)| rfb.security.as_str()))
         }),
         ports: session.ports.as_ref().map(|ports| (ports.active(), ports.forwards.len())),
+        summary: session.summary.as_ref(),
         meta,
     };
     let head = session_head(ui, head);
@@ -4786,6 +4827,7 @@ struct Head<'a> {
     vnc: Option<(bool, u16, u16, &'a str, Option<&'a str>)>,
     /// Active forwards, when the session has SSH.
     ports: Option<(usize, usize)>,
+    summary: Option<&'a MachineSummary>,
     meta: &'a HeadMeta,
 }
 
@@ -4835,8 +4877,9 @@ enum LayoutAsk {
 }
 
 /// The pieces of the header that leave for its "…" menu when the window
-/// is narrow, in the order of `data-ov`: ports, jump, VNC route, group.
-const HEAD_OVERFLOW: [u8; 4] = [2, 3, 4, 5];
+/// is narrow, in the order of `data-ov`: ports, jump, VNC route, group,
+/// and first the machine summary.
+const HEAD_OVERFLOW: [u8; 5] = [2, 3, 4, 5, 6];
 
 /// The 40 point header of a session (`.session-head` of the mockup):
 /// state, name, address, the (i) box, group and routes, the columns
@@ -4845,7 +4888,7 @@ const HEAD_OVERFLOW: [u8; 4] = [2, 3, 4, 5];
 fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
     let theme = theme::current(ui.ctx());
     let mut click = HeadClick::default();
-    let Head { tab, state, failed, mut columns, ended, jump, vnc, ports, meta } = head;
+    let Head { tab, state, failed, mut columns, ended, jump, vnc, ports, summary, meta } = head;
     let caption = egui::FontId::proportional(style::TEXT_CAPTION);
     let measure = |ui: &egui::Ui, text: &str, font: egui::FontId| {
         ui.painter().layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER).size().x
@@ -4888,6 +4931,16 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
     let group_label = meta.group.as_ref().map(|group| {
         let label = if group.label.is_empty() { t!("catalog-ungrouped") } else { group.label.clone() };
         if group.read_only { format!("{label} · {}", t!("session-read-only")) } else { label }
+    });
+    let summary = summary.map(|summary| {
+        let text = t!(
+            "session-summary",
+            host = summary.host.as_str(),
+            uptime = summary.uptime_text(),
+            used = summary.disk_used.as_str(),
+            size = summary.disk_size.as_str()
+        );
+        (text, format!("{}\n{}", t!("session-summary-hint"), summary.output))
     });
     egui::Panel::top(egui::Id::unique(("session-head", tab)))
         .exact_size(style::SESSION_HEAD_HEIGHT)
@@ -4933,11 +4986,21 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                         group_label.as_ref().map_or(0.0, |label| meta_width(true, label)),
                         HEAD_OVERFLOW[3],
                     ),
+                    bar::Slot::overflow(
+                        summary.as_ref().map_or(0.0, |(text, _)| meta_width(true, text)),
+                        HEAD_OVERFLOW[4],
+                    ),
                 ];
                 let room = ui.available_width();
                 let mut fit = bar::fit_more(&slots, fixed, room, gap, style::CONTROL_HEIGHT);
                 // Pieces this header does not have never go to the menu.
-                let present = [ports_label.is_some(), via.is_some(), route.is_some(), group_label.is_some()];
+                let present = [
+                    ports_label.is_some(),
+                    via.is_some(),
+                    route.is_some(),
+                    group_label.is_some(),
+                    summary.is_some(),
+                ];
                 for (hidden, present) in fit.hidden.iter_mut().zip(present) {
                     *hidden &= present;
                 }
@@ -4992,6 +5055,11 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                     click.ports |=
                         meta_button(ui, Icon::Plug, label).on_hover_text(t!("session-ports-hint")).clicked();
                 }
+                if let Some((text, hint)) = &summary
+                    && !fit.hidden[4]
+                {
+                    meta_item(ui, Icon::Activity, text).on_hover_text(hint);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let way_out = if ended {
                         components::button(t!("session-close-tab")).icon(Icon::X)
@@ -5014,6 +5082,11 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                             }
                             if fit.hidden[2]
                                 && let Some((_, text, _)) = &route
+                            {
+                                menu::note(ui, text);
+                            }
+                            if fit.hidden[4]
+                                && let Some((text, _)) = &summary
                             {
                                 menu::note(ui, text);
                             }
@@ -5606,6 +5679,7 @@ async fn open_session(
         }),
         vnc_failed,
         ssh_failed,
+        summary: None,
         name: target.name,
         address,
         services,
@@ -6067,7 +6141,22 @@ mod tests {
             vnc_route: vnc.then_some((true, 5900, 22)),
             vnc_failed: None,
             ssh_failed: None,
+            summary: None,
         }
+    }
+
+    #[test]
+    fn the_machine_summary_reaches_its_session() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let tab = open_session_tab(&mut app, false, true);
+        let output = "web117\n 10:00:00 up 5 min,  1 user\nFilesystem Size Used Avail Use% Mounted\n/dev/sda1 20G 8G 11G 43% /\n";
+        let summary = MachineSummary::parse(output).unwrap();
+        app.tx.send(Message::Summary(tab, summary.clone())).unwrap();
+        app.handle_messages(&egui::Context::default());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
+        assert_eq!(session.summary, Some(summary));
     }
 
     #[test]

@@ -417,6 +417,9 @@ impl SettingsView {
             components::form_label(ui, &t!("settings-reconnect"));
             components::checkbox(ui, &mut prefs.auto_reconnect, t!("settings-auto-reconnect-hint"));
             ui.end_row();
+            components::form_label(ui, &t!("settings-machine-summary"));
+            components::checkbox(ui, &mut prefs.machine_summary, t!("settings-machine-summary-hint"));
+            ui.end_row();
             components::form_label(ui, &t!("settings-open-many"));
             ui.horizontal(|ui| {
                 let mut above = prefs.open_many_ask_above as f32;
