@@ -440,8 +440,9 @@ impl Catalog {
         imported
     }
 
-    /// Three-way merge by connection id, group and command list: whatever
-    /// `mine` changed since `base` wins, the rest comes from `theirs`.
+    /// Three-way merge by connection id, group, saved command and team id:
+    /// whatever `mine` changed since `base` wins, the rest comes from
+    /// `theirs`.
     pub fn rebase(base: &Catalog, mine: &Catalog, theirs: &Catalog) -> Catalog {
         fn pick<'a, T: PartialEq>(
             base: Option<&'a T>,
@@ -463,36 +464,40 @@ impl Catalog {
                 })
                 .collect()
         }
-        let mut ids: Vec<&str> = theirs.connections.iter().map(|c| c.id.as_str()).collect();
-        ids.extend(mine.connections.iter().map(|c| c.id.as_str()).filter(|id| theirs.get(id).is_none()));
-        let connections = ids
-            .into_iter()
-            .filter_map(|id| pick(base.get(id), mine.get(id), theirs.get(id)).cloned())
-            .collect();
-        let has = |catalog: &Catalog, folder: &String| catalog.folders.contains(folder);
-        let folders = mine
-            .folders
-            .iter()
-            .chain(&theirs.folders)
-            .filter(|folder| {
-                if has(mine, folder) == has(base, folder) { has(theirs, folder) } else { has(mine, folder) }
-            })
-            .cloned()
-            .collect();
-        fn whole<'a, T: PartialEq>(base: &'a T, mine: &'a T, theirs: &'a T) -> &'a T {
-            if mine == base { theirs } else { mine }
+        fn by_id<T: Clone + PartialEq>(base: &[T], mine: &[T], theirs: &[T], id: fn(&T) -> &str) -> Vec<T> {
+            fn find<'a, T>(list: &'a [T], key: &str, id: fn(&T) -> &str) -> Option<&'a T> {
+                list.iter().find(|item| id(item) == key)
+            }
+            let find = |list, key| find(list, key, id);
+            let mut keys: Vec<&str> = theirs.iter().map(id).collect();
+            keys.extend(mine.iter().map(id).filter(|key| find(theirs, key).is_none()));
+            keys.into_iter()
+                .filter_map(|key| pick(find(base, key), find(mine, key), find(theirs, key)).cloned())
+                .collect()
+        }
+        // For lists without an id, an edit is a removal and an addition.
+        fn by_item<T: Clone + PartialEq>(base: &[T], mine: &[T], theirs: &[T]) -> Vec<T> {
+            let kept = |item: &T| {
+                if mine.contains(item) == base.contains(item) {
+                    theirs.contains(item)
+                } else {
+                    mine.contains(item)
+                }
+            };
+            let added = theirs.iter().filter(|item| !mine.contains(item));
+            mine.iter().chain(added).filter(|item| kept(item)).cloned().collect()
         }
         let mut merged = Catalog {
-            folders,
+            folders: by_item(&base.folders, &mine.folders, &theirs.folders),
             folder_colors: by_group(&base.folder_colors, &mine.folder_colors, &theirs.folder_colors),
             folder_credentials: by_group(
                 &base.folder_credentials,
                 &mine.folder_credentials,
                 &theirs.folder_credentials,
             ),
-            connections,
-            commands: whole(&base.commands, &mine.commands, &theirs.commands).clone(),
-            teams: whole(&base.teams, &mine.teams, &theirs.teams).clone(),
+            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id),
+            commands: by_item(&base.commands, &mine.commands, &theirs.commands),
+            teams: by_id(&base.teams, &mine.teams, &theirs.teams, |team| &team.id),
         };
         merged.normalize();
         merged
@@ -1121,6 +1126,47 @@ mod tests {
         assert_eq!(merged.get(&b).unwrap().host, "mine");
         assert_eq!(merged.get(&c).unwrap().host, "theirs");
         assert_eq!(merged.folder_colors.len(), 1);
+    }
+
+    #[test]
+    fn rebase_merges_each_team_and_saved_command() {
+        let team = |id: &str| crate::team::Source {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: crate::team::Kind::Folder,
+            source: String::new(),
+            mode: crate::team::Mode::Rw,
+            synced: None,
+            unloaded: false,
+        };
+        let command =
+            |name: &str| SavedCommand { name: name.into(), command: "uptime".into(), ..Default::default() };
+        let base = Catalog {
+            teams: vec![team("t1"), team("t2")],
+            commands: vec![command("a"), command("b")],
+            ..Catalog::default()
+        };
+        // Each window synced a different team and edited its own command.
+        let mut mine = base.clone();
+        mine.teams[1].synced = Some(2);
+        mine.teams[1].unloaded = true;
+        mine.commands[0].command = "df -h".into();
+        let mut theirs = base.clone();
+        theirs.teams[0].synced = Some(1);
+        theirs.teams.push(team("t3"));
+        theirs.commands.retain(|c| c.name != "b");
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        let synced: Vec<_> = merged.teams.iter().map(|t| (t.id.as_str(), t.synced)).collect();
+        assert_eq!(synced, [("t1", Some(1)), ("t2", Some(2)), ("t3", None)]);
+        let commands: Vec<_> =
+            merged.commands.iter().map(|c| (c.name.as_str(), c.command.as_str())).collect();
+        assert_eq!(commands, [("a", "df -h")]);
+        // The flag of this process alone is no change to the file.
+        let flagged = Catalog {
+            teams: vec![crate::team::Source { unloaded: true, ..team("t1") }],
+            ..Catalog::default()
+        };
+        assert_eq!(flagged.teams, vec![team("t1")]);
     }
 
     #[test]
