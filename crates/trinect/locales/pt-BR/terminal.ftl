@@ -94,11 +94,14 @@ multi-sudo-hint = Respondida em cada máquina só quando o sudo pedir, como { $u
 multi-mode-serial = em série
 multi-mode-parallel = em paralelo
 multi-waiting = na fila
+multi-connecting = conectando
 multi-running = em andamento
 multi-ok = saída 0
 multi-failed-code = falhou, saída { $code }
 multi-failed-nocode = falhou, sem código de saída
 multi-failed-timeout = falhou, tempo esgotado
+multi-interrupted = interrompida, pode ter seguido na máquina
+multi-output-cut = Saída cortada: { $kb } KB do início ficaram de fora.
 multi-skipped = não executado
 multi-show-output = Ver a saída
 multi-hide-output = Esconder a saída
@@ -111,6 +114,12 @@ multi-summary-skipped = { $count ->
 multi-retry = Repetir nas que falharam
 multi-copy-report = Copiar relatório
 multi-report-copied = Relatório copiado: uma linha por máquina com saída e tempo.
+multi-stop-question = { $count ->
+    [one] 1 máquina ainda está executando. Parar?
+   *[other] { $count } máquinas ainda estão executando. Parar?
+}
+multi-keep-running = Continuar
+multi-stop = Parar
 multi-no-ssh-login = A conexão não tem login SSH.
 terminal-commands = Comandos
 terminal-commands-hint = Comandos salvos
