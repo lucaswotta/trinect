@@ -1671,7 +1671,7 @@ impl SftpColumn {
     /// `fsMenu` of the mockup: the name, then what can be done with it.
     fn menu(&self, ui: &mut egui::Ui, entry: &Entry, actions: &mut Vec<Action>) {
         let dir = entry.kind == EntryKind::Dir;
-        menu::head(ui, None, &entry.name);
+        menu::head_as_written(ui, None, &entry.name);
         if dir && menu::item(ui, &t!("sftp-menu-open-as-root"), menu::Item::new(Icon::Folder)).clicked() {
             actions.push(Action::Root(entry.path.clone()));
         }
