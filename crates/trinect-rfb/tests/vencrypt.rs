@@ -18,6 +18,7 @@ const SERVER_KEY: &[u8] = include_bytes!("fixtures/tls/server.key");
 const TLS_NONE: u32 = 257;
 const TLS_VNC: u32 = 258;
 const TLS_PLAIN: u32 = 259;
+const X509_NONE: u32 = 260;
 const X509_VNC: u32 = 261;
 const X509_PLAIN: u32 = 262;
 
@@ -248,6 +249,20 @@ async fn reconnect_publishes_the_security_of_the_new_link() {
     let ended = events.last().unwrap();
     assert!(
         matches!(ended, Event::Reconnected { security, encrypted: true } if security == "VeNCrypt X509Vnc"),
+        "{events:?}"
+    );
+    drop(server);
+}
+
+/// The first link ran X509Vnc; the new one offers only X509None, still
+/// encrypted with a checked certificate. The event must carry the new
+/// type, not the one the session opened with.
+#[tokio::test]
+async fn reconnect_publishes_a_security_type_that_changed() {
+    let (events, server) = reconnect_to(|server_io| tokio::spawn(serve(server_io, vec![X509_NONE]))).await;
+    let ended = events.last().unwrap();
+    assert!(
+        matches!(ended, Event::Reconnected { security, encrypted: true } if security == "VeNCrypt X509None"),
         "{events:?}"
     );
     drop(server);
