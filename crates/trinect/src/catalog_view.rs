@@ -1227,7 +1227,6 @@ impl CatalogView {
         action: &mut Option<CatalogAction>,
     ) {
         let inside: Vec<&Connection> = catalog.connections.iter().filter(|c| c.in_folder(folder)).collect();
-        let direct = catalog.connections.iter().any(|c| c.folder == folder);
         let name = folder.rsplit(FOLDER_SEPARATOR).next().unwrap_or(folder);
         menu_start(ui);
         menu_head(ui, None, &catalog.folder_label(folder));
@@ -1244,12 +1243,9 @@ impl CatalogView {
             let ids = inside.iter().filter(|c| c.services.vnc).map(|c| c.id.clone()).collect();
             *action = Some(CatalogAction::Wall(ids));
         }
-        let check = menu_item(t!("team-check-group")).icon(Icon::Refresh);
-        if ui.add_enabled(direct && self.checks.progress.is_none(), check).clicked() {
+        let check = menu_item(t!("team-check-group", count = inside.len())).icon(Icon::Refresh);
+        if ui.add_enabled(!inside.is_empty() && self.checks.progress.is_none(), check).clicked() {
             *action = Some(CatalogAction::CheckGroup(folder.to_string()));
-        }
-        if !direct {
-            menu_hint(ui, &t!("catalog-group-no-direct"));
         }
         if ui.add(menu_item(t!("group-credential-menu")).icon(Icon::Key)).clicked() {
             *action = Some(CatalogAction::GroupCredential(folder.to_string()));
@@ -2650,15 +2646,14 @@ fn team_group_menu(
     action: &mut Option<CatalogAction>,
 ) {
     let inside: Vec<&Connection> = catalog.connections.iter().filter(|c| c.in_folder(folder)).collect();
-    let direct = catalog.connections.iter().any(|c| c.folder == folder);
     menu_start(ui);
     menu_head(ui, None, &catalog.folder_label(folder));
     let open_all = menu_item(t!("team-open-all", count = inside.len())).icon(Icon::Open);
     if ui.add_enabled(!inside.is_empty(), open_all).clicked() {
         *action = Some(CatalogAction::OpenMany(inside.iter().map(|c| c.id.clone()).collect()));
     }
-    let check = menu_item(t!("team-check-group")).icon(Icon::Refresh);
-    if ui.add_enabled(direct, check).clicked() {
+    let check = menu_item(t!("team-check-group", count = inside.len())).icon(Icon::Refresh);
+    if ui.add_enabled(!inside.is_empty(), check).clicked() {
         *action = Some(CatalogAction::CheckGroup(folder.to_string()));
     }
     let multi = menu_item(t!("multi-group-menu")).icon(Icon::Many);

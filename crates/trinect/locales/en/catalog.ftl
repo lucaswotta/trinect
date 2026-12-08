@@ -401,7 +401,6 @@ catalog-term-hint = Name, host, group or tag
 catalog-term-drop = Take this term out
 catalog-groups-drop-hint = Drop here to take out of the group
 catalog-group-rename-hint = Double click or F2 renames
-catalog-group-no-direct = This group only has subgroups: check one of them.
 catalog-group-name-hint = Group name
 catalog-group-name-slash = The group name cannot have a /.
 catalog-group-exists = The group { $name } already exists.

@@ -149,7 +149,17 @@ pub fn unix_now() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     All,
+    /// The group and its subgroups, as "Abrir todas" of the same menu.
     Group(String),
+}
+
+impl Scope {
+    pub fn covers(&self, connection: &Connection) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Group(folder) => connection.in_folder(folder),
+        }
+    }
 }
 
 /// One round in progress.
@@ -306,6 +316,17 @@ mod tests {
         connection.services.ssh = true;
         connection.ssh.port = 2222;
         assert_eq!(Probe::of(&connection, &[], &Preferences::default()).ports(), vec![2222, 5900]);
+    }
+
+    #[test]
+    fn group_scope_covers_the_subgroups() {
+        let in_folder = |folder: &str| Connection { folder: folder.into(), ..Connection::new() };
+        let scope = Scope::Group("Filiais".into());
+        assert!(scope.covers(&in_folder("Filiais")));
+        assert!(scope.covers(&in_folder("Filiais/Filial 117")));
+        assert!(!scope.covers(&in_folder("Filiais 2")));
+        assert!(!scope.covers(&in_folder("")));
+        assert!(Scope::All.covers(&in_folder("")));
     }
 
     #[test]

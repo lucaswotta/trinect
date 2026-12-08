@@ -422,7 +422,6 @@ catalog-term-hint = Nome, host, grupo ou tag
 catalog-term-drop = Tirar este termo
 catalog-groups-drop-hint = Solte aqui para tirar do grupo
 catalog-group-rename-hint = Duplo clique ou F2 renomeia
-catalog-group-no-direct = Este grupo só tem subgrupos: verifique um deles.
 catalog-group-name-hint = Nome do grupo
 catalog-group-name-slash = O nome do grupo não pode ter /.
 catalog-group-exists = Já existe o grupo { $name }.

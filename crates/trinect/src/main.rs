@@ -2835,15 +2835,8 @@ impl Trinect {
             self.notices.push(NoticeKind::Warn, t!("app-check-busy", what = what), None, Instant::now());
             return;
         }
-        let connections: Vec<&Connection> = self
-            .catalog
-            .connections
-            .iter()
-            .filter(|connection| match &scope {
-                port_check::Scope::All => true,
-                port_check::Scope::Group(folder) => connection.folder == *folder,
-            })
-            .collect();
+        let connections: Vec<&Connection> =
+            self.catalog.connections.iter().filter(|connection| scope.covers(connection)).collect();
         if !self.checker.start(
             self.runtime.handle(),
             &connections,
