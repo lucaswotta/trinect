@@ -334,6 +334,14 @@ async fn run(
     set_status(if lost { TabStatus::Lost(reason) } else { TabStatus::Closed(reason) });
 }
 
+/// The tag the SFTP column looks for in `/proc`, only while the shell is
+/// open: before, the server has no process with it yet, and a search then
+/// would give up on the tab; after, each probe would open a connection to
+/// a host that is down or refuses the login.
+fn probe_tag(status: &TabStatus, tag: String) -> Option<String> {
+    (*status == TabStatus::Open).then_some(tag)
+}
+
 /// Whether a shell that ended went with the connection, and so opens again
 /// when the host comes back: its writer failed, or its channel closed
 /// without an exit status together with the connection. `exit` or a
@@ -506,9 +514,10 @@ impl TerminalColumn {
         self.reopen
     }
 
-    /// The [`SHELL_TAG`] of the active tab's shell.
+    /// The [`SHELL_TAG`] of the active tab's shell, once it runs on the
+    /// server.
     pub fn shell_tag(&self) -> Option<String> {
-        self.tabs.get(self.active).map(Tab::tag)
+        self.tabs.get(self.active).and_then(|tab| probe_tag(&tab.status(), tab.tag()))
     }
 
     /// Gives the keyboard to the active terminal, for F6.
@@ -910,6 +919,15 @@ mod tests {
         drop(commands);
         assert_eq!(receiver.try_recv().err(), Some(tokio::sync::mpsc::error::TryRecvError::Disconnected));
         proxy.send_event(TermEvent::PtyWrite("ignored".into()));
+    }
+
+    #[test]
+    fn the_shell_is_looked_for_only_while_it_is_open() {
+        let tag = || "aba-1".to_string();
+        assert_eq!(probe_tag(&TabStatus::Opening, tag()), None);
+        assert_eq!(probe_tag(&TabStatus::Open, tag()), Some(tag()));
+        assert_eq!(probe_tag(&TabStatus::Lost("caiu".into()), tag()), None);
+        assert_eq!(probe_tag(&TabStatus::Closed("exit".into()), tag()), None);
     }
 
     #[test]
