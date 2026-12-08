@@ -7,7 +7,8 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 use eframe::egui::{
@@ -639,24 +640,16 @@ fn draw(
             continue;
         }
         let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        let mut fg = theme.resolve(colors, cell.fg, cell.flags);
-        let mut bg = theme.resolve(colors, cell.bg, cell.flags - Flags::BOLD - Flags::DIM);
-        if cell.flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if cell.flags.contains(Flags::HIDDEN) {
-            fg = bg;
-        }
-        if current.is_some_and(|found| found.contains(&point)) {
-            (bg, fg) = (palette::CURRENT_MATCH, palette::CURRENT_MATCH_TEXT);
+        let mark = if current.is_some_and(|found| found.contains(&point)) {
+            Mark::Current
         } else if highlights.iter().any(|found| found.contains(&point)) {
-            bg = palette::MATCH;
+            Mark::Match
         } else if selection.is_some_and(|range| range.contains(point)) {
-            bg = theme.selection;
-        }
-        if !cell.flags.contains(Flags::HIDDEN) {
-            fg = palette::readable(fg, bg);
-        }
+            Mark::Selected
+        } else {
+            Mark::None
+        };
+        let (fg, bg) = cell_colors(&theme, colors, cell, mark);
         let area = cell_rect(point, width);
         if point == cursor.point {
             under_cursor = Some((cell.c, bg, area));
@@ -752,6 +745,43 @@ fn draw(
     }
 }
 
+/// What paints over the colors a cell asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Current,
+    Match,
+    Selected,
+}
+
+/// The text and background colors of `cell`, with the text pushed to a
+/// readable contrast: hidden text keeps the background color.
+fn cell_colors(
+    theme: &palette::TerminalColors,
+    colors: &Colors,
+    cell: &Cell,
+    mark: Mark,
+) -> (Color32, Color32) {
+    let mut fg = theme.resolve(colors, cell.fg, cell.flags);
+    let mut bg = theme.resolve(colors, cell.bg, cell.flags - Flags::BOLD - Flags::DIM);
+    if cell.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if cell.flags.contains(Flags::HIDDEN) {
+        fg = bg;
+    }
+    match mark {
+        Mark::Current => (bg, fg) = (palette::CURRENT_MATCH, palette::CURRENT_MATCH_TEXT),
+        Mark::Match => bg = palette::MATCH,
+        Mark::Selected => bg = theme.selection,
+        Mark::None => {}
+    }
+    if !cell.flags.contains(Flags::HIDDEN) {
+        fg = palette::readable(fg, bg);
+    }
+    (fg, bg)
+}
+
 struct DrawnCell {
     area: Rect,
     c: char,
@@ -844,6 +874,25 @@ mod tests {
         // The text says one thing, the hidden URI opens a local file.
         let term = screen(b"\x1b]8;;file:///etc/passwd\x1b\\notes\x1b]8;;\x1b\\");
         assert_eq!(link_at(&term, at(1)), None);
+    }
+
+    #[test]
+    fn unreadable_cells_are_drawn_with_contrast() {
+        use alacritty_terminal::vte::ansi::{Color, Rgb};
+        let theme = crate::theme::TerminalTheme::builtin()[0].colors();
+        let colors = Colors::default();
+        // `ls` on a folder open to all: blue on green.
+        let mut cell = Cell {
+            fg: Color::Spec(Rgb { r: 0x00, g: 0x37, b: 0xda }),
+            bg: Color::Spec(Rgb { r: 0x13, g: 0xa1, b: 0x0e }),
+            ..Cell::default()
+        };
+        let (blue, green) = (Color32::from_rgb(0x00, 0x37, 0xda), Color32::from_rgb(0x13, 0xa1, 0x0e));
+        assert_eq!(cell_colors(&theme, &colors, &cell, Mark::None), (palette::readable(blue, green), green));
+        assert_ne!(palette::readable(blue, green), blue);
+        // Hidden text stays invisible.
+        cell.flags = Flags::HIDDEN;
+        assert_eq!(cell_colors(&theme, &colors, &cell, Mark::None), (green, green));
     }
 
     #[test]
