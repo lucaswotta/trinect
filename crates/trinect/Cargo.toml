@@ -16,7 +16,7 @@ raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
 directories = "6.0"
-rfd = "0.17"
+rfd = "0.18"
 # Already built by epaint; writes the last screen of each connection.
 png = "0.18"
 # Local date and hour of a kept screen ("imagem de hoje 14:32").
