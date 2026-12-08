@@ -2985,11 +2985,7 @@ fn check_progress_ui(
             .single()
             .map(|time| time.format("%H:%M").to_string())
             .unwrap_or_default();
-        let text = if checks.periodic {
-            t!("catalog-checked-at", time = time, minutes = port_check::EVERY.as_secs() / 60)
-        } else {
-            t!("catalog-checked-at-manual", time = time)
-        };
+        let text = t!("catalog-checked-at", time = time);
         // Cut with an ellipsis where the title and its count leave no room.
         ui.add(egui::Label::new(weak(text)).truncate());
     }

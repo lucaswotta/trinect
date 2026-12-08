@@ -392,7 +392,7 @@ struct KeyChanged {
 
 struct Trinect {
     runtime: Runtime,
-    /// The TCP test of each machine, on open, every 5 minutes and on request.
+    /// The TCP test of each machine, on request.
     checker: port_check::Checker,
     sessions: Tabs<Tab>,
     /// The tab shown in the last frame, to release the keyboard and set the
@@ -2855,28 +2855,14 @@ impl Trinect {
         }
     }
 
-    /// Takes the results that arrived and, with the periodic check on,
-    /// starts the automatic round when due; an automatic round over a
-    /// running one is skipped.
+    /// Takes the results that arrived. Rounds start only on request: an
+    /// automatic one would open connections to every machine of a large
+    /// catalog without the user asking.
     fn check_tick(&mut self, ctx: &egui::Context) {
         self.checker.poll();
-        let now = Instant::now();
-        let periodic = self.prefs.periodic_check;
-        if self.checker.automatic_due(periodic, now) {
-            let connections: Vec<&Connection> = self.catalog.connections.iter().collect();
-            self.checker.start(
-                self.runtime.handle(),
-                &connections,
-                &self.catalog.connections,
-                &self.prefs,
-                port_check::Scope::All,
-            );
-        }
-        self.catalog_view.checks = self.checker.view(periodic);
+        self.catalog_view.checks = self.checker.view();
         if self.checker.is_running() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if periodic {
-            ctx.request_repaint_after(self.checker.schedule.wait(now));
         }
     }
 

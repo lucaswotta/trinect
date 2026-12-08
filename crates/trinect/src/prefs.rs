@@ -29,9 +29,6 @@ pub struct Preferences {
     /// "Abrir todas" with more connections than this asks first; 0 never
     /// asks.
     pub open_many_ask_above: usize,
-    /// Checks the state of every connection every `port_check::EVERY`;
-    /// off, only "Verificar tudo" and the group menu check.
-    pub periodic_check: bool,
     /// Debug records of the connections in the log file, from the next
     /// start; `RUST_LOG` overrides it.
     pub verbose_log: bool,
@@ -135,7 +132,6 @@ impl Default for Preferences {
             compress_level: None,
             auto_reconnect: true,
             open_many_ask_above: 10,
-            periodic_check: false,
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
@@ -465,7 +461,6 @@ mod tests {
             compress_level: Some(2),
             auto_reconnect: false,
             open_many_ask_above: 25,
-            periodic_check: true,
             verbose_log: true,
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),

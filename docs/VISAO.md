@@ -44,11 +44,11 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Teclado | Captura total na tela VNC; tecla que libera configurável, Ctrl direito por padrão (F8 fica livre porque aplicativos em tela cheia costumam usá-lo); todos os atalhos editáveis, com aviso de conflito e de tecla reservada |
 | Catálogo | Pastas com cor RGB, tags e busca; arquivo TOML sem segredos; exportar e importar; cadastro em lote por faixa de IPs |
 | Credenciais | Cofre do sistema: Secret Service no Linux, Credential Manager no Windows |
-| Estado das máquinas | Automático: ao abrir e a cada 5 min (configurável ou desligável), até 8 testes ao mesmo tempo; cada teste só abre e fecha uma conexão TCP na porta de cada serviço, pelo salto quando houver; "Verificar tudo" e por grupo |
+| Estado das máquinas | Só quando o usuário pede ("Verificar tudo" ou por grupo), até 8 testes ao mesmo tempo; cada teste só abre e fecha uma conexão TCP na porta de cada serviço, pelo salto quando houver |
 | Visual | Temas Escuro, Claro, Nord, Alto contraste (texto a 7:1) e Dracula; temas personalizados com editor e verificação de contraste; tema do terminal com 16 cores ANSI |
 | Distribuição | GitHub Releases: AppImage, `.deb`, instalador Windows |
 | Atualização | Consulta o GitHub Releases (ligada por padrão, pode desligar), canal estável ou pré-lançamento; no AppImage e no Windows baixa e instala só com a assinatura conferida; o `.deb` mostra o comando do gerenciador de pacotes |
-| Privacidade | Sem telemetria. Por conta própria, só a verificação de atualização e o teste de porta do estado das máquinas acessam a rede |
+| Privacidade | Sem telemetria. Por conta própria, só a verificação de atualização acessa a rede; o teste de porta do estado das máquinas roda só quando o usuário pede |
 | Importação de outros apps | Remmina, mRemoteNG, PuTTY, MobaXterm e CSV, com prévia, duplicatas por host e porta e desfazer; RDP, Telnet e serial ficam de fora |
 
 ## Metas mensuráveis

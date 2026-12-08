@@ -1,12 +1,12 @@
-//! State of the machines: a TCP test on the port of each service, when
-//! the app opens, every few minutes and on request. A test only opens and
-//! closes a connection; nothing is sent.
+//! State of the machines: a TCP test on the port of each service, only
+//! when the user asks. A test only opens and closes a connection; nothing
+//! is sent.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -19,8 +19,6 @@ use crate::target::Jump;
 
 /// Tests running at the same time, as `prefs.checkMax` of the mockup.
 pub const MAX_PARALLEL: usize = 8;
-/// Time between two automatic rounds.
-pub const EVERY: Duration = Duration::from_secs(5 * 60);
 /// A port that does not answer within this is down.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -163,57 +161,16 @@ pub struct Round {
     task: JoinHandle<()>,
 }
 
-/// When the next automatic round is due: right away, then every `every`.
-#[derive(Debug, Clone)]
-pub struct Schedule {
-    every: Duration,
-    next: Option<Instant>,
-}
-
-impl Schedule {
-    pub fn new(every: Duration) -> Self {
-        Self { every, next: None }
-    }
-
-    /// True once per period; the next one counts from `now`.
-    pub fn due(&mut self, now: Instant) -> bool {
-        match self.next {
-            Some(next) if now < next => false,
-            _ => {
-                self.next = Some(now + self.every);
-                true
-            }
-        }
-    }
-
-    /// Time left until the next round, to wake the window for it.
-    pub fn wait(&self, now: Instant) -> Duration {
-        self.next.map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
-    }
-}
-
 /// The last result of each connection and the round in progress.
+#[derive(Default)]
 pub struct Checker {
     pub results: HashMap<String, CheckResult>,
     /// Connections being tested now.
     pub running: HashSet<String>,
     pub round: Option<Round>,
-    pub schedule: Schedule,
-}
-
-impl Default for Checker {
-    fn default() -> Self {
-        Self { results: HashMap::new(), running: HashSet::new(), round: None, schedule: Schedule::new(EVERY) }
-    }
 }
 
 impl Checker {
-    /// Whether the automatic round is due now: only with `periodic` on,
-    /// once per period, and never over a running round.
-    pub fn automatic_due(&mut self, periodic: bool, now: Instant) -> bool {
-        periodic && self.schedule.due(now) && !self.is_running()
-    }
-
     pub fn is_running(&self) -> bool {
         self.round.is_some()
     }
@@ -268,11 +225,9 @@ impl Checker {
         None
     }
 
-    /// What the catalog draws this frame, `periodic` as the preferences
-    /// say.
-    pub fn view(&self, periodic: bool) -> CheckView {
+    /// What the catalog draws this frame.
+    pub fn view(&self) -> CheckView {
         CheckView {
-            periodic,
             states: self.results.iter().map(|(id, result)| (id.clone(), result.state)).collect(),
             running: self.running.clone(),
             progress: self.round.as_ref().map(|round| (round.done, round.total)),
@@ -291,8 +246,6 @@ pub struct CheckView {
     pub progress: Option<(usize, usize)>,
     /// Unix seconds of the newest result.
     pub last_at: Option<u64>,
-    /// The periodic check is on.
-    pub periodic: bool,
 }
 
 impl CheckView {
@@ -317,6 +270,7 @@ impl CheckView {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -355,30 +309,9 @@ mod tests {
     }
 
     #[test]
-    fn checks_only_by_hand_unless_periodic() {
-        let mut checker = Checker::default();
-        let start = Instant::now();
-        assert!(!Preferences::default().periodic_check);
-        assert!(!checker.automatic_due(false, start));
-        assert!(!checker.automatic_due(false, start + 3 * EVERY));
-        assert!(checker.automatic_due(true, start));
-        assert!(!checker.automatic_due(true, start + Duration::from_secs(1)));
-        assert!(checker.automatic_due(true, start + EVERY));
-        let old: Preferences = toml::from_str("auto_reconnect = true\n").unwrap();
-        assert!(!old.periodic_check);
-    }
-
-    #[test]
-    fn schedule_runs_on_open_then_every_period() {
-        let start = Instant::now();
-        let mut schedule = Schedule::new(EVERY);
-        assert!(schedule.due(start));
-        assert!(!schedule.due(start + Duration::from_secs(1)));
-        assert!(!schedule.due(start + EVERY - Duration::from_millis(1)));
-        assert_eq!(schedule.wait(start + Duration::from_secs(60)), EVERY - Duration::from_secs(60));
-        assert!(schedule.due(start + EVERY));
-        assert!(!schedule.due(start + EVERY + Duration::from_secs(1)));
-        assert!(schedule.due(start + 2 * EVERY));
+    fn preferences_with_the_old_periodic_check_still_load() {
+        let old: Preferences = toml::from_str("auto_reconnect = false\nperiodic_check = true\n").unwrap();
+        assert_eq!(old, Preferences { auto_reconnect: false, ..Preferences::default() });
     }
 
     /// A fake server that keeps each connection until the client closes it.
@@ -464,10 +397,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!((round.done, round.total), (2, 2));
-        assert_eq!(checker.view(false).state(&up.id), Some(CheckState::Up));
-        assert_eq!(checker.view(false).state(&down.id), Some(CheckState::Down));
+        assert_eq!(checker.view().state(&up.id), Some(CheckState::Up));
+        assert_eq!(checker.view().state(&down.id), Some(CheckState::Down));
         assert!(checker.running.is_empty());
-        let view = checker.view(false);
+        let view = checker.view();
         assert_eq!(view.progress, None);
         assert_eq!(
             view.summary([up.id.as_str(), down.id.as_str()].into_iter()),
