@@ -67,6 +67,11 @@ enum Reply {
     Viewed(Viewer),
     /// The folder of the terminal's shell, read from the server.
     GoTo(String),
+    /// The shell of `tag` and its folder, or `None` when not found.
+    ShellDir {
+        tag: String,
+        found: Result<Option<(u32, String)>, String>,
+    },
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -237,14 +242,14 @@ pub struct SftpColumn {
     tree_id: egui::Id,
     /// The cursor row is scrolled into view on the next frame.
     reveal: bool,
+    /// The UI the tree was last drawn in, and how far it was scrolled.
+    tree_parent: egui::Id,
+    tree_offset: egui::Vec2,
     /// A window of the column closed: the keyboard goes back to the tree
     /// on the next frame, once the window no longer holds the focus.
     refocus: bool,
     /// The bar of several selected items was shown in the last frame.
     batch_shown: bool,
-    /// The UI the tree was last drawn in, and how far it was scrolled.
-    tree_parent: egui::Id,
-    tree_offset: egui::Vec2,
     /// The folder the session starts in, what `~` stands for.
     home: Option<String>,
     /// Listings asked for and not answered yet.
@@ -260,6 +265,13 @@ pub struct SftpColumn {
     followed: Option<String>,
     /// The environment tag of the active terminal's shell.
     shell_tag: Option<String>,
+    /// The pid of that shell on the server, once found in `/proc`.
+    shell_pid: Option<u32>,
+    /// A read of its folder is under way.
+    probing: bool,
+    probed_at: Option<std::time::Instant>,
+    /// The shell was not found in `/proc`: only OSC 7 follows it.
+    no_proc: bool,
     dialog: Option<Dialog>,
     error: Option<String>,
     transfers: Transfers,
@@ -305,6 +317,8 @@ impl SftpColumn {
             rows: None,
             tree_id: egui::Id::unique(("sftp-tree", number)),
             reveal: false,
+            tree_parent: egui::Id::NULL,
+            tree_offset: egui::Vec2::ZERO,
             refocus: false,
             batch_shown: false,
             home: None,
@@ -315,10 +329,12 @@ impl SftpColumn {
             follow_terminal: true,
             followed: None,
             shell_tag: None,
+            shell_pid: None,
+            probing: false,
+            probed_at: None,
+            no_proc: false,
             dialog: None,
             error: None,
-            tree_parent: egui::Id::NULL,
-            tree_offset: egui::Vec2::ZERO,
             transfers,
             download_dir: download_dir.display().to_string(),
             edit_dir,
@@ -458,17 +474,67 @@ impl SftpColumn {
         }
     }
 
-    /// Follows the terminal's directory when its shell reports it (OSC 7).
+    /// Follows the terminal's directory: as its shell reports it (OSC 7),
+    /// or else as the server's `/proc` shows it.
     pub fn follow(&mut self, cwd: Option<String>) {
-        if self.follow_terminal
-            && let Some(cwd) = cwd
-            && self.followed.as_ref() != Some(&cwd)
-        {
+        if !self.follow_terminal {
+            return;
+        }
+        match cwd {
+            Some(cwd) => self.followed_to(cwd),
+            None => self.probe_terminal_dir(),
+        }
+    }
+
+    fn followed_to(&mut self, cwd: String) {
+        if self.follow_terminal && self.followed.as_ref() != Some(&cwd) {
             self.followed = Some(cwd.clone());
             if self.path.as_ref() != Some(&cwd) {
                 self.go(cwd);
             }
         }
+    }
+
+    /// Reads the folder of a shell that does not report OSC 7, as Debian's
+    /// bash, every [`FOLLOW_PROBE`]: by its pid once it is known, so the
+    /// processes of the server are not all read each time.
+    fn probe_terminal_dir(&mut self) {
+        let Some(tag) = self.shell_tag.clone() else { return };
+        if self.no_proc || self.probing {
+            return;
+        }
+        if let Some(at) = self.probed_at
+            && at.elapsed() < FOLLOW_PROBE
+        {
+            self.ctx.request_repaint_after(FOLLOW_PROBE - at.elapsed());
+            return;
+        }
+        self.probing = true;
+        self.probed_at = Some(std::time::Instant::now());
+        let command = match self.shell_pid {
+            Some(pid) => pid_cwd_command(pid),
+            None => shell_cwd_command(&tag),
+        };
+        let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+        self.runtime.spawn(async move {
+            let result = async { link.connection().await?.exec(&command, None).await }.await;
+            let found = result
+                .map(|exec| shell_cwd(&String::from_utf8_lossy(&exec.output)))
+                .map_err(|error| readable(&error));
+            let _ = tx.send(Reply::ShellDir { tag, found });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Sets the shell [`SftpColumn::follow`] reads, the active terminal
+    /// tab's.
+    pub fn set_shell_tag(&mut self, tag: Option<String>) {
+        if self.shell_tag != tag {
+            self.shell_pid = None;
+            self.no_proc = false;
+            self.probed_at = None;
+        }
+        self.shell_tag = tag;
     }
 
     /// Takes replies and sends edited files back; runs every frame, also
@@ -584,6 +650,24 @@ impl SftpColumn {
             Reply::Owners(owners) => self.owners = owners,
             Reply::Viewed(viewer) => self.viewer = Some(viewer),
             Reply::GoTo(path) => self.go(path),
+            Reply::ShellDir { tag, found } => {
+                self.probing = false;
+                if self.shell_tag.as_ref() == Some(&tag) {
+                    match found {
+                        Ok(Some((pid, cwd))) => {
+                            self.shell_pid = Some(pid);
+                            self.followed_to(cwd);
+                        }
+                        // The shell ended: the next probe looks for it again.
+                        Ok(None) if self.shell_pid.take().is_some() => {}
+                        // A server without `/proc`, or that did not pass the
+                        // tag on (`AcceptEnv`): only OSC 7 is left.
+                        Ok(None) => self.no_proc = true,
+                        // The connection is down: tried again later.
+                        Err(error) => log::debug!("terminal folder: {error}"),
+                    }
+                }
+            }
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
@@ -841,10 +925,6 @@ impl SftpColumn {
         );
     }
 
-    pub fn set_shell_tag(&mut self, tag: Option<String>) {
-        self.shell_tag = tag;
-    }
-
     /// Goes to the folder of the terminal's shell as Linux shows it in
     /// `/proc`, for a shell that does not report OSC 7, as Debian's bash.
     fn go_to_terminal_dir(&self, tag: String) {
@@ -853,7 +933,7 @@ impl SftpColumn {
             let result = async { link.connection().await?.exec(&shell_cwd_command(&tag), None).await }.await;
             let reply = match result {
                 Ok(exec) => match shell_cwd(&String::from_utf8_lossy(&exec.output)) {
-                    Some(path) => Reply::GoTo(path),
+                    Some((_, path)) => Reply::GoTo(path),
                     None => Reply::Failed(t!("sftp-terminal-dir-unknown")),
                 },
                 Err(error) => Reply::Failed(t!("sftp-terminal-dir-unknown-error", error = readable(&error))),
@@ -1120,6 +1200,7 @@ impl SftpColumn {
                     self.row(ui, row, &shown, focused, &mut actions);
                 }
             });
+            self.tree_offset = scrolled.state.clamped_offset();
         }
         if focused && self.dialog.is_none() {
             self.keys(ui, &rows, page, &mut actions);
@@ -1194,18 +1275,20 @@ impl SftpColumn {
                 self.show_hidden = !self.show_hidden;
                 self.rows = None;
             }
-            let can_follow = self.followed.is_some() || !self.follow_terminal;
+            let can_follow = self.followed.is_some()
+                || !self.follow_terminal
+                || (self.shell_tag.is_some() && !self.no_proc);
             let follow = ui
                 .add_enabled_ui(can_follow, |ui| {
                     menu::check(ui, &t!("sftp-follow-hint"), self.follow_terminal)
                 })
                 .inner
-            self.tree_offset = scrolled.state.clamped_offset();
                 .on_disabled_hover_text(t!("sftp-follow-unavailable"));
             if follow.clicked() {
                 self.follow_terminal = !self.follow_terminal;
                 // Picks up the terminal's directory on the next frame.
                 self.followed = None;
+                self.probed_at = None;
             }
             let item = menu::Item::new(Icon::Terminal).enabled(self.shell_tag.is_some());
             if menu::item(ui, &t!("sftp-go-terminal-dir"), item)
@@ -2543,9 +2626,15 @@ fn shell_cwd_command(tag: &str) -> String {
     format!("{each}{wanted}{print}")
 }
 
-/// The folder of the shell among the `pid cwd` lines: programs it runs
+/// `pid cwd` of the shell found before, without reading every process
+/// again; the folder is empty once the process is gone.
+fn pid_cwd_command(pid: u32) -> String {
+    format!(r#"printf '%s %s\n' {pid} "$(readlink /proc/{pid}/cwd)""#) // shell
+}
+
+/// The shell and its folder among the `pid cwd` lines: programs it runs
 /// inherit the tag, and the shell started first, with the lowest pid.
-fn shell_cwd(output: &str) -> Option<String> {
+fn shell_cwd(output: &str) -> Option<(u32, String)> {
     output
         .lines()
         .filter_map(|line| {
@@ -2554,7 +2643,7 @@ fn shell_cwd(output: &str) -> Option<String> {
         })
         .filter(|(_, cwd)| cwd.starts_with('/'))
         .min_by_key(|(pid, _)| *pid)
-        .map(|(_, cwd)| cwd.to_string())
+        .map(|(pid, cwd)| (pid, cwd.to_string()))
 }
 
 /// How much of the end of a file "Ver" shows.
@@ -2604,6 +2693,10 @@ const EDIT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// How often the speed of a transfer is measured.
 const RATE_SECONDS: f64 = 1.0;
+
+/// How often the folder of a shell without OSC 7 is read: a `cd` shows in
+/// the tree within this time, at the cost of one command on the server.
+const FOLLOW_PROBE: Duration = Duration::from_secs(2);
 
 /// `45 s`, `3 min` or `1 h 05 min` for the time a transfer still takes.
 fn time_left(seconds: f64) -> String {
@@ -2754,9 +2847,53 @@ mod tests {
     fn the_shell_is_the_oldest_process_with_its_tag() {
         assert_eq!(
             shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"),
-            Some("/home/ops/app".into())
+            Some((790, "/home/ops/app".into()))
         );
         assert_eq!(shell_cwd(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_folder_of_a_known_shell_is_read_until_it_ends() {
+        let mut child =
+            std::process::Command::new("sleep").arg("30").current_dir(std::env::temp_dir()).spawn().unwrap();
+        let read = |pid: u32| {
+            let output =
+                std::process::Command::new("sh").arg("-c").arg(pid_cwd_command(pid)).output().unwrap();
+            shell_cwd(&String::from_utf8_lossy(&output.stdout))
+        };
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(read(child.id()), Some((child.id(), dir.display().to_string())));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read(child.id()), None);
+    }
+
+    #[test]
+    fn the_tree_follows_a_shell_without_osc_7() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        column.root = Some("/".into());
+        column.set_shell_tag(Some("aba-1".into()));
+        let probed = |tag: &str, found: Option<(u32, &str)>| Reply::ShellDir {
+            tag: tag.into(),
+            found: Ok(found.map(|(pid, cwd)| (pid, cwd.to_string()))),
+        };
+
+        column.reply(probed("aba-1", Some((812, "/var/log"))));
+        assert_eq!((column.path.as_deref(), column.shell_pid), (Some("/var/log"), Some(812)));
+        // An answer about the shell of a tab no longer active is dropped.
+        column.reply(probed("aba-0", Some((700, "/etc"))));
+        assert_eq!(column.path.as_deref(), Some("/var/log"));
+        // The shell went away: it is looked for again among the processes.
+        column.reply(probed("aba-1", None));
+        assert_eq!((column.shell_pid, column.no_proc), (None, false));
+        // Not found among them either: a server without /proc.
+        column.reply(probed("aba-1", None));
+        assert!(column.no_proc);
+        column.set_shell_tag(Some("aba-2".into()));
+        assert!(!column.no_proc, "another shell is looked for");
     }
 
     #[cfg(target_os = "linux")]
@@ -2775,7 +2912,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
-        assert_eq!(found.map(std::path::PathBuf::from), Some(dir.canonicalize().unwrap()));
+        assert_eq!(found.map(|(_, cwd)| std::path::PathBuf::from(cwd)), Some(dir.canonicalize().unwrap()));
     }
 
     #[test]
@@ -2870,7 +3007,6 @@ mod tests {
         assert_eq!(remotes, ["/tmp/pasta/a.txt", "/tmp/pasta/sub/b.txt"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
-}
 
     /// A column on a port nobody listens on, as no test reaches a server.
     fn offline_column(runtime: &tokio::runtime::Runtime, ctx: &egui::Context) -> SftpColumn {
@@ -2925,3 +3061,4 @@ mod tests {
         frame(&mut column, "side");
         assert_eq!(column.tree_offset.y, revealed);
     }
+}

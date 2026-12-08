@@ -20,7 +20,7 @@ sftp-upload-to = Upload files to { $dir }
 sftp-more = New folder, hidden files and follow the terminal
 sftp-hidden-hint = Show hidden files
 sftp-follow-hint = Follow the terminal's folder
-sftp-follow-unavailable = The server shell does not report its folder (OSC 7). In bash, add to ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
+sftp-follow-unavailable = The server shell does not report its folder (OSC 7) and was not found in /proc (a server without Linux or without AcceptEnv LC_*). In bash, add to ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
 sftp-go-terminal-dir = Go to the terminal folder
 sftp-go-terminal-dir-hint = Reads the folder of the terminal shell from the server's /proc (Linux), for a shell that does not report OSC 7.
 sftp-terminal-dir-unknown = The terminal folder was not found: the server is not Linux or did not accept the LC_TRINECT_TAB variable.

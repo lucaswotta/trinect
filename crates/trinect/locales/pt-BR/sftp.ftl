@@ -20,7 +20,7 @@ sftp-upload-to = Enviar arquivos para { $dir }
 sftp-more = Nova pasta, arquivos ocultos e seguir o terminal
 sftp-hidden-hint = Mostrar arquivos ocultos
 sftp-follow-hint = Seguir a pasta do terminal
-sftp-follow-unavailable = O shell do servidor não informa a pasta (OSC 7). No bash, acrescente ao ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
+sftp-follow-unavailable = O shell do servidor não informa a pasta (OSC 7) e não foi achado em /proc (servidor sem Linux ou sem AcceptEnv LC_*). No bash, acrescente ao ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
 sftp-go-terminal-dir = Ir para a pasta do terminal
 sftp-go-terminal-dir-hint = Lê a pasta do shell do terminal em /proc do servidor (Linux), para um shell que não informa OSC 7.
 sftp-terminal-dir-unknown = A pasta do terminal não foi encontrada: o servidor não é Linux ou não aceitou a variável LC_TRINECT_TAB.
