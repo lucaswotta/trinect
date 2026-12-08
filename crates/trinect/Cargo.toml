@@ -48,7 +48,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 x11-dl = "2.21"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
