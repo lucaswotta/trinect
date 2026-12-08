@@ -3469,12 +3469,12 @@ mod tests {
         let mut view = CatalogView::default();
         let order =
             |view: &CatalogView| view.list_order(&catalog, &picks).iter().map(name).collect::<Vec<_>>();
-        assert_eq!(order(&view), ["A1", "B2", "B1", "Solta"], "sections by group, catalog order inside");
-        view.sort = Some(Sort { key: SortKey::Name, ascending: true });
-        assert_eq!(order(&view), ["A1", "B1", "B2", "Solta"]);
+        assert_eq!(order(&view), ["A1", "B1", "B2", "Solta"], "sections by group, by name inside");
+        view.sort = Some(Sort { key: SortKey::Name, ascending: false });
+        assert_eq!(order(&view), ["A1", "B2", "B1", "Solta"]);
         // A group picked from the sidebar while another one is shown.
         view.filter = Filter::Group("B".into());
-        assert_eq!(order(&view), ["B1", "B2", "A1", "Solta"]);
+        assert_eq!(order(&view), ["B2", "B1", "A1", "Solta"]);
     }
 
     #[test]
