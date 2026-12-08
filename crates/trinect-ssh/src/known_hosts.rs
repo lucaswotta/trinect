@@ -47,6 +47,11 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> Result<Host
     Ok(HostKeyStatus::Changed { recorded: recorded.iter().map(|(_, key)| fingerprint(key)).collect() })
 }
 
+/// Whether the file records any key for `host` and `port`.
+pub fn is_recorded(path: &Path, host: &str, port: u16) -> Result<bool, Error> {
+    Ok(!russh::keys::known_hosts::known_host_keys_path(host, port, path)?.is_empty())
+}
+
 pub fn learn(path: &Path, host: &str, port: u16, key: &PublicKey) -> Result<(), Error> {
     russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path)?;
     Ok(())

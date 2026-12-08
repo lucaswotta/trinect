@@ -114,6 +114,18 @@ async fn server_handshake(
     kind: u8,
     subtype: u8,
 ) -> (Vec<u8>, Direction, Direction) {
+    let (credentials, to_client, from_client, _) =
+        server_handshake_keyed(server, offered, kind, subtype).await;
+    (credentials, to_client, from_client)
+}
+
+/// `server_handshake`, also returning the key blob the client sent.
+async fn server_handshake_keyed(
+    server: &mut DuplexStream,
+    offered: &[u8],
+    kind: u8,
+    subtype: u8,
+) -> (Vec<u8>, Direction, Direction, Vec<u8>) {
     let wide = matches!(kind, 129 | 130);
     server.write_all(b"RFB 005.000\n").await.unwrap();
     assert_eq!(read_n(server, 12).await, b"RFB 003.008\n");
@@ -161,7 +173,7 @@ async fn server_handshake(
     assert_eq!(from_client.open(server).await, hash(wide, &[&client_blob, &server_blob]));
     server.write_all(&to_client.seal(&[subtype])).await.unwrap();
     let credentials = from_client.open(server).await;
-    (credentials, to_client, from_client)
+    (credentials, to_client, from_client, client_blob)
 }
 
 fn server_init(name: &str) -> Vec<u8> {
@@ -313,4 +325,57 @@ async fn ra2_without_a_key_check_is_not_counted_as_encrypted() {
     assert_eq!(session.security, "RA2");
     assert!(!session.encrypted, "a key nobody checked does not prove the server");
     server_task.await.unwrap();
+}
+
+/// Each handshake used to generate a 2048-bit client key, which on a slow
+/// machine took most of a reconnect attempt's time limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_key_is_generated_once() {
+    let mut blobs = Vec::new();
+    for _ in 0..2 {
+        let (client_io, mut server) = duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let (_, mut to_client, mut from_client, client_blob) =
+                server_handshake_keyed(&mut server, &[5], 5, 1).await;
+            let mut plain = 0u32.to_be_bytes().to_vec();
+            plain.extend(server_init("web"));
+            server.write_all(&to_client.seal(&plain)).await.unwrap();
+            from_client.read_plain(&mut server, 1).await;
+            client_blob
+        });
+        let session = connect(client_io, credentials(), |_| {}).await.unwrap();
+        blobs.push(server_task.await.unwrap());
+        drop(session);
+    }
+    assert_eq!(blobs[0], blobs[1]);
+}
+
+/// A server whose RSA-AES key is trusted and that answers with VncAuth
+/// alone may be someone in the middle: the DES response would let them
+/// break the password offline, so nothing is sent.
+#[tokio::test]
+async fn known_rsa_aes_server_offering_only_vnc_auth_gets_nothing() {
+    for version in [&b"RFB 003.008\n"[..], b"RFB 003.003\n"] {
+        let (client_io, mut server) = duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            server.write_all(version).await.unwrap();
+            read_n(&mut server, 12).await;
+            match version {
+                b"RFB 003.003\n" => server.write_all(&2u32.to_be_bytes()).await.unwrap(),
+                _ => server.write_all(&[1, 2]).await.unwrap(),
+            }
+            server.write_all(&[7u8; 16]).await.unwrap();
+            let mut rest = Vec::new();
+            server.read_to_end(&mut rest).await.unwrap();
+            rest
+        });
+        let config = Config { require_rsa_aes: true, ..credentials() };
+        let result = connect(client_io, config, |_| {}).await;
+        assert!(
+            matches!(&result, Err(Error::RsaAesWithdrawn(offered)) if offered == &[2]),
+            "{:?}",
+            result.err()
+        );
+        assert!(server_task.await.unwrap().is_empty(), "no answer to the VncAuth challenge");
+    }
 }

@@ -2278,6 +2278,12 @@ fn transfers_max_height(below_path: f32) -> f32 {
 }
 
 fn human_size(bytes: u64) -> String {
+    human_size_in(crate::i18n::locale(), bytes)
+}
+
+/// The decimal separator follows the interface language: "1,5 MB" in
+/// Portuguese, "1.5 MB" in English.
+fn human_size_in(locale: crate::i18n::Locale, bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -2285,7 +2291,14 @@ fn human_size(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]).replace('.', ",") }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
+    let text = format!("{value:.1} {}", UNITS[unit]);
+    match locale {
+        crate::i18n::Locale::PtBr => text.replace('.', ","),
+        crate::i18n::Locale::En => text,
+    }
 }
 
 /// `AAAA-MM-DD HH:MM` in UTC.
@@ -2355,6 +2368,9 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1,5 KB");
         assert_eq!(human_size(1 << 30), "1,0 GB");
+        // The comma used to show with the interface in English too.
+        assert_eq!(human_size_in(crate::i18n::Locale::En, 1536), "1.5 KB");
+        assert_eq!(human_size_in(crate::i18n::Locale::PtBr, 1536), "1,5 KB");
         assert_eq!(mode_string(0o754), "rwxr-xr--");
         assert_eq!(date(Some(0)), "1970-01-01 00:00");
     }

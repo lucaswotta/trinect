@@ -1176,6 +1176,11 @@ impl ConnectionForm {
                     .desired_width(f32::INFINITY)
             });
             secret_row(ui, &t!("catalog-form-password"), &mut self.secrets[0], &saved_hint);
+            self.text_row(ui, &t!("editor-vnc-ca"), None, false, |draft| {
+                egui::TextEdit::singleline(&mut draft.connection.vnc.ca_file)
+                    .hint_text(t!("editor-vnc-ca-hint"))
+                    .desired_width(f32::INFINITY)
+            });
             if let Some(group) = self.credential_group() {
                 let label = group.replace('/', " / ");
                 if !uses_ssh {

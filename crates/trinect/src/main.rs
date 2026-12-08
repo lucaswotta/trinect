@@ -1308,9 +1308,13 @@ impl Trinect {
             return self.fail(id, failure::Stage::Lost, reason);
         }
         let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) else { return };
-        let Some((_, view)) = &mut session.vnc else { return };
+        let Some((rfb, view)) = &mut session.vnc else { return };
         match event {
             Event::CutText(text) => view.remote_clipboard(ctx, text),
+            Event::CutTextTooLong { length } => {
+                let text = t!("vnc-cut-text-too-long", size = length.div_ceil(1 << 20));
+                self.notices.push(NoticeKind::Warn, text, None, Instant::now());
+            }
             Event::CursorChanged => view.cursor_changed(),
             Event::Reconnecting { attempt, error, delay } => {
                 view.status = Some(lost_reason(&failure::vnc_error(&error)));
@@ -1321,7 +1325,9 @@ impl Trinect {
                 view.retry = None;
                 view.gave_up = true;
             }
-            Event::Reconnected => {
+            Event::Reconnected { security, encrypted } => {
+                // The header's lock shows the connection of now.
+                (rfb.security, rfb.encrypted) = (security, encrypted);
                 view.status = None;
                 view.retry = None;
                 view.gave_up = false;
@@ -5454,6 +5460,18 @@ impl VncTrust {
         })))
     }
 
+    /// Whether an RSA-AES key of the server is recorded. The server then
+    /// has shown it speaks RSA-AES, and one that stops offering it may be
+    /// someone else answering in its place. A file that cannot be read
+    /// fails the opening: taking it as "not recorded" would drop that
+    /// protection without a word.
+    fn rsa_aes_known(&self, host: &str, port: u16) -> Result<bool, failure::Failed> {
+        let Some(path) = &self.known_hosts else { return Ok(false) };
+        known_hosts::is_recorded(path, host, port).map_err(|error| {
+            failure::Failed::new(failure::Reason::Other, format!("{}: {error}", path.display()))
+        })
+    }
+
     /// Asks about a key the check turned down; `Ok` once it is recorded.
     async fn decide(self, host: &str, port: u16, offered: &trinect_rfb::ServerKey) -> Result<(), String> {
         let Some(path) = self.known_hosts else {
@@ -5502,6 +5520,29 @@ fn vnc_key_status(
     known_hosts::check(path, host, port, &key)
 }
 
+/// How a session tab reconnects. Every attempt gets as long as the first
+/// connection: over a slow link or a tunnel the handshake takes more than
+/// the library's 2 s default, and the attempts would expire one by one.
+fn reconnect_policy() -> ReconnectPolicy {
+    ReconnectPolicy {
+        first_delay: RETRY_DELAY,
+        max_delay: RETRY_DELAY,
+        max_failures: RETRY_MAX,
+        attempt_timeout: CONNECT_TIMEOUT,
+        ..ReconnectPolicy::default()
+    }
+}
+
+/// The CA file of the connection, read at every opening so a renewed CA is
+/// picked up without editing the connection.
+fn read_ca(path: Option<&Path>) -> Result<Option<Vec<u8>>, failure::Failed> {
+    let Some(path) = path else { return Ok(None) };
+    std::fs::read(path).map(Some).map_err(|error| {
+        let detail = format!("{}: {error}", path.display());
+        failure::Failed::new(failure::Reason::Other, t!("vnc-error-invalid-ca", detail = detail))
+    })
+}
+
 /// Opens the RFB session, through the SSH tunnel when there is a link. An
 /// RSA-AES key not yet trusted is asked about outside the connect timeout,
 /// and the session is opened again once it is accepted.
@@ -5521,8 +5562,10 @@ pub(crate) async fn open_vnc(
         jpeg_quality: options.jpeg_quality,
         compress_level: options.compress_level,
         update_interval: options.update_interval,
-        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: None },
+        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
+        require_rsa_aes: trust.rsa_aes_known(&host, vnc_port)?,
+        private_link: link.is_some(),
         ..Config::default()
     };
     let described = match link {
@@ -5563,13 +5606,7 @@ pub(crate) async fn open_vnc(
         let on_event = move |event| on_event(event);
         let connecting = async move {
             if options.reconnect {
-                let policy = ReconnectPolicy {
-                    first_delay: RETRY_DELAY,
-                    max_delay: RETRY_DELAY,
-                    max_failures: RETRY_MAX,
-                    ..ReconnectPolicy::default()
-                };
-                trinect_rfb::connect_with_reconnect(dial, config, policy, on_event).await
+                trinect_rfb::connect_with_reconnect(dial, config, reconnect_policy(), on_event).await
             } else {
                 let stream = dial().await.map_err(trinect_rfb::Error::from)?;
                 trinect_rfb::connect(stream, config, on_event).await
@@ -5628,6 +5665,23 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_attempt_gets_as_long_as_the_first_connection() {
+        assert_eq!(reconnect_policy().attempt_timeout, CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn vnc_ca_file_that_cannot_be_read_names_the_field() {
+        assert_eq!(read_ca(None).unwrap(), None);
+        let missing = std::env::temp_dir().join(format!("trinect-no-ca-{}.pem", std::process::id()));
+        let failed = read_ca(Some(&missing)).unwrap_err();
+        assert!(failed.message.contains("Editar > VNC"), "{}", failed.message);
+        let path = std::env::temp_dir().join(format!("trinect-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, b"pem").unwrap();
+        assert_eq!(read_ca(Some(&path)).unwrap().as_deref(), Some(&b"pem"[..]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn vnc_server_key_is_asked_once_then_checked_and_a_change_blocks() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let dir = std::env::temp_dir().join(format!("trinect-vnc-key-{}", std::process::id()));
@@ -5639,6 +5693,7 @@ mod tests {
 
         let check = vnc_trust(&path, true, Arc::clone(&changed)).check("srv", 5900).unwrap();
         assert!(!(check.0)(&first), "an unknown key does not pass the handshake");
+        assert!(!vnc_trust(&path, true, Arc::clone(&changed)).rsa_aes_known("srv", 5900).unwrap());
 
         let refused =
             runtime.block_on(vnc_trust(&path, false, Arc::clone(&changed)).decide("srv", 5900, &first));
@@ -5647,6 +5702,9 @@ mod tests {
 
         runtime.block_on(vnc_trust(&path, true, Arc::clone(&changed)).decide("srv", 5900, &first)).unwrap();
         assert!((check.0)(&first));
+        let trust = vnc_trust(&path, true, Arc::clone(&changed));
+        assert!(trust.rsa_aes_known("srv", 5900).unwrap(), "a recorded key makes RSA-AES required");
+        assert!(!trust.rsa_aes_known("srv", 5901).unwrap() && !trust.rsa_aes_known("other", 5900).unwrap());
         assert!(!(check.0)(&second));
 
         let blocked =
@@ -5657,6 +5715,20 @@ mod tests {
         assert!(!(check.0)(&second));
         // The SSH key of the same host on port 22 is a separate entry.
         assert!(matches!(vnc_key_status(&path, "srv", 22, &first), Ok(trinect_ssh::HostKeyStatus::Unknown)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A known_hosts that did not parse used to read as "no RSA-AES key",
+    /// which silently stopped requiring RSA-AES.
+    #[test]
+    fn an_unreadable_known_hosts_fails_instead_of_dropping_rsa_aes() {
+        let dir = std::env::temp_dir().join(format!("trinect-vnc-bad-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        std::fs::write(&path, "[srv]:5900 ssh-rsa not-base64\n").unwrap();
+        let changed = Arc::new(std::sync::Mutex::new(None));
+        let failed = vnc_trust(&path, true, changed).rsa_aes_known("srv", 5900).unwrap_err();
+        assert!(failed.message.contains("known_hosts"), "{}", failed.message);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

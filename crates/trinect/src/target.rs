@@ -82,6 +82,8 @@ pub struct Target {
     pub vnc_port: u16,
     pub vnc_user: Option<String>,
     pub vnc_password: Option<String>,
+    /// CA for the VeNCrypt X509 subtypes.
+    pub vnc_ca: Option<std::path::PathBuf>,
     /// The SSH login, when SFTP, the terminal or the tunnel need it.
     pub ssh: Option<trinect_ssh::Config>,
     pub tunnel: bool,
@@ -177,6 +179,7 @@ impl Target {
             vnc_port: connection.vnc.port,
             vnc_user: Some(connection.vnc.user.trim().to_string()).filter(|user| !user.is_empty()),
             vnc_password: secrets.vnc_password,
+            vnc_ca: Some(connection.vnc.ca_file.trim()).filter(|path| !path.is_empty()).map(Into::into),
             ssh,
             tunnel: connection.tunnels_vnc(),
             jump: if needs_ssh { jump } else { None },
@@ -232,6 +235,18 @@ mod tests {
         let vnc_only = Connection { services: Services::default(), ..connection };
         let target = Target::from_connection(&vnc_only, &prefs, Secrets::default(), None).unwrap();
         assert!(!target.tunnel && target.ssh.is_none());
+        assert_eq!(target.vnc_ca, None);
+    }
+
+    /// The CA field of the editor reaches the VeNCrypt X509 configuration;
+    /// before it there was nowhere to set it.
+    #[test]
+    fn vnc_ca_file_reaches_the_target() {
+        let mut connection = Connection { host: "192.0.2.10".into(), ..Connection::new() };
+        connection.vnc.ca_file = " /etc/vnc/ca.pem ".into();
+        let target =
+            Target::from_connection(&connection, &Preferences::default(), Secrets::default(), None).unwrap();
+        assert_eq!(target.vnc_ca.as_deref(), Some(std::path::Path::new("/etc/vnc/ca.pem")));
     }
 
     #[test]

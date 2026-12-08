@@ -30,7 +30,7 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Plataformas | Linux e Windows |
 | Interface | `egui`/`eframe`, binário único |
 | Idioma | pt-BR por padrão, inglês como opção |
-| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) e RSA-AES (tipos 5, 6, 129 e 130); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
+| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) RSA-AES (tipos 5, 6, 129 e 130) e MS-Logon II do UltraVNC (tipo 113, só por túnel SSH); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
 | RealVNC | RA2 e RA2-256 do RealVNC Server pela descrição pública "RSA-AES" do rfbproto, com usuário e senha; as variantes em duas etapas (13 e 133) ficam de fora por não terem formato publicado |
 | VeNCrypt anônimo | TLSNone, TLSVnc e TLSPlain ficam de fora: exigem Diffie-Hellman anônimo, que o `rustls` não implementa, e OpenSSL complicaria o build no Windows. Nesses servidores a criptografia vem do túnel SSH |
 | Túnel | VNC pelo túnel SSH quando a conexão tem SSH; opção por conexão, ligada por padrão |

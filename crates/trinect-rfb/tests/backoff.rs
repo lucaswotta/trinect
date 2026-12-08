@@ -192,7 +192,7 @@ async fn backs_off_gives_up_and_resets_after_a_frame() {
     script.push(&[Server::OneFrameThenClose]);
     let retried_at = Instant::now();
     session.retry();
-    next_matching(&mut events, |event| matches!(event, Event::Reconnected)).await;
+    next_matching(&mut events, |event| matches!(event, Event::Reconnected { .. })).await;
     // That session got a frame, so the next attempt waits the shortest delay
     // again; it reaches a silent server and fails.
     next_matching(&mut events, |event| matches!(event, Event::Reconnecting { attempt: 2, .. })).await;
