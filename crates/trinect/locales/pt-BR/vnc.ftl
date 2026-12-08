@@ -16,6 +16,16 @@ wall-ask-title = Abrir no mural
 wall-ask-add-title = Adicionar ao mural
 wall-ask-note = Cada tela marcada abre uma conexão VNC ao vivo, só para olhar. Tudo desconecta ao fechar o mural. O mural mostra até { $max } telas.
 wall-ask-note-add = Cada tela marcada abre uma conexão VNC ao vivo, só para olhar. Tudo desconecta ao fechar o mural. Cabem mais { $room } (limite de { $max }).
+wall-ask-filter = Filtrar por nome, endereço ou tag
+wall-ask-no-match = Nenhuma tela com esse filtro.
+wall-ask-check-all = Marcar todas
+wall-ask-check-all-hint = Marca as mostradas, na ordem, até o limite de { $max } telas
+wall-ask-check-up = Só as no ar
+wall-ask-check-up-hint = Marca só as que responderam na última verificação
+wall-ask-range-hint = Shift+clique marca ou desmarca o intervalo desde o último clique
+wall-ask-uncheck-all = Desmarcar todas
+wall-ask-uncheck-all-hint = Desmarca as mostradas
+wall-ask-limited = Nem todas couberam: ficaram marcadas as primeiras até o limite de { $max } telas.
 wall-ask-skipped = { $count ->
     [one] 1 sem tela (só SSH) ou já no mural ficou de fora.
    *[other] { $count } sem tela (só SSH) ou já no mural ficaram de fora.

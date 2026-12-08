@@ -1030,9 +1030,22 @@ pub struct Candidate {
     pub id: String,
     pub name: String,
     pub host: String,
+    pub tags: Vec<String>,
     /// Down at the last check, or its tab failed: unchecked, with a warning.
     pub down: Option<String>,
+    /// Answered at the last check, for "Only the ones up".
+    pub up: bool,
     pub checked: bool,
+}
+
+impl Candidate {
+    /// `needle` is already lowercase.
+    fn matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.name.to_lowercase().contains(needle)
+            || self.host.to_lowercase().contains(needle)
+            || self.tags.iter().any(|tag| tag.to_lowercase().contains(needle))
+    }
 }
 
 /// The Open in the wall (or Add to the wall) dialog.
@@ -1044,26 +1057,86 @@ pub struct WallAsk {
     /// dialog chooses the rate.
     pub existing: Option<usize>,
     pub rate: WallRate,
+    /// Narrows the list by name, host or tag.
+    pub filter: String,
+    /// The row a Shift+click checks or unchecks from.
+    anchor: Option<usize>,
+    /// The last bulk check stopped at the limit.
+    limited: bool,
 }
 
 impl WallAsk {
     /// The first ones that fit come checked, unless they were down.
     pub fn new(
-        candidates: Vec<(String, String, String, Option<String>)>,
+        mut candidates: Vec<Candidate>,
         skipped: usize,
         existing: Option<usize>,
         rate: WallRate,
     ) -> Self {
         let room = WALL_MAX - existing.unwrap_or(0);
-        let candidates = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, name, host, down))| {
-                let checked = index < room && down.is_none();
-                Candidate { id, name, host, down, checked }
-            })
-            .collect();
-        Self { candidates, skipped, existing, rate }
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            candidate.checked = index < room && candidate.down.is_none();
+        }
+        Self { candidates, skipped, existing, rate, filter: String::new(), anchor: None, limited: false }
+    }
+
+    /// The rows the filter leaves, by index.
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        (0..self.candidates.len()).filter(|&index| self.candidates[index].matches(&needle)).collect()
+    }
+
+    /// Sets the shown rows of `rows` to `checked`, checking only while the
+    /// wall has room; the rows that did not fit stay unchecked.
+    fn set_rows(&mut self, rows: impl IntoIterator<Item = usize>, checked: impl Fn(&Candidate) -> bool) {
+        let mut total = self.total();
+        self.limited = false;
+        for index in rows {
+            let candidate = &mut self.candidates[index];
+            let wanted = checked(candidate);
+            if wanted == candidate.checked {
+                continue;
+            }
+            if wanted && total >= WALL_MAX {
+                self.limited = true;
+                continue;
+            }
+            candidate.checked = wanted;
+            if wanted { total += 1 } else { total -= 1 }
+        }
+    }
+
+    /// Checks the shown rows in order until the wall is full.
+    pub fn check_all(&mut self) {
+        self.set_rows(self.visible(), |_| true);
+    }
+
+    pub fn uncheck_all(&mut self) {
+        self.set_rows(self.visible(), |_| false);
+    }
+
+    /// Checks only the shown rows that answered at the last check.
+    pub fn check_up(&mut self) {
+        let visible = self.visible();
+        // Unchecking first frees the room the ones up need.
+        self.set_rows(visible.iter().copied(), |candidate| candidate.checked && candidate.up);
+        self.set_rows(visible, |candidate| candidate.up);
+    }
+
+    /// Records a click on `index`; with Shift the shown rows since the
+    /// previous click take its new state.
+    pub fn clicked(&mut self, index: usize, shift: bool) {
+        self.limited = false;
+        let Some(anchor) = self.anchor.filter(|_| shift) else {
+            self.anchor = Some(index);
+            return;
+        };
+        let checked = self.candidates[index].checked;
+        let (low, high) = (anchor.min(index), anchor.max(index));
+        let rows: Vec<_> = self.visible().into_iter().filter(|row| (low..=high).contains(row)).collect();
+        // The clicked row already changed and holds its place in the count.
+        self.set_rows(rows, |_| checked);
+        self.anchor = Some(index);
     }
 
     pub fn checked(&self) -> Vec<String> {
@@ -1078,6 +1151,27 @@ impl WallAsk {
 
     fn total(&self) -> usize {
         self.checked().len() + self.existing.unwrap_or(0)
+    }
+
+    /// The filter field and the buttons that check many rows at once.
+    fn tools_ui(&mut self, ui: &mut egui::Ui) {
+        let edit = egui::TextEdit::singleline(&mut self.filter).hint_text(t!("wall-ask-filter"));
+        components::form_field(ui, edit.desired_width(ui.available_width()), false);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = style::SPACE_2;
+            let check_all = components::button(t!("wall-ask-check-all")).small();
+            if ui.add(check_all).on_hover_text(t!("wall-ask-check-all-hint", max = WALL_MAX)).clicked() {
+                self.check_all();
+            }
+            let check_up = components::button(t!("wall-ask-check-up")).small();
+            if ui.add(check_up).on_hover_text(t!("wall-ask-check-up-hint")).clicked() {
+                self.check_up();
+            }
+            let uncheck_all = components::button(t!("wall-ask-uncheck-all")).small();
+            if ui.add(uncheck_all).on_hover_text(t!("wall-ask-uncheck-all-hint")).clicked() {
+                self.uncheck_all();
+            }
+        });
     }
 
     /// Draws the dialog; `Some(true)` opens the checked ones, `Some(false)`
@@ -1099,6 +1193,7 @@ impl WallAsk {
                 };
                 components::note(ui, &note);
                 let theme = theme::current(ui.ctx());
+                self.tools_ui(ui);
                 let list = egui::Frame::NONE
                     .stroke(egui::Stroke::new(style::STROKE_THIN, theme.border.color32()))
                     .corner_radius(style::RADIUS_M)
@@ -1110,10 +1205,19 @@ impl WallAsk {
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.spacing_mut().interact_size.y = style::CONTROL_HEIGHT_SMALL;
-                            for candidate in &mut self.candidates {
+                            let visible = self.visible();
+                            if visible.is_empty() {
+                                ui.weak(t!("wall-ask-no-match"));
+                            }
+                            let mut click = None;
+                            for index in visible {
+                                let candidate = &mut self.candidates[index];
                                 ui.horizontal(|ui| {
                                     ui.set_height(style::CONTROL_HEIGHT_SMALL);
-                                    ui.checkbox(&mut candidate.checked, "");
+                                    let checkbox = ui.checkbox(&mut candidate.checked, "");
+                                    if checkbox.on_hover_text(t!("wall-ask-range-hint")).clicked() {
+                                        click = Some(index);
+                                    }
                                     ui.label(
                                         egui::RichText::new(&candidate.name)
                                             .strong()
@@ -1135,9 +1239,17 @@ impl WallAsk {
                                     });
                                 });
                             }
+                            if let Some(index) = click {
+                                let shift = ui.input(|input| input.modifiers.shift);
+                                self.clicked(index, shift);
+                            }
                         },
                     );
                 });
+                if self.limited {
+                    let text = egui::RichText::new(t!("wall-ask-limited", max = WALL_MAX));
+                    ui.add(egui::Label::new(text.color(theme.warn.color32())).wrap());
+                }
                 if self.skipped > 0 {
                     components::note(ui, &t!("wall-ask-skipped", count = self.skipped));
                 }
@@ -1287,13 +1399,104 @@ mod tests {
         assert_eq!(WallRate::Half.interval(), Duration::from_secs(2));
     }
 
-    fn candidate(index: usize, down: bool) -> (String, String, String, Option<String>) {
-        (
-            format!("c{index}"),
-            format!("Estação {index}"),
-            format!("10.0.0.{index}"),
-            down.then(|| "fora do ar".into()),
-        )
+    fn candidate(index: usize, down: bool) -> Candidate {
+        Candidate {
+            id: format!("c{index}"),
+            name: format!("Estação {index}"),
+            host: format!("10.0.0.{index}"),
+            tags: vec![if index.is_multiple_of(2) { "Caixa" } else { "Balcão" }.into()],
+            down: down.then(|| "fora do ar".into()),
+            up: !down,
+            checked: false,
+        }
+    }
+
+    fn ids(indexes: impl IntoIterator<Item = usize>) -> Vec<String> {
+        indexes.into_iter().map(|index| format!("c{index}")).collect()
+    }
+
+    #[test]
+    fn check_all_stops_at_the_limit_and_says_so() {
+        let mut ask =
+            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.uncheck_all();
+        assert!(ask.checked().is_empty());
+        ask.check_all();
+        assert_eq!(ask.checked(), ids(0..WALL_MAX));
+        assert!(ask.limited);
+        assert_eq!(ask.over(), None);
+
+        // Adding to a wall with 7 screens: only 2 more fit.
+        let mut ask =
+            WallAsk::new((0..5).map(|index| candidate(index, false)).collect(), 0, Some(7), WallRate::One);
+        ask.uncheck_all();
+        assert!(!ask.limited);
+        ask.check_all();
+        assert_eq!(ask.checked(), ids(0..2));
+    }
+
+    #[test]
+    fn the_filter_narrows_by_name_host_or_tag_and_the_buttons_act_on_what_it_shows() {
+        let mut ask =
+            WallAsk::new((0..6).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.filter = "balcão".into();
+        assert_eq!(ask.visible(), [1, 3, 5]);
+        ask.filter = " 10.0.0.4 ".into();
+        assert_eq!(ask.visible(), [4]);
+        ask.filter = "ESTAÇÃO 2".into();
+        assert_eq!(ask.visible(), [2]);
+
+        ask.filter = "caixa".into();
+        ask.uncheck_all();
+        assert_eq!(ask.checked(), ids([1, 3, 5]));
+        ask.filter.clear();
+        ask.uncheck_all();
+        assert!(ask.checked().is_empty());
+    }
+
+    #[test]
+    fn only_the_ones_up_skips_the_down_and_the_unchecked() {
+        let mut candidates: Vec<_> = (0..12).map(|index| candidate(index, index % 3 == 0)).collect();
+        // Never checked: neither down nor up.
+        candidates[1].up = false;
+        let mut ask = WallAsk::new(candidates, 0, None, WallRate::One);
+        ask.check_all();
+        ask.check_up();
+        assert_eq!(ask.checked(), ids([2, 4, 5, 7, 8, 10, 11]));
+        assert!(!ask.limited);
+    }
+
+    #[test]
+    fn shift_click_sets_the_range_since_the_last_click_within_the_limit() {
+        let mut ask =
+            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.uncheck_all();
+        ask.candidates[2].checked = true;
+        ask.clicked(2, false);
+        ask.candidates[5].checked = true;
+        ask.clicked(5, true);
+        assert_eq!(ask.checked(), ids(2..=5));
+
+        // Unchecking with Shift clears the range back to the last click.
+        ask.candidates[3].checked = false;
+        ask.clicked(3, true);
+        assert_eq!(ask.checked(), ids([2]));
+
+        // A range past the limit checks only what fits.
+        ask.candidates[11].checked = true;
+        ask.clicked(11, true);
+        assert_eq!(ask.checked().len(), WALL_MAX);
+        assert!(ask.limited);
+        assert_eq!(ask.over(), None);
+
+        // Rows hidden by the filter stay as they were.
+        ask.uncheck_all();
+        ask.filter = "caixa".into();
+        ask.candidates[0].checked = true;
+        ask.clicked(0, false);
+        ask.candidates[6].checked = true;
+        ask.clicked(6, true);
+        assert_eq!(ask.checked(), ids([0, 2, 4, 6]));
     }
 
     #[test]

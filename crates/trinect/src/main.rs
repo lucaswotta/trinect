@@ -1028,25 +1028,34 @@ impl Trinect {
     /// and are not on the wall yet.
     fn ask_wall(&mut self, ids: &[String]) {
         let wall = self.wall.as_ref();
-        let candidates: Vec<_> = ids
+        // In the order of the catalog, whatever order the picks came in.
+        let candidates: Vec<_> = self
+            .catalog
+            .connections
             .iter()
-            .filter_map(|id| self.catalog.get(id))
+            .filter(|connection| ids.contains(&connection.id))
             .filter(|connection| {
                 connection.services.vnc && !wall.is_some_and(|wall| wall.contains(&connection.id))
             })
             .map(|connection| {
-                let down = self
-                    .checker
-                    .results
-                    .get(&connection.id)
-                    .filter(|result| result.state == port_check::CheckState::Down);
+                let checked = self.checker.results.get(&connection.id);
+                let up = checked.is_some_and(|result| result.state == port_check::CheckState::Up);
+                let down = checked.filter(|result| result.state == port_check::CheckState::Down);
                 let down = down.map(|result| {
                     let at = chrono::DateTime::from_timestamp(result.at as i64, 0)
                         .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
                         .unwrap_or_default();
                     t!("wall-down-at", at = at)
                 });
-                (connection.id.clone(), connection.name.clone(), connection.host.clone(), down)
+                wall::Candidate {
+                    id: connection.id.clone(),
+                    name: connection.name.clone(),
+                    host: connection.host.clone(),
+                    tags: connection.tags.clone(),
+                    down,
+                    up,
+                    checked: false,
+                }
             })
             .collect();
         if candidates.is_empty() {

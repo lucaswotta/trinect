@@ -16,6 +16,16 @@ wall-ask-title = Open in the wall
 wall-ask-add-title = Add to the wall
 wall-ask-note = Each checked screen opens a live VNC connection, view only. Everything disconnects when the wall closes. The wall shows up to { $max } screens.
 wall-ask-note-add = Each checked screen opens a live VNC connection, view only. Everything disconnects when the wall closes. { $room } more fit (limit { $max }).
+wall-ask-filter = Filter by name, address or tag
+wall-ask-no-match = No screen matches this filter.
+wall-ask-check-all = Check all
+wall-ask-check-all-hint = Checks the shown ones, in order, up to the limit of { $max } screens
+wall-ask-check-up = Only the ones up
+wall-ask-check-up-hint = Checks only the ones that answered at the last check
+wall-ask-range-hint = Shift+click checks or unchecks the range since the last click
+wall-ask-uncheck-all = Uncheck all
+wall-ask-uncheck-all-hint = Unchecks the shown ones
+wall-ask-limited = Not all fit: the first ones are checked up to the limit of { $max } screens.
 wall-ask-skipped = { $count ->
     [one] 1 without a screen (SSH only) or already on the wall was left out.
    *[other] { $count } without a screen (SSH only) or already on the wall were left out.
