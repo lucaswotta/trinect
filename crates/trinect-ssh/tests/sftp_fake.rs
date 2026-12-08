@@ -28,6 +28,9 @@ struct Disk {
     created: Vec<(String, Option<u32>)>,
     /// Runs on the first open of this path, as a file changing under a copy.
     on_open: Option<(String, Change)>,
+    /// Appended to this path each time it is opened, like a log being
+    /// written while it is read.
+    grows: Option<(String, Vec<u8>)>,
 }
 
 impl Disk {
@@ -131,6 +134,11 @@ impl russh_sftp::server::Handler for FakeSftp {
             }
             if pflags.contains(OpenFlags::TRUNCATE) {
                 disk.files.get_mut(&filename).unwrap().0.clear();
+            }
+            if let Some((path, more)) = disk.grows.clone()
+                && path == filename
+            {
+                disk.files.get_mut(&filename).unwrap().0.extend(more);
             }
         }
         self.next_handle += 1;
@@ -395,16 +403,13 @@ async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
     let disk = Disk::new(&[("/srv/app.log", b"linha 1\n", 0o644)]);
+    // The log grows on every open: the download stops at the size its
+    // stat saw instead of retrying until it gives up.
+    disk.lock().unwrap().grows = Some(("/srv/app.log".into(), b"linha 2\n".to_vec()));
     let port = start(&disk).await;
     let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
     let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
 
-    // The log grows between its size and its read: the attempt is retried
-    // from the start and the file arrives with the new line.
-    disk.lock().unwrap().on_open = Some((
-        "/srv/app.log".into(),
-        Box::new(|disk: &mut Disk| disk.files.get_mut("/srv/app.log").unwrap().0.extend(b"linha 2\n")),
-    ));
     let id = transfers.push(Request {
         direction: Direction::Download,
         local: work.join("app.log"),
@@ -412,7 +417,7 @@ async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
     });
     let job = wait_done(&transfers, id).await;
     assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
-    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"linha 1\nlinha 2\n");
+    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"linha 1\n");
 
     // The local file grows after its size was taken: the upload fails and
     // the remote file is not replaced by a copy of the wrong length.

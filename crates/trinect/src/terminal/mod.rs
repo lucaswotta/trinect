@@ -8,6 +8,8 @@ pub mod osc7;
 pub mod palette;
 mod view;
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -15,7 +17,7 @@ use std::time::SystemTime;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Config as TermConfig;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -126,7 +128,13 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     /// The directory last reported by OSC 7, for the SFTP column.
     cwd: Mutex<Option<String>>,
+    /// The value of [`SHELL_TAG`] in the shell's environment, which finds
+    /// its process on the server when the shell does not report OSC 7.
+    tag: String,
 }
+
+/// Under `LC_`, which OpenSSH servers accept from the client by default.
+pub const SHELL_TAG: &str = "LC_TRINECT_TAB";
 
 /// A poisoned lock only means a panic elsewhere; the terminal state is
 /// still drawable.
@@ -162,6 +170,7 @@ impl Tab {
             status: Mutex::new(TabStatus::Opening),
             title,
             cwd: Mutex::new(None),
+            tag: format!("{:016x}", RandomState::new().build_hasher().finish()),
         });
         let pty = pty_size(size, pixels);
         runtime.spawn(run(link, Arc::clone(&shared), receiver, pty, ctx.clone()));
@@ -188,6 +197,10 @@ impl Tab {
 
     pub fn cwd(&self) -> Option<String> {
         lock(&self.shared.cwd).clone()
+    }
+
+    pub fn tag(&self) -> String {
+        self.shared.tag.clone()
     }
 
     /// Resizes the emulator at once and tells the server, which sends
@@ -247,7 +260,9 @@ async fn run(
     };
     let connection = link.connection().await;
     let opened = match &connection {
-        Ok(connection) => connection.shell(TERM, size).await.map_err(|error| error.to_string()),
+        Ok(connection) => {
+            connection.shell(TERM, size, &[(SHELL_TAG, &shared.tag)]).await.map_err(|error| error.to_string())
+        }
         Err(error) => Err(error.to_string()),
     };
     let (mut reader, writer) = match opened {
@@ -342,6 +357,8 @@ pub struct TerminalColumn {
     /// The tabs that lost their shell open a new one with the size of the
     /// body.
     reopen: bool,
+    /// Typed with Enter in the tab `new_tab` opens.
+    new_tab_command: Option<String>,
     /// Saved commands for this connection, set by the app every frame.
     pub saved: Vec<SavedCommand>,
     /// What the bar asked this frame, returned by `show`.
@@ -467,6 +484,7 @@ impl TerminalColumn {
             error: None,
             new_tab: false,
             reopen: false,
+            new_tab_command: None,
             saved: Vec::new(),
             request: None,
         }
@@ -486,6 +504,11 @@ impl TerminalColumn {
     #[cfg(test)]
     pub fn reopening(&self) -> bool {
         self.reopen
+    }
+
+    /// The [`SHELL_TAG`] of the active tab's shell.
+    pub fn shell_tag(&self) -> Option<String> {
+        self.tabs.get(self.active).map(Tab::tag)
     }
 
     /// Gives the keyboard to the active terminal, for F6.
@@ -638,6 +661,13 @@ impl TerminalColumn {
         }
     }
 
+    /// Opens a tab that runs `command`, as "Acompanhar log" of the SFTP
+    /// column asks.
+    pub fn run_in_new_tab(&mut self, command: String) {
+        self.new_tab = true;
+        self.new_tab_command = Some(command);
+    }
+
     /// Writes `command` at the prompt of the active tab; `run` adds Enter.
     pub fn type_command(&mut self, command: &str, run: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -709,6 +739,10 @@ impl TerminalColumn {
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
             self.tabs[self.active].view.focus_next_frame();
+            // Queued until the shell starts, which then reads it.
+            if let Some(command) = self.new_tab_command.take() {
+                self.type_command(&command, true);
+            }
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             empty_state(ui, body);
@@ -727,7 +761,11 @@ impl TerminalColumn {
             self.error = tab.set_log(&self.session_name, true).err();
         }
         if let Some(path) = sftp_drop(ui, available) {
-            let _ = commands.send(Command::Write(format!("{} ", shell_quote(&path.0)).into_bytes()));
+            // As a paste, so the name lands as text even where the shell
+            // has no `$'...'`.
+            let bracketed = lock(&shared.term).mode().contains(TermMode::BRACKETED_PASTE);
+            let text = format!("{} ", shell_quote(&path.0));
+            let _ = commands.send(Command::Write(keys::paste_bytes(&text, bracketed)));
         }
         if let TabStatus::Opening | TabStatus::Closed(_) | TabStatus::Lost(_) = &status {
             let text = match &status {

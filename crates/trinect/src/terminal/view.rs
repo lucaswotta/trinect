@@ -7,7 +7,8 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 use eframe::egui::{
@@ -162,7 +163,8 @@ impl TabView {
         draw(ui, rect, font, &term, focused, &highlights, current.as_ref(), hovered_link.as_ref());
         if let Some((_, target)) = &hovered_link {
             let hint = match target {
-                Target::Url(_) => t!("terminal-link-hint-url"),
+                // The URI of an OSC 8 link may differ from the text shown.
+                Target::Url(url) => t!("terminal-link-hint-url", url = url.as_str()),
                 Target::Host { .. } => {
                     t!("terminal-link-hint-host", host = target.host_label().unwrap_or_default())
                 }
@@ -523,13 +525,16 @@ fn cell_at(term: &Term<Proxy>, rect: Rect, font: &TermFont, pos: Pos2) -> Option
 fn link_at(term: &Term<Proxy>, point: Point) -> Option<(std::ops::RangeInclusive<Point>, Target)> {
     let row = &term.grid()[point.line];
     let cols = term.columns();
-    // An OSC 8 hyperlink covers the cells that carry the same one.
-    if let Some(link) = row[point.column].hyperlink() {
+    // An OSC 8 hyperlink covers the cells that carry the same one. One of
+    // another scheme is not a link; its text may still hold one.
+    if let Some(link) = row[point.column].hyperlink()
+        && let Some(target) = links::hyperlink(link.uri())
+    {
         let same = |column: usize| row[Column(column)].hyperlink().is_some_and(|other| other == link);
         let start = (0..=point.column.0).rev().take_while(|&column| same(column)).last()?;
         let end = (point.column.0..cols).take_while(|&column| same(column)).last()?;
         let range = Point::new(point.line, Column(start))..=Point::new(point.line, Column(end));
-        return Some((range, Target::Url(link.uri().to_string())));
+        return Some((range, target));
     }
     let mut text = String::new();
     let mut columns = Vec::new();
@@ -635,21 +640,16 @@ fn draw(
             continue;
         }
         let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        let mut fg = theme.resolve(colors, cell.fg, cell.flags);
-        let mut bg = theme.resolve(colors, cell.bg, cell.flags - Flags::BOLD - Flags::DIM);
-        if cell.flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if cell.flags.contains(Flags::HIDDEN) {
-            fg = bg;
-        }
-        if current.is_some_and(|found| found.contains(&point)) {
-            (bg, fg) = (palette::CURRENT_MATCH, palette::CURRENT_MATCH_TEXT);
+        let mark = if current.is_some_and(|found| found.contains(&point)) {
+            Mark::Current
         } else if highlights.iter().any(|found| found.contains(&point)) {
-            bg = palette::MATCH;
+            Mark::Match
         } else if selection.is_some_and(|range| range.contains(point)) {
-            bg = theme.selection;
-        }
+            Mark::Selected
+        } else {
+            Mark::None
+        };
+        let (fg, bg) = cell_colors(&theme, colors, cell, mark);
         let area = cell_rect(point, width);
         if point == cursor.point {
             under_cursor = Some((cell.c, bg, area));
@@ -745,6 +745,43 @@ fn draw(
     }
 }
 
+/// What paints over the colors a cell asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Current,
+    Match,
+    Selected,
+}
+
+/// The text and background colors of `cell`, with the text pushed to a
+/// readable contrast: hidden text keeps the background color.
+fn cell_colors(
+    theme: &palette::TerminalColors,
+    colors: &Colors,
+    cell: &Cell,
+    mark: Mark,
+) -> (Color32, Color32) {
+    let mut fg = theme.resolve(colors, cell.fg, cell.flags);
+    let mut bg = theme.resolve(colors, cell.bg, cell.flags - Flags::BOLD - Flags::DIM);
+    if cell.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if cell.flags.contains(Flags::HIDDEN) {
+        fg = bg;
+    }
+    match mark {
+        Mark::Current => (bg, fg) = (palette::CURRENT_MATCH, palette::CURRENT_MATCH_TEXT),
+        Mark::Match => bg = palette::MATCH,
+        Mark::Selected => bg = theme.selection,
+        Mark::None => {}
+    }
+    if !cell.flags.contains(Flags::HIDDEN) {
+        fg = palette::readable(fg, bg);
+    }
+    (fg, bg)
+}
+
 struct DrawnCell {
     area: Rect,
     c: char,
@@ -816,6 +853,47 @@ fn decorate(painter: &egui::Painter, area: Rect, flags: Flags, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screen of 40 by 3 that has been sent `output`.
+    fn screen(output: &[u8]) -> Term<Proxy> {
+        use alacritty_terminal::vte::ansi::Processor;
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = Proxy { commands: commands.downgrade(), title: Default::default() };
+        let size = GridSize { cols: 40, rows: 3 };
+        let mut term = Term::new(alacritty_terminal::term::Config::default(), &size, proxy);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, output);
+        term
+    }
+
+    #[test]
+    fn osc8_links_open_only_web_schemes() {
+        let at = |column| Point::new(Line(0), Column(column));
+        let term = screen(b"\x1b]8;;https://example.com/a\x1b\\site\x1b]8;;\x1b\\");
+        let (range, target) = link_at(&term, at(1)).expect("an https hyperlink");
+        assert_eq!((range, target), (at(0)..=at(3), Target::Url("https://example.com/a".into())));
+        // The text says one thing, the hidden URI opens a local file.
+        let term = screen(b"\x1b]8;;file:///etc/passwd\x1b\\notes\x1b]8;;\x1b\\");
+        assert_eq!(link_at(&term, at(1)), None);
+    }
+
+    #[test]
+    fn unreadable_cells_are_drawn_with_contrast() {
+        use alacritty_terminal::vte::ansi::{Color, Rgb};
+        let theme = crate::theme::TerminalTheme::builtin()[0].colors();
+        let colors = Colors::default();
+        // `ls` on a folder open to all: blue on green.
+        let mut cell = Cell {
+            fg: Color::Spec(Rgb { r: 0x00, g: 0x37, b: 0xda }),
+            bg: Color::Spec(Rgb { r: 0x13, g: 0xa1, b: 0x0e }),
+            ..Cell::default()
+        };
+        let (blue, green) = (Color32::from_rgb(0x00, 0x37, 0xda), Color32::from_rgb(0x13, 0xa1, 0x0e));
+        assert_eq!(cell_colors(&theme, &colors, &cell, Mark::None), (palette::readable(blue, green), green));
+        assert_ne!(palette::readable(blue, green), blue);
+        // Hidden text stays invisible.
+        cell.flags = Flags::HIDDEN;
+        assert_eq!(cell_colors(&theme, &colors, &cell, Mark::None), (green, green));
+    }
 
     #[test]
     fn search_text_is_literal() {

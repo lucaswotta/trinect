@@ -1,7 +1,10 @@
 //! Remote files opened in the local editor: a copy in a temporary folder,
 //! sent back whenever the editor saves it.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -49,15 +52,75 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
-/// A new folder for one file under the session's edit folder, so two
-/// remote files with the same name do not meet.
-pub fn local_copy(edit_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+const EDIT_PREFIX: &str = "trinect-edit-";
+
+/// Where a session keeps its copies: under `$XDG_RUNTIME_DIR`, which only
+/// the user can open, or else the temporary folder, with a name another
+/// local user cannot guess and create first. Nothing is created yet.
+pub fn session_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    remove_stale(&base);
+    let random = RandomState::new().build_hasher().finish();
+    base.join(format!("{EDIT_PREFIX}{}-{random:016x}", std::process::id()))
+}
+
+/// Removes the edit folders of Trinect processes that are gone, which a
+/// forced exit leaves behind with their copies. Only Linux tells through
+/// `/proc` whether a process runs; the runtime folder is emptied at logout.
+fn remove_stale(base: &Path) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(EDIT_PREFIX)?.split('-').next()?.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && pid != std::process::id()
+            && !Path::new("/proc").join(pid.to_string()).exists()
+        {
+            // Best effort: a folder of another user in a shared /tmp is not
+            // ours to remove, and the sticky bit refuses it.
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Creates `path` for the user alone, failing when it exists: a folder
+/// another local user made there first could be read, or its copy swapped
+/// and then sent to the server.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Writes `contents` into a new folder for one file under the session's
+/// edit folder, so two remote files with the same name do not meet.
+pub fn local_copy(edit_dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let name =
         super::safe_local_name(name).ok_or_else(|| std::io::Error::other(t!("sftp-invalid-file-name")))?;
+    match private_dir(edit_dir) {
+        // Made by an earlier copy of this session: the name is not guessed.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && edit_dir.is_dir() => {}
+        result => result?,
+    }
     let dir = edit_dir.join(COUNTER.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir.join(name))
+    private_dir(&dir)?;
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&path)?.write_all(contents)?;
+    Ok(path)
 }
 
 /// Extensions whose default action is to run the file, even without an
@@ -210,8 +273,7 @@ mod tests {
     #[test]
     fn a_save_is_seen_once_until_the_copy_is_sent() {
         let dir = std::env::temp_dir().join(format!("trinect-edit-test-{}", std::process::id()));
-        let path = local_copy(&dir, "nota.txt").unwrap();
-        std::fs::write(&path, "a").unwrap();
+        let path = local_copy(&dir, "nota.txt", b"a").unwrap();
         let mut edit = Edit::new("/tmp/nota.txt".into(), path.clone(), Stamp { size: 1, modified: Some(1) });
         assert_eq!(edit.saved(), None);
 
@@ -250,11 +312,55 @@ mod tests {
     #[test]
     fn the_copy_stays_in_its_folder() {
         let dir = std::env::temp_dir().join(format!("trinect-edit-escape-{}", std::process::id()));
-        let path = local_copy(&dir, "../../.bashrc").unwrap();
+        let path = local_copy(&dir, "../../.bashrc", b"").unwrap();
         assert_eq!(path.parent().and_then(Path::parent), Some(dir.as_path()));
         assert_eq!(path.file_name().unwrap(), ".._.._.bashrc");
-        assert!(local_copy(&dir, "..").is_err());
+        assert!(local_copy(&dir, "..", b"").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn session_folders_are_not_guessed() {
+        let (first, second) = (session_dir(), session_dir());
+        assert_ne!(first, second);
+        let name = first.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{EDIT_PREFIX}{}-", std::process::id())), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_for_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("trinect-edit-private-{}", std::process::id()));
+        let path = local_copy(&dir, "senha.conf", b"TOKEN=1").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(path.parent().unwrap()), mode(&path)), (0o700, 0o700, 0o600));
+        assert_eq!(std::fs::read(&path).unwrap(), b"TOKEN=1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_made_by_someone_else_is_refused() {
+        let dir = std::env::temp_dir().join(format!("trinect-edit-taken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(private_dir(&dir).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_of_ended_processes_are_removed() {
+        let base = std::env::temp_dir().join(format!("trinect-edit-stale-{}", std::process::id()));
+        // A pid above the kernel's limit never runs.
+        let ended = base.join(format!("{EDIT_PREFIX}4194305-0"));
+        let running = base.join(format!("{EDIT_PREFIX}{}-0", std::process::id()));
+        for dir in [&ended, &running] {
+            std::fs::create_dir_all(dir.join("0")).unwrap();
+        }
+        remove_stale(&base);
+        assert!(!ended.exists());
+        assert!(running.exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

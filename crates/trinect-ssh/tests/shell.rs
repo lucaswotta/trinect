@@ -15,7 +15,7 @@ async fn shell_reports_pty_resizes_echoes_and_exits() {
     let dir = TempDir::new("shell");
     let config = Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
     let connection = Connection::open(&config, accept_all()).await.unwrap();
-    let (mut reader, writer) = connection.shell("xterm-256color", SIZE).await.unwrap();
+    let (mut reader, writer) = connection.shell("xterm-256color", SIZE, &[]).await.unwrap();
     assert_eq!(read_line(&mut reader).await, "pty xterm-256color 80x24\r\n");
 
     writer.resize(PtySize { cols: 120, rows: 40, ..SIZE }).await.unwrap();
@@ -24,7 +24,7 @@ async fn shell_reports_pty_resizes_echoes_and_exits() {
     assert_eq!(read_line(&mut reader).await, "olá");
 
     // A second shell shares the connection with the first.
-    let (mut second, second_writer) = connection.shell("xterm-256color", SIZE).await.unwrap();
+    let (mut second, second_writer) = connection.shell("xterm-256color", SIZE, &[]).await.unwrap();
     assert_eq!(read_line(&mut second).await, "pty xterm-256color 80x24\r\n");
     second_writer.write(b"exit\r").await.unwrap();
     assert_eq!(second.read().await, None);
