@@ -62,9 +62,13 @@ fn subtype_name(code: u32) -> &'static str {
 }
 
 /// Picks the subtype: X509 before TLS when a CA is configured, and the
-/// strongest inner authentication the configured credentials allow.
+/// strongest inner authentication the configured credentials allow. Plain
+/// sends the password as is, so it runs only inside X509, where the CA
+/// proves who receives it; under TLS anyone in the path can present a
+/// certificate of their own.
 fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> {
-    let families: &[bool] = if config.tls.ca_pem.is_some() { &[true, false] } else { &[false] };
+    let has_ca = config.tls.ca_pem.is_some();
+    let families: &[bool] = if has_ca { &[true, false] } else { &[false] };
     let mut auths = Vec::new();
     if config.username.is_some() && config.password.is_some() {
         auths.push(InnerAuth::Plain);
@@ -75,29 +79,36 @@ fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> 
     auths.push(InnerAuth::None);
     for &x509 in families {
         for &auth in &auths {
-            if offered.contains(&subtype(x509, auth)) {
+            if (x509 || auth != InnerAuth::Plain) && offered.contains(&subtype(x509, auth)) {
                 return Ok((x509, auth));
             }
         }
     }
     let wants_credentials =
-        offered.iter().any(|code| matches!(*code, TLS_VNC | TLS_PLAIN | X509_VNC | X509_PLAIN));
+        offered.iter().any(|code| *code == TLS_VNC || (has_ca && matches!(*code, X509_VNC | X509_PLAIN)));
     let only_x509 = offered.iter().all(|code| matches!(*code, X509_NONE | X509_VNC | X509_PLAIN));
-    Err(if only_x509 && config.tls.ca_pem.is_none() {
+    Err(if only_x509 && !has_ca {
         Error::Tls("server only offers X509 subtypes; configure the CA certificate".into())
     } else if wants_credentials {
         Error::PasswordRequired
+    } else if offered.contains(&TLS_PLAIN) {
+        Error::Tls(
+            "server only offers TLSPlain, which would send the password to a server whose \
+             certificate is not checked"
+                .into(),
+        )
     } else {
         Error::NoSupportedSecurity(offered.to_vec())
     })
 }
 
 /// Runs the VeNCrypt negotiation, the TLS handshake and the inner
-/// authentication, returning the encrypted stream before SecurityResult.
+/// authentication, returning the encrypted stream before SecurityResult,
+/// the subtype name and whether the CA verified the server certificate.
 pub(crate) async fn negotiate(
     mut stream: Box<dyn Transport>,
     config: &Config,
-) -> Result<(Box<dyn Transport>, &'static str), Error> {
+) -> Result<(Box<dyn Transport>, &'static str, bool), Error> {
     let major = stream.read_u8().await?;
     let minor = stream.read_u8().await?;
     if (major, minor) < (0, 2) {
@@ -151,7 +162,7 @@ pub(crate) async fn negotiate(
             tls.write_all(&message).await?;
         }
     }
-    Ok((Box::new(tls), subtype_name(chosen)))
+    Ok((Box::new(tls), subtype_name(chosen), x509))
 }
 
 /// Certificate and handshake failures will not fix themselves on retry, so
@@ -262,5 +273,18 @@ mod tests {
     fn explains_missing_ca_or_password() {
         assert!(matches!(choose(&[X509_VNC], &config(None, Some("p"), false)), Err(Error::Tls(_))));
         assert!(matches!(choose(&[TLS_VNC], &config(None, None, false)), Err(Error::PasswordRequired)));
+        assert!(matches!(choose(&[TLS_PLAIN], &config(Some("u"), Some("p"), true)), Err(Error::Tls(_))));
+    }
+
+    #[test]
+    fn plain_runs_only_inside_x509() {
+        let both = config(Some("u"), Some("p"), false);
+        let chosen = |offered: &[u32], config: &Config| {
+            choose(offered, config).map(|(x509, auth)| subtype(x509, auth)).ok()
+        };
+        assert_eq!(chosen(&[TLS_PLAIN, TLS_VNC, TLS_NONE], &both), Some(TLS_VNC));
+        assert_eq!(chosen(&[TLS_PLAIN, TLS_NONE], &both), Some(TLS_NONE));
+        assert!(matches!(choose(&[TLS_PLAIN], &both), Err(Error::Tls(_))));
+        assert_eq!(chosen(&[TLS_PLAIN, X509_PLAIN], &config(Some("u"), Some("p"), true)), Some(X509_PLAIN));
     }
 }

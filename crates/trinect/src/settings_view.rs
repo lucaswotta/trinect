@@ -13,8 +13,8 @@ use crate::fonts::MonoFont;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::{
-    LAYOUT_WIDTH_MAX, Language, Layout, Preferences, RELEASE_KEYS, SCROLLBACK_LINES, ThumbnailQuality,
-    UI_SCALES, release_key_label,
+    LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
+    ThumbnailQuality, UI_SCALES, release_key_label,
 };
 use crate::session_layout;
 use crate::shortcuts::{self, Action, Check, Shortcuts};
@@ -49,6 +49,8 @@ pub struct SettingsView {
     shortcut_query: String,
     /// Text of the history field, kept while it is not a number.
     scrollback_text: Option<String>,
+    /// Text of the "Abrir todas" limit field, kept while it is not a number.
+    open_many_text: Option<String>,
     /// Width and height fields of the default layout, as typed.
     layout_text: [Option<String>; 4],
     /// Result of the last theme export or import: `true` when it worked.
@@ -60,6 +62,8 @@ pub struct SettingsView {
     confirm_restore: bool,
     /// "Copiar informações" was clicked while the pane is open.
     about_copied: bool,
+    /// Why the log folder did not open, under its button.
+    logs_error: Option<String>,
     /// The preferences before a restore, for the app to offer Undo.
     restored: Option<Preferences>,
     /// "Restore the default layout" asks in its own window.
@@ -344,7 +348,7 @@ impl SettingsView {
                 self.data_ui(ui);
                 self.team_ui(ui, catalog);
             }
-            Pane::About => self.about_ui(ui),
+            Pane::About => self.about_ui(ui, prefs),
         }
     }
 }
@@ -406,6 +410,17 @@ impl SettingsView {
             components::form_label(ui, &t!("settings-reconnect"));
             components::checkbox(ui, &mut prefs.auto_reconnect, t!("settings-auto-reconnect-hint"));
             ui.end_row();
+            components::form_label(ui, &t!("settings-open-many"));
+            ui.horizontal(|ui| {
+                let mut above = prefs.open_many_ask_above as f32;
+                let range = *OPEN_MANY_ASK.start() as f32..=*OPEN_MANY_ASK.end() as f32;
+                if number_field(ui, &mut self.open_many_text, &mut above, range, FIELD_NUMBER) {
+                    prefs.open_many_ask_above = above as usize;
+                }
+                ui.label(t!("settings-open-many-unit"));
+            });
+            ui.end_row();
+            components::form_hint(ui, &t!("settings-open-many-hint", batch = crate::open_queue::BATCH));
         });
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -626,7 +641,7 @@ impl SettingsView {
                                         Kind::Git => t!("team-kind-git"),
                                         Kind::Folder => t!("team-kind-folder"),
                                     };
-                                    let mode = if source.read_only() {
+                                    let mode = if source.mode == Mode::Ro {
                                         t!("team-mode-ro")
                                     } else {
                                         t!("team-mode-rw")
@@ -806,6 +821,7 @@ impl SettingsView {
                                     source: form.source.trim().to_string(),
                                     mode: if form.editable { Mode::Rw } else { Mode::Ro },
                                     synced: None,
+                                    unloaded: false,
                                 }));
                                 close = true;
                             }
@@ -965,7 +981,7 @@ impl SettingsView {
     /// `sobre` of the mockup: what the app is, the facts asked in a bug
     /// report, where it keeps its files, privacy once, and the way back to
     /// the defaults.
-    fn about_ui(&mut self, ui: &mut egui::Ui) {
+    fn about_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
         let theme = theme::current(ui.ctx());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = style::SPACE_3;
@@ -1048,11 +1064,28 @@ impl SettingsView {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             components::section_title(ui, &t!("settings-diagnostics-title"));
+            let logs = crate::logging::dir();
+            components::fingerprint_box(ui, &logs.as_deref().map(home_relative).unwrap_or_default());
+            ui.add_space(6.0);
             components::note(ui, &t!("settings-diagnostics-note"));
+            ui.add_space(style::SPACE_2);
+            components::checkbox(ui, &mut prefs.verbose_log, t!("settings-diagnostics-verbose"));
             ui.add_space(style::SPACE_3);
-            let restore = components::danger(t!("settings-restore-button")).icon(Icon::Refresh);
-            if ui.add(restore).clicked() {
-                self.confirm_restore = true;
+            ui.horizontal_wrapped(|ui| {
+                let open = components::button(t!("settings-diagnostics-open")).icon(Icon::Folder);
+                if ui.add_enabled(logs.is_some(), open).clicked()
+                    && let Some(logs) = &logs
+                {
+                    self.logs_error = open_folder(logs).err();
+                }
+                let restore = components::danger(t!("settings-restore-button")).icon(Icon::Refresh);
+                if ui.add(restore).clicked() {
+                    self.confirm_restore = true;
+                }
+            });
+            if let Some(error) = &self.logs_error {
+                ui.add_space(style::SPACE_2);
+                components::field_error(ui, error);
             }
         });
     }

@@ -40,6 +40,9 @@ settings-server-default = server default
 settings-compression-hint = 0 fastest, 9 smallest
 settings-auto-reconnect = Automatic reconnection
 settings-auto-reconnect-hint = retry the VNC screen when the network drops
+settings-open-many = Open all
+settings-open-many-unit = connections without asking
+settings-open-many-hint = Above this, "Open all" asks first with the count. 0 never asks. Sessions open in batches of { $batch }.
 
 settings-thumbnail-quality = Wall screens
 settings-thumbnail-params = JPEG { $jpeg }, compression { $compression }, up to { $width } px wide
@@ -121,7 +124,9 @@ settings-pane-session = Session
 settings-pane-keyboard = Keyboard
 settings-pane-about = About
 settings-privacy-note = On its own, the app only reaches the network to test whether the catalog machines answer (it opens and closes a TCP connection) and does not look for updates. Beyond that, it opens the connections you ask for and syncs the team catalog when you tell it to. Passwords stay in the system vault, never in the catalog or the preferences.
-settings-diagnostics-note = The log goes to standard error; RUST_LOG=debug shows every step of the connections.
+settings-diagnostics-note = Each run writes its log to trinect.log in this folder; the five before it stay as trinect.1.log to trinect.5.log, and a crash leaves its message and backtrace there. The detailed log, or RUST_LOG=debug, shows every step of the connections; RUST_LOG takes precedence over the option.
+settings-diagnostics-verbose = Detailed connection log (applies from the next start)
+settings-diagnostics-open = Open the logs folder
 settings-about-description = Remote access client that brings VNC, SSH and SFTP to the same host in one window.
 settings-about-version = Version
 settings-about-license = License
@@ -185,6 +190,8 @@ settings-command-add = Command
 settings-command-new = New command
 settings-command-deleted = Command { $name } deleted.
 team-file-missing = file not found
+team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor synced until the file loads.
+team-local-not-synced = { $team } was not synced: { $path } did not load, and syncing an empty copy would delete the team connections. Fix the file, or remove it to rebuild it from the last sync, and reopen Trinect.
 team-git-missing = git is not installed: a team catalog from a repository uses the system git.
 team-drop-group = Groups of your catalog do not go into the team catalog { $team }. Move the connections, one by one or picked.
 team-drop-group-ro = Groups of your catalog do not go into the team catalog { $team }. Move the connections, one by one or picked, to a group of yours.

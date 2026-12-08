@@ -93,7 +93,7 @@ O instalador e o executável do Windows não são assinados: o SmartScreen avisa
 
 ### Compilar
 
-Requer Rust 1.89 ou mais novo e, no Linux, as bibliotecas de desenvolvimento de Wayland, X11 e OpenGL (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` no Debian).
+Requer Rust 1.95 ou mais novo e, no Linux, as bibliotecas de desenvolvimento de Wayland, X11 e OpenGL (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` no Debian).
 
 ```bash
 cargo build --release
@@ -131,6 +131,8 @@ Na coluna SFTP, o botão direito num item baixa, renomeia, muda permissões e do
 | `known_hosts` | Chaves de host aceitas, separadas das do `ssh` do sistema |
 
 Em `~/.config/trinect` no Linux e em `%APPDATA%\trinect` no Windows. "Exportar catálogo…", no menu "…" do catálogo, grava o catálogo sem senhas em outro arquivo. Quem usava o ShellView, nome anterior do app, tem conexões, senhas e temas copiados na primeira abertura.
+
+O log fica em `~/.cache/trinect/logs` no Linux e em `%LOCALAPPDATA%\trinect\logs` no Windows: `trinect.log` é a execução atual e `trinect.1.log` a `trinect.5.log` são as cinco anteriores. Um travamento grava ali a mensagem e o backtrace. O nível padrão registra avisos; a opção "Log detalhado das conexões", em Configurações > Sobre > Diagnóstico, ou `RUST_LOG=debug trinect` registra cada passo das conexões. A opção vale a partir da próxima abertura, e `RUST_LOG` prevalece sobre ela. Configurações > Sobre > Diagnóstico abre a pasta.
 
 ## Estrutura
 

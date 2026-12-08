@@ -3,6 +3,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::bgrx_to_rgba;
 use crate::client::Error;
 
+const MAX_SIDE: u16 = 1024;
+
 /// Remote cursor shape sent with the Cursor pseudo-encoding, for the viewer
 /// to draw locally at the pointer position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,11 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
     hotspot_x: u16,
     hotspot_y: u16,
 ) -> Result<Cursor, Error> {
+    // Cursors are at most a few hundred pixels across; the ceiling keeps a
+    // server from making the client allocate gigabytes for one.
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(Error::Protocol(format!("cursor of {width}x{height} is too large")));
+    }
     let (w, h) = (usize::from(width), usize::from(height));
     let mut pixels = vec![0u8; w * h * 4];
     reader.read_exact(&mut pixels).await?;

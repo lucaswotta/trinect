@@ -32,9 +32,17 @@ impl Zrle {
         }
         let mut compressed = vec![0u8; length];
         reader.read_exact(&mut compressed).await?;
-        inflate(&mut self.stream, &compressed, &mut self.inflated)?;
+        inflate(&mut self.stream, &compressed, &mut self.inflated, max_inflated(width, height))?;
         decode(&self.inflated, width, height)
     }
+}
+
+/// Most bytes a valid rectangle can inflate to. Per tile: the subencoding
+/// byte, a palette of up to 127 CPIXELs, and at most 4 bytes per pixel,
+/// which plain RLE reaches with runs of one (CPIXEL plus length byte).
+fn max_inflated(width: usize, height: usize) -> usize {
+    let tiles = width.div_ceil(TILE) * height.div_ceil(TILE);
+    width * height * 4 + tiles * (1 + 127 * 3)
 }
 
 /// With 32 bpp and depth 24 a CPIXEL is the three low bytes: B, G, R.

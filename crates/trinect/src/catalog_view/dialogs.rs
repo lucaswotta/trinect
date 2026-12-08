@@ -30,6 +30,11 @@ pub(super) enum Dialog {
         rechecking: Vec<String>,
         still: Option<(Vec<String>, String)>,
     },
+    /// "Abrir todas" with more connections than the preference lets open
+    /// without asking.
+    Many {
+        ids: Vec<String>,
+    },
 }
 
 /// The panel and page colors of the light and dark themes, where a group
@@ -73,15 +78,23 @@ impl CatalogView {
         self.open_dialog(Dialog::Tags { ids, add: String::new(), remove: BTreeSet::new() });
     }
 
-    /// Opening goes through here: connections the last check found down
-    /// ask first, as `downPrompt` of the mockup.
+    /// Opening goes through here: more connections than
+    /// `open_many_ask_above` ask with their count, and those the last check
+    /// found down ask after, as `downPrompt` of the mockup.
     pub(super) fn open_or_ask(&mut self, ids: Vec<String>) -> Option<CatalogAction> {
-        let down = |id: &String| self.checks.state(id) == Some(CheckState::Down);
-        if ids.iter().any(down) {
+        if crate::open_queue::asks_first(ids.len(), self.open_many_ask_above) {
+            self.open_dialog(Dialog::Many { ids });
+            return None;
+        }
+        if self.any_down(&ids) {
             self.open_dialog(Dialog::Down { ids, rechecking: Vec::new(), still: None });
             return None;
         }
         Some(open_action(ids))
+    }
+
+    fn any_down(&self, ids: &[String]) -> bool {
+        ids.iter().any(|id| self.checks.state(id) == Some(CheckState::Down))
     }
 
     pub(super) fn dialogs_ui(
@@ -103,7 +116,53 @@ impl CatalogView {
             Dialog::Down { ids, rechecking, still } => {
                 self.down_ui(ctx, catalog, ids, rechecking, still, fresh, action)
             }
+            Dialog::Many { ids } => self.many_ui(ctx, ids, fresh, action),
         };
+    }
+
+    fn many_ui(
+        &mut self,
+        ctx: &egui::Context,
+        ids: Vec<String>,
+        fresh: bool,
+        action: &mut Option<CatalogAction>,
+    ) -> Option<Dialog> {
+        let count = ids.len();
+        let mut open = false;
+        let mut cancelled = false;
+        let modal = components::dialog(ctx, egui::Id::unique("catalog-open-many"), style::DIALOG_S, |ui| {
+            let title = t!("catalog-open-many-title", count = count);
+            components::dialog_header(ui, Icon::Open, &title, None, false);
+            components::dialog_body(ui, |ui| {
+                let batch = crate::open_queue::BATCH;
+                ui.label(t!("catalog-open-many-text", count = count, batch = batch));
+            });
+            components::dialog_footer(
+                ui,
+                |ui| {
+                    let cancel = ui.add(btn(t!("app-cancel")));
+                    if fresh && ui.is_visible() {
+                        cancel.request_focus();
+                    }
+                    cancelled = cancel.clicked();
+                },
+                |ui| {
+                    open = ui.add(btn(t!("catalog-open-many-yes", count = count)).primary()).clicked();
+                },
+            );
+        });
+        if open {
+            if self.any_down(&ids) {
+                self.dialog_focus = 2;
+                return Some(Dialog::Down { ids, rechecking: Vec::new(), still: None });
+            }
+            *action = Some(open_action(ids));
+            return None;
+        }
+        if cancelled || closed(&modal, false) {
+            return None;
+        }
+        Some(Dialog::Many { ids })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -714,6 +773,7 @@ mod tests {
             source: String::new(),
             mode: crate::team::Mode::Ro,
             synced: None,
+            unloaded: false,
         });
         catalog.normalize();
         assert_eq!(
@@ -731,5 +791,15 @@ mod tests {
         assert!(view.dialog.is_none());
         assert!(view.open_or_ask(vec!["a".into(), "b".into()]).is_none());
         assert!(matches!(&view.dialog, Some(Dialog::Down { ids, .. }) if ids.len() == 2));
+    }
+
+    #[test]
+    fn opening_more_than_the_limit_asks_with_the_count() {
+        let ids = |count: usize| (0..count).map(|index| format!("c{index}")).collect::<Vec<_>>();
+        let mut view = CatalogView { open_many_ask_above: 3, ..CatalogView::default() };
+        assert!(matches!(view.open_or_ask(ids(3)), Some(CatalogAction::OpenMany(ids)) if ids.len() == 3));
+        assert!(view.dialog.is_none());
+        assert!(view.open_or_ask(ids(4)).is_none());
+        assert!(matches!(&view.dialog, Some(Dialog::Many { ids }) if ids.len() == 4));
     }
 }

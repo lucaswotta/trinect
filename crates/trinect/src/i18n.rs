@@ -307,10 +307,12 @@ mod tests {
             "RichText::new(",
         ];
         // Protocol, product and theme names.
-        const SAME_IN_EVERY_LANGUAGE: [&str; 10] = [
+        const SAME_IN_EVERY_LANGUAGE: [&str; 11] = [
             "Trinect",
             // The commit a team sync writes, read in git, not in the app.
             "Update the team catalog from Trinect",
+            // A group of the desktop entry files read on Linux.
+            "[Desktop Entry]",
             "SFTP",
             "VNC",
             "SSH",

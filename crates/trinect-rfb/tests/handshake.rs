@@ -216,3 +216,27 @@ async fn update_interval_paces_requests() {
         assert!(gap >= interval - Duration::from_millis(5), "gap {gap:?}");
     }
 }
+
+/// Security type the client answers an RFB 3.8 offer of `offered` with.
+async fn chosen_security(offered: &'static [u8], config: Config) -> u8 {
+    let (client_io, mut server) = duplex(4096);
+    let server_task = tokio::spawn(async move {
+        server.write_all(b"RFB 003.008\n").await.unwrap();
+        read_n(&mut server, 12).await;
+        server.write_all(&[offered.len() as u8]).await.unwrap();
+        server.write_all(offered).await.unwrap();
+        read_n(&mut server, 1).await[0]
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(200), connect(client_io, config, |_| {})).await;
+    server_task.await.unwrap()
+}
+
+/// A server that offers None next to RSA-AES (RA2, 5) used to get None,
+/// and the session ran in clear although it could be encrypted.
+#[tokio::test]
+async fn rsa_aes_goes_before_none_when_a_password_is_set() {
+    let config = Config { password: Some("teste123".into()), ..Config::default() };
+    assert_eq!(chosen_security(&[1, 5], config).await, 5);
+    // Without a password RSA-AES cannot log in; None still lets it in.
+    assert_eq!(chosen_security(&[1, 5], Config::default()).await, 1);
+}

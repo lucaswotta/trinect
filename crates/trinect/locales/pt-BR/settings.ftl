@@ -40,6 +40,9 @@ settings-server-default = a do servidor
 settings-compression-hint = 0 rápida, 9 menor
 settings-auto-reconnect = Reconexão automática
 settings-auto-reconnect-hint = tentar de novo a tela VNC quando a rede cair
+settings-open-many = Abrir todas
+settings-open-many-unit = conexões sem perguntar
+settings-open-many-hint = Acima disso, "Abrir todas" pede confirmação com a contagem. 0 nunca pergunta. As sessões abrem em lotes de { $batch }.
 
 settings-thumbnail-quality = Telas do mural
 settings-thumbnail-params = JPEG { $jpeg }, compressão { $compression }, até { $width } px de largura
@@ -121,7 +124,9 @@ settings-pane-session = Sessão
 settings-pane-keyboard = Teclado
 settings-pane-about = Sobre
 settings-privacy-note = Sozinho, o app só acessa a rede para testar se as máquinas do catálogo respondem (abre e fecha uma conexão TCP) e não procura atualizações. Fora isso, abre as conexões que você pede e sincroniza o catálogo da equipe quando você manda. Senhas ficam no cofre do sistema, nunca no catálogo nem nas preferências.
-settings-diagnostics-note = O log vai para a saída de erro; RUST_LOG=debug mostra cada passo das conexões.
+settings-diagnostics-note = Cada execução grava o log em trinect.log, nesta pasta; as cinco anteriores ficam em trinect.1.log a trinect.5.log, e um travamento deixa ali a mensagem e o backtrace. O log detalhado, ou RUST_LOG=debug, mostra cada passo das conexões; RUST_LOG prevalece sobre a opção.
+settings-diagnostics-verbose = Log detalhado das conexões (vale a partir da próxima abertura)
+settings-diagnostics-open = Abrir pasta de logs
 settings-about-description = Cliente de acesso remoto que junta VNC, SSH e SFTP para o mesmo host numa janela.
 settings-about-version = Versão
 settings-about-license = Licença
@@ -185,6 +190,8 @@ settings-command-add = Comando
 settings-command-new = Novo comando
 settings-command-deleted = Comando { $name } excluído.
 team-file-missing = arquivo não encontrado
+team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.
+team-local-not-synced = { $team } não foi sincronizada: { $path } não carregou, e sincronizar uma cópia vazia apagaria as conexões da equipe. Corrija o arquivo, ou remova-o para recriá-lo a partir da última sincronização, e abra o Trinect de novo.
 team-git-missing = O git não está instalado: o catálogo da equipe vindo de repositório usa o git do sistema.
 team-drop-group = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas.
 team-drop-group-ro = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas, para um grupo seu.

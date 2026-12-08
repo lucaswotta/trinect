@@ -270,6 +270,8 @@ pub fn parent_of(path: &str) -> &str {
 #[derive(Debug, Clone)]
 pub struct UndoStep {
     pub before: Catalog,
+    /// The catalog as the step left it, taken at the save that follows.
+    pub after: Option<Catalog>,
     pub deleted: Vec<String>,
 }
 
@@ -282,12 +284,26 @@ impl UndoStack {
     /// Keeps `before`; returns the ids of a step dropped for being too old,
     /// whose vault entries can go now.
     pub fn remember(&mut self, before: Catalog, deleted: Vec<String>) -> Vec<String> {
-        self.steps.push(UndoStep { before, deleted });
+        self.steps.push(UndoStep { before, after: None, deleted });
         if self.steps.len() > UNDO_MAX { self.steps.remove(0).deleted } else { Vec::new() }
     }
 
-    pub fn undo(&mut self) -> Option<UndoStep> {
-        self.steps.pop()
+    /// The catalog being saved: the step remembered last ends here.
+    pub fn settle(&mut self, catalog: &Catalog) {
+        if let Some(step) = self.steps.last_mut()
+            && step.after.is_none()
+        {
+            step.after = Some(catalog.clone());
+        }
+    }
+
+    /// `current` with the last step taken back. Only what the step changed
+    /// returns: a connection saved in the editor, a copy or a favorite set
+    /// after it stays, since not every change of the catalog is a step.
+    pub fn undo(&mut self, current: &Catalog) -> Option<Catalog> {
+        let step = self.steps.pop()?;
+        let after = step.after.as_ref().unwrap_or(current);
+        Some(Catalog::rebase(after, current, &step.before))
     }
 
     /// Every connection deleted and still undoable, for the vault on exit.
@@ -444,6 +460,7 @@ mod tests {
             source: String::new(),
             mode: crate::team::Mode::Ro,
             synced: None,
+            unloaded: false,
         }];
         let team = Catalog {
             connections: vec![connection("Sensor 01", "198.51.100.111", "Filial Norte/Docas")],
@@ -468,6 +485,7 @@ mod tests {
                 source: String::new(),
                 mode: if id == "n2" { crate::team::Mode::Ro } else { crate::team::Mode::Rw },
                 synced: None,
+                unloaded: false,
             })
             .to_vec();
         let team = |folder: &str| Catalog {
@@ -523,21 +541,41 @@ mod tests {
         let original = catalog.clone();
         stack.remember(catalog.clone(), Vec::new());
         catalog.rename_folder("Filiais", "Empresa");
+        stack.settle(&catalog);
         let id = catalog.connections[2].id.clone();
         stack.remember(catalog.clone(), vec![id.clone()]);
         catalog.remove(&id);
-        let step = stack.undo().unwrap();
-        assert_eq!(step.deleted, [id]);
-        catalog = step.before;
+        stack.settle(&catalog);
+        catalog = stack.undo(&catalog).unwrap();
         assert_eq!(catalog.connections.len(), 4);
-        catalog = stack.undo().unwrap().before;
+        catalog = stack.undo(&catalog).unwrap();
         assert_eq!(catalog, original);
-        assert!(stack.undo().is_none());
+        assert!(stack.undo(&catalog).is_none());
         for step in 0..=UNDO_MAX {
             let dropped = stack.remember(catalog.clone(), vec![step.to_string()]);
             assert_eq!(dropped, if step == UNDO_MAX { vec!["0".to_string()] } else { vec![] });
         }
         assert_eq!(stack.pending_deletes().len(), UNDO_MAX);
+    }
+
+    #[test]
+    fn undo_takes_back_only_its_step_and_keeps_what_was_saved_after() {
+        let mut catalog = catalog();
+        let mut stack = UndoStack::default();
+        let deleted = catalog.connections[0].clone();
+        stack.remember(catalog.clone(), vec![deleted.id.clone()]);
+        catalog.remove(&deleted.id);
+        stack.settle(&catalog);
+        // Saved in the editor, which keeps no step of its own.
+        let created = Connection { name: "Nova".into(), host: "192.0.2.99".into(), ..Connection::new() };
+        catalog.upsert(created.clone());
+        let edited = catalog.connections[0].id.clone();
+        catalog.connections[0].host = "editado".into();
+        stack.settle(&catalog);
+        catalog = stack.undo(&catalog).unwrap();
+        assert_eq!(catalog.get(&deleted.id), Some(&deleted));
+        assert_eq!(catalog.get(&created.id), Some(&created));
+        assert_eq!(catalog.get(&edited).unwrap().host, "editado");
     }
 
     #[test]
