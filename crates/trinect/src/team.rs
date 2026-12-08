@@ -1,4 +1,5 @@
 //! Team catalogs: a catalog TOML in a shared folder or a git repository,
+//! or a spreadsheet (CSV) kept elsewhere, read-only,
 //! shown in the sidebar under groups prefixed with `@<id>/`. Synced only
 //! when the user asks. Passwords never travel: `Connection` has no field
 //! for them, and unknown fields of the shared file are dropped on read.
@@ -24,11 +25,15 @@ pub const REPO_FILE: &str = "catalog.toml";
 /// `addTeam` of the mockup.
 pub const DEFAULT_GROUP: &str = "Geral";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[default]
     Folder,
     Git,
+    /// A CSV kept by an inventory or a spreadsheet, read as the import
+    /// reads it. Always read-only: the app never writes the sheet.
+    Csv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +50,8 @@ pub struct Source {
     pub id: String,
     pub name: String,
     pub kind: Kind,
-    /// Path of the TOML file, or the URL or path of the git repository.
+    /// Path of the TOML or CSV file, or the URL or path of the git
+    /// repository.
     #[serde(rename = "src")]
     pub source: String,
     pub mode: Mode,
@@ -73,7 +79,7 @@ impl Source {
     /// Nothing of it changes here but the favorites: a read-only team, or
     /// one whose `local.toml` did not load.
     pub fn read_only(&self) -> bool {
-        self.mode == Mode::Ro || self.unloaded
+        self.mode == Mode::Ro || self.kind == Kind::Csv || self.unloaded
     }
 
     /// `@id`, the root of its groups in the app catalog.
@@ -310,7 +316,8 @@ fn sync_with(
     let base = Catalog::load(&team_dir.join("base.toml"))?;
     for _ in 0..SYNC_ATTEMPTS {
         let (remote, seen) = fetch(source, team_dir, &base)?;
-        let merge = merge(&base, local, &remote, source.mode);
+        let mode = if source.read_only() { Mode::Ro } else { source.mode };
+        let merge = merge(&base, local, &remote, mode);
         let received = merge
             .merged
             .connections
@@ -321,7 +328,7 @@ fn sync_with(
             return Ok(Synced { merge, received, published: false, base: None });
         }
         let outgoing = shared_catalog(&merge.merged);
-        let published = source.mode == Mode::Rw && outgoing != shared_catalog(&remote);
+        let published = !source.read_only() && outgoing != shared_catalog(&remote);
         if published {
             before_publish();
             if !publish(source, team_dir, &outgoing, seen.as_deref())? {
@@ -379,9 +386,46 @@ fn fetch(source: &Source, team_dir: &Path, base: &Catalog) -> Result<(Catalog, O
             pull(&source.source, &team_dir.join("repo"))?;
             (Catalog::load(&team_dir.join("repo").join(REPO_FILE))?, None)
         }
+        Kind::Csv => {
+            let file = catalog::expand_home(&source.source);
+            let table = crate::import::read_csv(&file)?;
+            (sheet_catalog(&table).map_err(|error| format!("{}: {error}", file.display()))?, None)
+        }
     };
     remote.teams.clear();
     Ok((remote, seen))
+}
+
+/// The connections of a sheet, its columns guessed from the head row as
+/// the import does. Each id comes from the host and the group, so a row
+/// keeps its favorite, passwords and thumbnail from one sync to the next
+/// while its name or ports change in the sheet.
+fn sheet_catalog(table: &crate::import::CsvTable) -> Result<Catalog, String> {
+    let fields: Vec<_> = table.head.iter().map(|name| crate::import::guess_field(name)).collect();
+    if !fields.contains(&crate::import::Field::Host) {
+        return Err(t!("team-csv-no-host"));
+    }
+    let entries = crate::import::csv_entries(table, &fields);
+    let (rows, _) = crate::import::plan(&entries, &Catalog::default());
+    let mut sheet = Catalog::default();
+    for row in &rows {
+        let mut connection = crate::import::row_connection(row);
+        connection.id = format!("csv-{:016x}", fnv1a(&format!("{}\0{}", row.host.to_lowercase(), row.group)));
+        connection.folder = catalog::clean_folder(&row.group);
+        if !connection.folder.is_empty() && !sheet.folders.contains(&connection.folder) {
+            sheet.folders.push(connection.folder.clone());
+        }
+        sheet.connections.push(connection);
+    }
+    sheet.normalize();
+    Ok(sheet)
+}
+
+/// FNV-1a, whose value does not change between Rust releases as the
+/// standard hasher may: the ids it makes are kept in `local.toml`.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Writes the shared file; `false`, writing nothing, when a shared folder
@@ -414,6 +458,8 @@ fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog, seen: Option<&s
             git(Some(&repo), &commit)?;
             git(Some(&repo), &["push", "--quiet"]).map(|_| true)
         }
+        // `sync` never publishes a read-only team.
+        Kind::Csv => Ok(false),
     }
 }
 
@@ -755,6 +801,38 @@ mod tests {
         // The next sync here keeps `x`: it is in the file it merges with.
         let again = sync_here(&source, &team_dir, &synced.merge.merged).unwrap();
         assert!(again.merge.merged.get("x").is_some() && !again.published);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sheet_updates_the_team_and_keeps_what_is_of_each_person() {
+        let dir = temp("sheet");
+        let file = dir.join("maquinas.csv");
+        let source = Source { kind: Kind::Csv, mode: Mode::Rw, ..folder_team(&file) };
+        assert!(source.read_only(), "a sheet is never written");
+        let team_dir = dir.join("state");
+        std::fs::write(
+            &file,
+            "Nome;Host;Grupo;Usuario\nPDV 1;192.0.2.10;Loja 1;op\nPDV 2;192.0.2.11;Loja 1;op\n",
+        )
+        .unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
+        assert_eq!(first.merge.merged.connections.len(), 2);
+        let id = first.merge.merged.connections.iter().find(|c| c.host == "192.0.2.10").unwrap().id.clone();
+        let mut local = first.merge.merged.clone();
+        local.connections.iter_mut().find(|c| c.id == id).unwrap().favorite = true;
+        // The inventory renames PDV 1 and drops PDV 2.
+        std::fs::write(&file, "Nome;Host;Grupo;Usuario\nCaixa 1;192.0.2.10;Loja 1;op\n").unwrap();
+        let second = sync_here(&source, &team_dir, &local).unwrap();
+        let merged = &second.merge.merged;
+        assert_eq!(merged.connections.len(), 1);
+        let kept = merged.get(&id).expect("same row, same id");
+        assert_eq!((kept.name.as_str(), kept.favorite, kept.folder.as_str()), ("Caixa 1", true, "Loja 1"));
+        assert!(!second.published);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2, "the sheet is not written");
+        std::fs::write(&file, "Nome;Obs\nPDV;x\n").unwrap();
+        let error = sync_here(&source, &team_dir, &local).unwrap_err();
+        assert!(error.contains(&t!("team-csv-no-host")), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -104,7 +104,7 @@ pub enum TeamRequest {
 #[derive(Default)]
 struct TeamForm {
     name: String,
-    git: bool,
+    kind: crate::team::Kind,
     source: String,
     editable: bool,
     /// Add was pressed with a field empty.
@@ -641,6 +641,7 @@ impl SettingsView {
                                     let kind = match source.kind {
                                         Kind::Git => t!("team-kind-git"),
                                         Kind::Folder => t!("team-kind-folder"),
+                                        Kind::Csv => t!("team-kind-csv"),
                                     };
                                     let mode = if source.mode == Mode::Ro {
                                         t!("team-mode-ro")
@@ -767,20 +768,25 @@ impl SettingsView {
                         ui.end_row();
                     }
                     components::form_label(ui, &t!("team-source"));
-                    let kind = if form.git { t!("team-kind-git-long") } else { t!("team-kind-folder-long") };
-                    egui::ComboBox::from_id_salt("team-kind").width(TEAM_FIELD).selected_text(kind).show_ui(
-                        ui,
-                        |ui| {
-                            ui.selectable_value(&mut form.git, false, t!("team-kind-folder-long"));
-                            ui.selectable_value(&mut form.git, true, t!("team-kind-git-long"));
-                        },
-                    );
+                    let kind_label = |kind: Kind| match kind {
+                        Kind::Folder => t!("team-kind-folder-long"),
+                        Kind::Git => t!("team-kind-git-long"),
+                        Kind::Csv => t!("team-kind-csv-long"),
+                    };
+                    egui::ComboBox::from_id_salt("team-kind")
+                        .width(TEAM_FIELD)
+                        .selected_text(kind_label(form.kind))
+                        .show_ui(ui, |ui| {
+                            for kind in [Kind::Folder, Kind::Git, Kind::Csv] {
+                                ui.selectable_value(&mut form.kind, kind, kind_label(kind));
+                            }
+                        });
                     ui.end_row();
                     components::form_label(ui, &t!("team-path"));
-                    let hint = if form.git {
-                        "https://git.example.org/equipe/catalogo.git"
-                    } else {
-                        "/mnt/rede/equipe/catalogo.toml"
+                    let hint = match form.kind {
+                        Kind::Git => "https://git.example.org/equipe/catalogo.git",
+                        Kind::Folder => "/mnt/rede/equipe/catalogo.toml",
+                        Kind::Csv => "/mnt/rede/inventario/maquinas.csv",
                     };
                     let source_missing = form.tried && form.source.trim().is_empty();
                     let path = egui::TextEdit::singleline(&mut form.source)
@@ -795,14 +801,18 @@ impl SettingsView {
                         ui.end_row();
                     }
                     components::form_label(ui, &t!("team-permission"));
-                    let mode = if form.editable { t!("team-mode-rw") } else { t!("team-mode-ro") };
-                    egui::ComboBox::from_id_salt("team-mode").width(TEAM_FIELD).selected_text(mode).show_ui(
-                        ui,
-                        |ui| {
-                            ui.selectable_value(&mut form.editable, false, t!("team-mode-ro"));
-                            ui.selectable_value(&mut form.editable, true, t!("team-mode-rw"));
-                        },
-                    );
+                    // The sheet belongs to whoever keeps the inventory.
+                    let editable = form.editable && form.kind != Kind::Csv;
+                    let mode = if editable { t!("team-mode-rw") } else { t!("team-mode-ro") };
+                    ui.add_enabled_ui(form.kind != Kind::Csv, |ui| {
+                        egui::ComboBox::from_id_salt("team-mode")
+                            .width(TEAM_FIELD)
+                            .selected_text(mode)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut form.editable, false, t!("team-mode-ro"));
+                                ui.selectable_value(&mut form.editable, true, t!("team-mode-rw"));
+                            });
+                    });
                     ui.end_row();
                     ui.label("");
                     ui.horizontal(|ui| {
@@ -818,9 +828,13 @@ impl SettingsView {
                                 self.team_request = Some(TeamRequest::Add(Source {
                                     id: format!("t{}", crate::catalog::new_id()),
                                     name: form.name.trim().to_string(),
-                                    kind: if form.git { Kind::Git } else { Kind::Folder },
+                                    kind: form.kind,
                                     source: form.source.trim().to_string(),
-                                    mode: if form.editable { Mode::Rw } else { Mode::Ro },
+                                    mode: if form.editable && form.kind != Kind::Csv {
+                                        Mode::Rw
+                                    } else {
+                                        Mode::Ro
+                                    },
                                     synced: None,
                                     unloaded: false,
                                 }));
