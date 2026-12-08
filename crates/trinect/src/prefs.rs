@@ -369,9 +369,37 @@ impl Preferences {
     }
 }
 
+impl crate::catalog::Stored for Preferences {
+    fn load(path: &Path) -> Result<Self, String> {
+        match Preferences::load(path) {
+            (prefs, None) => Ok(prefs),
+            (_, Some(error)) => Err(error),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        Preferences::save(self, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Store;
+
+    #[test]
+    fn preferences_that_did_not_load_are_copied_aside_before_the_defaults_replace_them() {
+        let dir = std::env::temp_dir().join(format!("trinect-prefs-unreadable-{}", std::process::id()));
+        let path = dir.join("preferences.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let unknown = "language = \"klingon\"\ntheme = \"Meu\"\n";
+        std::fs::write(&path, unknown).unwrap();
+        let (mut store, prefs, error) = Store::<Preferences>::open(path.clone());
+        assert!(error.is_some());
+        let kept = store.save(&prefs).unwrap().kept.expect("the file is kept");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), unknown);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn toml_round_trip_and_defaults() {

@@ -392,6 +392,10 @@ struct Trinect {
     ctrl: CtrlHold,
     config_dir: Option<PathBuf>,
     catalog: Catalog,
+    /// `catalog.toml` and `preferences.toml`; `None` without a
+    /// configuration folder.
+    catalog_file: Option<catalog::Store<Catalog>>,
+    prefs_file: Option<catalog::Store<Preferences>>,
     prefs: Preferences,
     saved_prefs: Preferences,
     catalog_view: CatalogView,
@@ -473,23 +477,23 @@ impl Trinect {
     fn new(runtime: Runtime, config_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut problems = Vec::new();
-        let (prefs, catalog) = match &config_dir {
+        let (prefs, catalog, prefs_file, catalog_file) = match &config_dir {
             Some(dir) => {
-                let (prefs, error) = Preferences::load(&dir.join(PREFERENCES_FILE));
-                problems.extend(error);
-                let mut catalog = Catalog::load(&dir.join(CATALOG_FILE)).unwrap_or_else(|error| {
-                    problems.push(error);
-                    Catalog::default()
-                });
+                let (prefs_file, prefs, error) =
+                    catalog::Store::<Preferences>::open(dir.join(PREFERENCES_FILE));
+                problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
+                let (catalog_file, mut catalog, error) =
+                    catalog::Store::<Catalog>::open(dir.join(CATALOG_FILE));
+                problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
                 for source in catalog.teams.clone() {
                     match team::load_local(&team::dir(dir, &source.id)) {
                         Ok(part) => team::attach(&mut catalog, &source.id, &part),
                         Err(error) => problems.push(error),
                     }
                 }
-                (prefs, catalog)
+                (prefs, catalog, Some(prefs_file), Some(catalog_file))
             }
-            None => (Preferences::default(), Catalog::default()),
+            None => (Preferences::default(), Catalog::default(), None, None),
         };
         i18n::set_locale(i18n::Locale::of(prefs.language));
         if config_dir.is_none() {
@@ -507,6 +511,8 @@ impl Trinect {
             ctrl: CtrlHold::default(),
             config_dir,
             catalog,
+            catalog_file,
+            prefs_file,
             saved_prefs: prefs.clone(),
             language: prefs.language,
             themes: None,
@@ -641,15 +647,16 @@ impl Trinect {
     /// `catalog.toml` keeps only this person's connections; each team part
     /// goes to its own `local.toml`.
     fn save_catalog(&mut self) {
-        let Some(dir) = &self.config_dir else { return };
+        let (Some(dir), Some(file)) = (&self.config_dir, &mut self.catalog_file) else { return };
+        let personal = file.save(&self.catalog.personal());
         let teams = self.catalog.teams.iter().map(|source| {
             team::save_local(&team::dir(dir, &source.id), &team::part(&self.catalog, &source.id))
         });
-        let saved = std::iter::once(self.catalog.personal().save(&dir.join(CATALOG_FILE)))
-            .chain(teams)
-            .collect::<Result<(), String>>();
-        if let Err(error) = saved {
-            self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now());
+        let teams = teams.collect::<Result<(), String>>();
+        for saved in [personal.map(|saved| self.notify_kept(saved)), teams] {
+            if let Err(error) = saved {
+                self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now());
+            }
         }
     }
 
@@ -658,11 +665,20 @@ impl Trinect {
             return;
         }
         self.saved_prefs = self.prefs.clone();
-        if let Some(dir) = &self.config_dir
-            && let Err(error) = self.prefs.save(&dir.join(PREFERENCES_FILE))
-        {
-            self.notices.error(t!("app-settings-not-saved", error = error), Instant::now());
+        let Some(file) = &mut self.prefs_file else { return };
+        match file.save(&self.prefs) {
+            Ok(saved) => self.notify_kept(saved),
+            Err(error) => self.notices.error(t!("app-settings-not-saved", error = error), Instant::now()),
         }
+    }
+
+    /// Says where a file that did not load at startup was copied before
+    /// the first save wrote over it.
+    fn notify_kept(&mut self, saved: catalog::Saved) {
+        let Some(kept) = saved.kept else { return };
+        let path = kept.display().to_string();
+        let copy = notices::Action { label: t!("app-copy-path"), run: NoticeAction::Copy(path.clone()) };
+        self.notices.push(NoticeKind::Warn, t!("app-file-kept", path = path), Some(copy), Instant::now());
     }
 
     /// Runs a vault operation off the UI thread; failures reach the status

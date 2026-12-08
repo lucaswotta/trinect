@@ -7,6 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Layout version written at the top of every catalog file. A file of a
+/// later version is refused instead of read without what it added.
+pub const FORMAT: u32 = 1;
+
 pub const DEFAULT_VNC_PORT: u16 = 5900;
 pub const DEFAULT_SSH_PORT: u16 = 22;
 /// Separates the levels of a folder path, as in "Filiais/Filial 117".
@@ -359,15 +363,28 @@ pub fn parse_tags(text: &str) -> Vec<String> {
     tags
 }
 
+/// The part of a catalog file read before the rest, to refuse a file of a
+/// later Trinect with a clear reason rather than a field it cannot parse.
+#[derive(Deserialize)]
+struct Header {
+    #[serde(default)]
+    format: u32,
+}
+
 impl Catalog {
     pub fn from_toml(text: &str) -> Result<Self, String> {
+        let header: Header = toml::from_str(text).map_err(|error| error.to_string())?;
+        if header.format > FORMAT {
+            return Err(crate::i18n::t!("catalog-newer-format", format = header.format));
+        }
         let mut catalog: Catalog = toml::from_str(text).map_err(|error| error.to_string())?;
         catalog.normalize();
         Ok(catalog)
     }
 
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).expect("the catalog always serializes")
+        let body = toml::to_string_pretty(self).expect("the catalog always serializes");
+        format!("format = {FORMAT}\n\n{body}")
     }
 
     /// A missing file is an empty catalog.
@@ -603,6 +620,78 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&temporary, path).map_err(describe)
 }
 
+/// A file the app reads whole at startup and writes back whole.
+pub trait Stored: Clone + Default {
+    /// A missing file is the default value.
+    fn load(path: &Path) -> Result<Self, String>;
+    fn save(&self, path: &Path) -> Result<(), String>;
+}
+
+impl Stored for Catalog {
+    fn load(path: &Path) -> Result<Self, String> {
+        Catalog::load(path)
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        Catalog::save(self, path)
+    }
+}
+
+/// What a save did besides writing.
+#[derive(Debug, Default)]
+pub struct Saved {
+    /// The file there had not loaded and was copied here first.
+    pub kept: Option<PathBuf>,
+}
+
+/// `catalog.toml` or `preferences.toml` as this process read it.
+#[derive(Debug)]
+pub struct Store<T> {
+    path: PathBuf,
+    /// The file did not load (bad syntax, a value of a later version, no
+    /// permission): the app runs on the defaults, and the first save copies
+    /// the file aside so those defaults never replace it unseen.
+    unreadable: bool,
+    value: std::marker::PhantomData<T>,
+}
+
+impl<T: Stored> Store<T> {
+    /// Reads the file; when it does not load, the value is the default and
+    /// the error says why.
+    pub fn open(path: PathBuf) -> (Self, T, Option<String>) {
+        let (value, error) = match T::load(&path) {
+            Ok(value) => (value, None),
+            Err(error) => (T::default(), Some(error)),
+        };
+        let store = Self { path, unreadable: error.is_some(), value: std::marker::PhantomData };
+        (store, value, error)
+    }
+
+    pub fn save(&mut self, value: &T) -> Result<Saved, String> {
+        let mut saved = Saved::default();
+        if self.unreadable {
+            // Nothing is written while the copy fails: the file stays as it is.
+            saved.kept = keep_aside(&self.path)?;
+            self.unreadable = false;
+        }
+        value.save(&self.path)?;
+        Ok(saved)
+    }
+}
+
+/// Copies `path` to `<name>.unreadable-<unix seconds>` beside it; `None`
+/// when there is no file.
+fn keep_aside(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let kept = path.with_file_name(format!("{name}.unreadable-{seconds}"));
+    std::fs::copy(path, &kept).map_err(|error| format!("{}: {error}", kept.display()))?;
+    Ok(Some(kept))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +908,34 @@ mod tests {
         catalog.save(&path).unwrap();
         assert_eq!(Catalog::load(&path).unwrap(), catalog);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_that_did_not_load_is_copied_aside_before_the_first_save() {
+        let dir = std::env::temp_dir().join(format!("trinect-unreadable-{}", std::process::id()));
+        let path = dir.join("catalog.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "[[connection]]\nid = \"a\"\nname = \"x\n";
+        std::fs::write(&path, broken).unwrap();
+        let (mut store, catalog, error) = Store::<Catalog>::open(path.clone());
+        assert!(error.is_some_and(|error| error.contains("catalog.toml")));
+        assert_eq!(catalog, Catalog::default());
+        let mine = Catalog { connections: vec![machine("Nova", "", &[])], ..Catalog::default() };
+        let kept = store.save(&mine).unwrap().kept.expect("the broken file is kept");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), broken);
+        assert_eq!(Catalog::load(&path).unwrap().connections.len(), 1);
+        assert!(store.save(&mine).unwrap().kept.is_none(), "one copy, before the first save");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_of_a_later_format_is_refused_not_read_as_empty() {
+        let newer = "format = 2\n\n[[connection]]\nid = \"a\"\nname = \"x\"\nhost = \"h\"\n";
+        assert!(Catalog::from_toml(newer).unwrap_err().contains('2'));
+        let catalog = Catalog { connections: vec![machine("A", "", &[])], ..Catalog::default() };
+        let text = catalog.to_toml();
+        assert!(text.starts_with(&format!("format = {FORMAT}\n")));
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
     }
 
     #[test]
