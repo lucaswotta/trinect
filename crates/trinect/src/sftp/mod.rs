@@ -254,7 +254,7 @@ impl SftpColumn {
             .unwrap_or_else(|| PathBuf::from("."));
         static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let edit_dir = std::env::temp_dir().join(format!("trinect-edit-{}-{number}", std::process::id()));
+        let edit_dir = edit::session_dir();
         let column = Self {
             link,
             runtime,
@@ -642,8 +642,7 @@ impl SftpColumn {
                 async move {
                     let contents = sftp.read_file(&entry.path).await?;
                     let stamp = sftp.stamp(&entry.path).await?.unwrap_or(Stamp { size: 0, modified: None });
-                    let local = edit::local_copy(&edit_dir, &entry.name)?;
-                    std::fs::write(&local, contents)?;
+                    let local = edit::local_copy(&edit_dir, &entry.name, &contents)?;
                     Ok(Reply::EditReady(Edit::new(entry.path.clone(), local, stamp)))
                 }
             },
