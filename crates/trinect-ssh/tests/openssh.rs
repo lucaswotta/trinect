@@ -74,14 +74,14 @@ async fn openssh_shell_resizes_and_shares_the_connection() {
     let config = Config { key_file: Some(fixture("id_ed25519")), ..sshd_config(&dir) };
     let connection = Connection::open(&config, accept_all()).await.unwrap();
     let size = PtySize { cols: 80, rows: 24, width: 640, height: 384 };
-    let (mut reader, writer) = connection.shell("xterm-256color", size).await.unwrap();
+    let (mut reader, writer) = connection.shell("xterm-256color", size, &[]).await.unwrap();
     writer.write(b"echo T=$TERM; stty size\r").await.unwrap();
     read_until(&mut reader, "24 80").await;
     writer.resize(PtySize { cols: 132, rows: 43, ..size }).await.unwrap();
     writer.write(b"stty size\r").await.unwrap();
     read_until(&mut reader, "43 132").await;
 
-    let (mut second, second_writer) = connection.shell("xterm-256color", size).await.unwrap();
+    let (mut second, second_writer) = connection.shell("xterm-256color", size, &[]).await.unwrap();
     second_writer.write(b"exit 7\r").await.unwrap();
     while second.read().await.is_some() {}
     assert_eq!(second.exit_status(), Some(7));

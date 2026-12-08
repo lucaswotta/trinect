@@ -20,7 +20,11 @@ sftp-upload-to = Upload files to { $dir }
 sftp-more = New folder, hidden files and follow the terminal
 sftp-hidden-hint = Show hidden files
 sftp-follow-hint = Follow the terminal's folder
-sftp-follow-unavailable = The server's shell does not report its folder (OSC 7)
+sftp-follow-unavailable = The server shell does not report its folder (OSC 7). In bash, add to ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
+sftp-go-terminal-dir = Go to the terminal folder
+sftp-go-terminal-dir-hint = Reads the folder of the terminal shell from the server's /proc (Linux), for a shell that does not report OSC 7.
+sftp-terminal-dir-unknown = The terminal folder was not found: the server is not Linux or did not accept the LC_TRINECT_TAB variable.
+sftp-terminal-dir-unknown-error = The terminal folder was not read: { $error }
 sftp-path-hint = /path
 sftp-filter-hint = Filter the open folder (*.gz)
 sftp-filter-tip = Shows only the items of the open folder whose name contains the text; with * or ?, the whole name follows the pattern.

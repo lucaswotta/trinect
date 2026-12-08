@@ -8,6 +8,8 @@ pub mod osc7;
 pub mod palette;
 mod view;
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -123,7 +125,13 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     /// The directory last reported by OSC 7, for the SFTP column.
     cwd: Mutex<Option<String>>,
+    /// The value of [`SHELL_TAG`] in the shell's environment, which finds
+    /// its process on the server when the shell does not report OSC 7.
+    tag: String,
 }
+
+/// Under `LC_`, which OpenSSH servers accept from the client by default.
+pub const SHELL_TAG: &str = "LC_TRINECT_TAB";
 
 /// A poisoned lock only means a panic elsewhere; the terminal state is
 /// still drawable.
@@ -159,6 +167,7 @@ impl Tab {
             status: Mutex::new(TabStatus::Opening),
             title,
             cwd: Mutex::new(None),
+            tag: format!("{:016x}", RandomState::new().build_hasher().finish()),
         });
         let pty = pty_size(size, pixels);
         runtime.spawn(run(link, Arc::clone(&shared), receiver, pty, ctx.clone()));
@@ -185,6 +194,10 @@ impl Tab {
 
     pub fn cwd(&self) -> Option<String> {
         lock(&self.shared.cwd).clone()
+    }
+
+    pub fn tag(&self) -> String {
+        self.shared.tag.clone()
     }
 
     /// Resizes the emulator at once and tells the server, which sends
@@ -243,7 +256,7 @@ async fn run(
         ctx.request_repaint();
     };
     let opened = match link.connection().await {
-        Ok(connection) => connection.shell(TERM, size).await,
+        Ok(connection) => connection.shell(TERM, size, &[(SHELL_TAG, &shared.tag)]).await,
         Err(error) => Err(error),
     };
     let (mut reader, writer) = match opened {
@@ -460,6 +473,11 @@ impl TerminalColumn {
     /// The working directory of the active tab, when its shell reports it.
     pub fn cwd(&self) -> Option<String> {
         self.tabs.get(self.active).and_then(Tab::cwd)
+    }
+
+    /// The [`SHELL_TAG`] of the active tab's shell.
+    pub fn shell_tag(&self) -> Option<String> {
+        self.tabs.get(self.active).map(Tab::tag)
     }
 
     /// Gives the keyboard to the active terminal, for F6.

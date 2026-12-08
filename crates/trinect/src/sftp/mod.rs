@@ -65,6 +65,8 @@ enum Reply {
     Owners(Owners),
     /// The end of a file for "Ver".
     Viewed(Viewer),
+    /// The folder of the terminal's shell, read from the server.
+    GoTo(String),
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -253,6 +255,8 @@ pub struct SftpColumn {
     follow_terminal: bool,
     /// The terminal directory last followed.
     followed: Option<String>,
+    /// The environment tag of the active terminal's shell.
+    shell_tag: Option<String>,
     dialog: Option<Dialog>,
     error: Option<String>,
     transfers: Transfers,
@@ -307,6 +311,7 @@ impl SftpColumn {
             show_hidden: false,
             follow_terminal: true,
             followed: None,
+            shell_tag: None,
             dialog: None,
             error: None,
             transfers,
@@ -560,6 +565,7 @@ impl SftpColumn {
         match reply {
             Reply::Owners(owners) => self.owners = owners,
             Reply::Viewed(viewer) => self.viewer = Some(viewer),
+            Reply::GoTo(path) => self.go(path),
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
@@ -813,6 +819,28 @@ impl SftpColumn {
                 }
             },
         );
+    }
+
+    pub fn set_shell_tag(&mut self, tag: Option<String>) {
+        self.shell_tag = tag;
+    }
+
+    /// Goes to the folder of the terminal's shell as Linux shows it in
+    /// `/proc`, for a shell that does not report OSC 7, as Debian's bash.
+    fn go_to_terminal_dir(&self, tag: String) {
+        let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+        self.runtime.spawn(async move {
+            let result = async { link.connection().await?.exec(&shell_cwd_command(&tag), None).await }.await;
+            let reply = match result {
+                Ok(exec) => match shell_cwd(&String::from_utf8_lossy(&exec.output)) {
+                    Some(path) => Reply::GoTo(path),
+                    None => Reply::Failed(t!("sftp-terminal-dir-unknown")),
+                },
+                Err(error) => Reply::Failed(t!("sftp-terminal-dir-unknown-error", error = readable(&error))),
+            };
+            let _ = tx.send(reply);
+            ctx.request_repaint();
+        });
     }
 
     /// The command "Acompanhar log" asked for, taken once.
@@ -1145,6 +1173,14 @@ impl SftpColumn {
                 self.follow_terminal = !self.follow_terminal;
                 // Picks up the terminal's directory on the next frame.
                 self.followed = None;
+            }
+            let item = menu::Item::new(Icon::Terminal).enabled(self.shell_tag.is_some());
+            if menu::item(ui, &t!("sftp-go-terminal-dir"), item)
+                .on_hover_text(t!("sftp-go-terminal-dir-hint"))
+                .clicked()
+                && let Some(tag) = self.shell_tag.clone()
+            {
+                self.go_to_terminal_dir(tag);
             }
             menu::head(ui, None, &t!("sftp-columns"));
             for (index, sort) in COLUMNS.iter().enumerate() {
@@ -2438,6 +2474,29 @@ fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
         .unwrap_or(first)
 }
 
+/// Lists `pid cwd` of each process whose environment has the tag of the
+/// shell; only the user's own processes can be read, others are skipped.
+fn shell_cwd_command(tag: &str) -> String {
+    let wanted = shell_quote(&format!("{}={tag}", crate::terminal::SHELL_TAG));
+    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "#; // shell
+    let print = r#" && printf '%s %s\n' "${p#/proc/}" "$(readlink "$p/cwd")"; done"#; // shell
+    format!("{each}{wanted}{print}")
+}
+
+/// The folder of the shell among the `pid cwd` lines: programs it runs
+/// inherit the tag, and the shell started first, with the lowest pid.
+fn shell_cwd(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (pid, cwd) = line.split_once(' ')?;
+            Some((pid.parse::<u32>().ok()?, cwd))
+        })
+        .filter(|(_, cwd)| cwd.starts_with('/'))
+        .min_by_key(|(pid, _)| *pid)
+        .map(|(_, cwd)| cwd.to_string())
+}
+
 /// How much of the end of a file "Ver" shows.
 const VIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -2599,6 +2658,45 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_is_the_oldest_process_with_its_tag() {
+        assert_eq!(shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"), Some("/home/ops/app".into()));
+        assert_eq!(shell_cwd(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_folder_is_found_by_its_tag() {
+        let dir = std::env::temp_dir();
+        let tag = format!("teste-{}", std::process::id());
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&dir)
+            .env(crate::terminal::SHELL_TAG, &tag)
+            .spawn()
+            .unwrap();
+        let output = std::process::Command::new("sh").arg("-c").arg(shell_cwd_command(&tag)).output().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(found.map(std::path::PathBuf::from), Some(dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_log_is_followed_and_a_packed_one_paged() {
+        assert_eq!(follow_command("/var/log/syslog"), "tail -F -n 200 -- /var/log/syslog");
+        assert_eq!(follow_command("/var/log/a b.1.GZ"), "gzip -dc -- '/var/log/a b.1.GZ' | less");
+    }
+
+    #[test]
+    fn the_viewer_drops_a_cut_line_and_keeps_matches() {
+        let mut viewer = Viewer::new("/a.log".into(), b"meia linha\nERRO um\nok\nerro dois", true);
+        assert_eq!(viewer.text, "ERRO um\nok\nerro dois");
+        viewer.search = "erro".into();
+        assert_eq!(viewer.matching(), "ERRO um\nerro dois");
+        assert_eq!(Viewer::new("/a".into(), b"inteiro\n", false).text, "inteiro\n");
+    }
+
+    #[test]
     fn local_names_do_not_overwrite_existing_files() {
         let dir = std::env::temp_dir().join(format!("trinect-unique-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2639,21 +2737,6 @@ mod tests {
         assert_eq!(local_name("COM1", true).as_deref(), Some("_COM1"));
         assert_eq!(local_name("console.txt", true).as_deref(), Some("console.txt"));
         assert_eq!(local_name("con.txt", false).as_deref(), Some("con.txt"));
-    }
-
-    #[test]
-    fn a_log_is_followed_and_a_packed_one_paged() {
-        assert_eq!(follow_command("/var/log/syslog"), "tail -F -n 200 -- /var/log/syslog");
-        assert_eq!(follow_command("/var/log/a b.1.GZ"), "gzip -dc -- '/var/log/a b.1.GZ' | less");
-    }
-
-    #[test]
-    fn the_viewer_drops_a_cut_line_and_keeps_matches() {
-        let mut viewer = Viewer::new("/a.log".into(), b"meia linha\nERRO um\nok\nerro dois", true);
-        assert_eq!(viewer.text, "ERRO um\nok\nerro dois");
-        viewer.search = "erro".into();
-        assert_eq!(viewer.matching(), "ERRO um\nerro dois");
-        assert_eq!(Viewer::new("/a".into(), b"inteiro\n", false).text, "inteiro\n");
     }
 
     #[test]

@@ -96,7 +96,7 @@ async fn openssh_sftp_lists_and_changes_files() {
 
     // The shell and SFTP share the connection.
     let size = trinect_ssh::PtySize { cols: 80, rows: 24, width: 640, height: 384 };
-    connection.shell("xterm-256color", size).await.unwrap();
+    connection.shell("xterm-256color", size, &[]).await.unwrap();
     sftp.list("/").await.unwrap();
 }
 

@@ -3743,6 +3743,7 @@ fn session_ui(
     if let Some(sftp) = &mut session.sftp {
         sftp.poll();
         sftp.follow(session.terminal.as_ref().and_then(TerminalColumn::cwd));
+        sftp.set_shell_tag(session.terminal.as_ref().and_then(TerminalColumn::shell_tag));
         if let Some(command) = sftp.take_terminal_command() {
             match &mut session.terminal {
                 Some(terminal) => terminal.run_in_new_tab(command),
