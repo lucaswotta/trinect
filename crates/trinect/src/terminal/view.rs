@@ -162,7 +162,8 @@ impl TabView {
         draw(ui, rect, font, &term, focused, &highlights, current.as_ref(), hovered_link.as_ref());
         if let Some((_, target)) = &hovered_link {
             let hint = match target {
-                Target::Url(_) => t!("terminal-link-hint-url"),
+                // The URI of an OSC 8 link may differ from the text shown.
+                Target::Url(url) => t!("terminal-link-hint-url", url = url.as_str()),
                 Target::Host { .. } => {
                     t!("terminal-link-hint-host", host = target.host_label().unwrap_or_default())
                 }
@@ -523,13 +524,16 @@ fn cell_at(term: &Term<Proxy>, rect: Rect, font: &TermFont, pos: Pos2) -> Option
 fn link_at(term: &Term<Proxy>, point: Point) -> Option<(std::ops::RangeInclusive<Point>, Target)> {
     let row = &term.grid()[point.line];
     let cols = term.columns();
-    // An OSC 8 hyperlink covers the cells that carry the same one.
-    if let Some(link) = row[point.column].hyperlink() {
+    // An OSC 8 hyperlink covers the cells that carry the same one. One of
+    // another scheme is not a link; its text may still hold one.
+    if let Some(link) = row[point.column].hyperlink()
+        && let Some(target) = links::hyperlink(link.uri())
+    {
         let same = |column: usize| row[Column(column)].hyperlink().is_some_and(|other| other == link);
         let start = (0..=point.column.0).rev().take_while(|&column| same(column)).last()?;
         let end = (point.column.0..cols).take_while(|&column| same(column)).last()?;
         let range = Point::new(point.line, Column(start))..=Point::new(point.line, Column(end));
-        return Some((range, Target::Url(link.uri().to_string())));
+        return Some((range, target));
     }
     let mut text = String::new();
     let mut columns = Vec::new();
