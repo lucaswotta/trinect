@@ -405,12 +405,20 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
     }
     ended_by_server(handle, user, &mut tried)?;
 
-    if let Some(path) = &config.key_file {
-        let key = match russh::keys::load_secret_key(path, config.key_passphrase.as_deref()) {
-            Ok(key) => key,
+    // A key file that cannot be read, as a path of another machine in a
+    // shared catalog, leaves the password to try.
+    let key = match &config.key_file {
+        Some(path) => match russh::keys::load_secret_key(path, config.key_passphrase.as_deref()) {
+            Ok(key) => Some((path, key)),
             Err(russh::keys::Error::KeyIsEncrypted) => return Err(Error::KeyNeedsPassphrase),
-            Err(error) => return Err(error.into()),
-        };
+            Err(error) => {
+                tried.push(format!("chave {} não lida: {error}", path.display()));
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some((path, key)) = key {
         let hash = rsa_hash(handle, key.algorithm()).await?;
         let result =
             handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?;

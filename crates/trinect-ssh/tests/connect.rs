@@ -76,6 +76,22 @@ async fn encrypted_key_without_passphrase_asks_for_it() {
 }
 
 #[tokio::test]
+async fn a_missing_key_file_falls_back_to_the_password() {
+    let port = start_server("host_a", ALL_METHODS).await;
+    let dir = TempDir::new("missing-key");
+    let missing = dir.0.join("id_de_outra_maquina");
+    let with_password =
+        Config { key_file: Some(missing.clone()), password: Some(PASSWORD.into()), ..config(port, &dir) };
+    Connection::open(&with_password, accept_all()).await.unwrap();
+
+    let key_only = Config { key_file: Some(missing), ..config(port, &dir) };
+    let error = Connection::open(&key_only, accept_all()).await.err().unwrap();
+    let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
+    assert_eq!(tried.len(), 1, "{tried:?}");
+    assert!(tried[0].contains("id_de_outra_maquina"), "{tried:?}");
+}
+
+#[tokio::test]
 async fn host_key_is_asked_once_and_refused_when_it_changes() {
     let dir = TempDir::new("host-key");
     let asked = Arc::new(AtomicUsize::new(0));
