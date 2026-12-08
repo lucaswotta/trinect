@@ -372,7 +372,7 @@ impl SftpColumn {
     }
 
     /// Reads the open folders again, keeping what is expanded.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         if self.root.is_none() {
             // The session never opened: try from the start.
             self.error = None;

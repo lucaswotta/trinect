@@ -1313,6 +1313,21 @@ impl Trinect {
                 Some(error) => t!("app-disconnected", error = failure::vnc_error(&error)),
                 None => t!("app-disconnected-by-server"),
             };
+            // The terminal and SFTP do not ride on the VNC connection: only
+            // the screen goes, its cause and "Reconectar" in the help of
+            // the missing column.
+            if let Some(Tab { state: TabState::Open(session), name, .. }) = self.sessions.get_mut(id)
+                && session.ssh.is_some()
+                && (session.terminal.is_some() || session.sftp.is_some())
+            {
+                let text = t!("session-vnc-lost", name = name.as_str(), reason = reason.as_str());
+                self.notices.error(text, Instant::now());
+                session.vnc = None;
+                session.vnc_route = None;
+                session.services.vnc = false;
+                session.vnc_failed = Some(reason);
+                return;
+            }
             return self.fail(id, failure::Stage::Lost, reason);
         }
         let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) else { return };
@@ -1333,6 +1348,11 @@ impl Trinect {
                 view.status = None;
                 view.retry = None;
                 view.gave_up = false;
+                // The host is back: shells that went down with it, as in a
+                // reboot, open again.
+                if let Some(terminal) = &mut session.terminal {
+                    terminal.reopen_lost();
+                }
             }
             Event::Disconnected(_) | Event::FramebufferUpdated | Event::Bell => {}
         }
@@ -3745,7 +3765,20 @@ fn session_ui(
     if let Some((vnc, view)) = &mut session.vnc
         && let Some(status) = view.status.clone()
     {
-        stop = lost_banner(ui, tab, vnc, view, &status);
+        match lost_banner(ui, tab, vnc, view, &status) {
+            Some(LostClick::Stop) => stop = true,
+            // The screen alone coming back would leave the shells and the
+            // file list that went down with the host, as after a reboot.
+            Some(LostClick::Reconnect) => {
+                if let Some(terminal) = &mut session.terminal {
+                    terminal.reopen_lost();
+                }
+                if let Some(sftp) = &mut session.sftp {
+                    sftp.refresh();
+                }
+            }
+            None => {}
+        }
     }
 
     if let Some(sftp) = &mut session.sftp {
@@ -4271,11 +4304,24 @@ fn lost_reason(error: &str) -> String {
     t!("lost-reason", cause = failure::cause(error), error = error)
 }
 
+/// What the user asked in the strip of a lost screen.
+enum LostClick {
+    /// Stop the tries.
+    Stop,
+    /// Try again now.
+    Reconnect,
+}
+
 /// The 36 point strip under the session header while the VNC connection
 /// is lost (`.banner` of the mockup): what happened, when the next try
-/// comes and what was kept, and the ways out. Returns whether the user
-/// stopped the tries.
-fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView, reason: &str) -> bool {
+/// comes and what was kept, and the ways out.
+fn lost_banner(
+    ui: &mut egui::Ui,
+    tab: TabId,
+    vnc: &Session,
+    view: &mut VncView,
+    reason: &str,
+) -> Option<LostClick> {
     let theme = theme::current(ui.ctx());
     let (fill, accent) =
         if view.gave_up { (theme.danger_bg, theme.danger) } else { (theme.warn_bg, theme.warn) };
@@ -4293,7 +4339,7 @@ fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView,
         }
         None => t!("vnc-retrying"),
     };
-    let mut stop = false;
+    let mut click = None;
     egui::Panel::top(egui::Id::unique(("lost-banner", tab)))
         .exact_size(36.0)
         .frame(egui::Frame::NONE.fill(fill.color32()).inner_margin(egui::Margin::symmetric(12, 4)))
@@ -4315,18 +4361,19 @@ fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView,
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = style::SPACE_1;
                     if !view.gave_up && ui.add(components::ghost(t!("lost-stop")).small()).clicked() {
-                        stop = true;
+                        click = Some(LostClick::Stop);
                     }
                     let again = components::button(t!("lost-reconnect")).icon(Icon::Refresh).small();
                     if ui.add(again).clicked() {
                         vnc.retry();
                         view.gave_up = false;
                         view.retry = None;
+                        click = Some(LostClick::Reconnect);
                     }
                 });
             });
         });
-    stop
+    click
 }
 
 /// Room of "Reconectar agora" and "Parar" at the right of the strip.
@@ -5773,6 +5820,59 @@ mod tests {
         // Cancelling leaves the form with the tab.
         app.close_quick();
         assert!(app.quick.is_none() && app.sessions.get_mut(tab).unwrap().form.is_some());
+    }
+
+    /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
+    /// the screen; nothing is connected.
+    fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+        let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        let terminal = terminal.then(|| {
+            TerminalColumn::new(Arc::clone(&link), app.runtime.handle().clone(), "127.0.0.1".into())
+        });
+        let session = OpenSession {
+            name: "127.0.0.1".into(),
+            address: "ops@127.0.0.1:22".into(),
+            services: Services { sftp: false, vnc, ssh: terminal.is_some() },
+            vnc: None,
+            ssh: Some(SshLink { link }),
+            terminal,
+            sftp: None,
+            columns: Columns::default(),
+            ports: None,
+            host: "127.0.0.1".into(),
+            jump: None,
+            vnc_route: vnc.then_some((true, 5900, 22)),
+            vnc_failed: None,
+            ssh_failed: None,
+        };
+        app.sessions.open_with(|_| Tab {
+            name: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            connection: None,
+            form: None,
+            state: TabState::Open(Box::new(session)),
+        })
+    }
+
+    #[test]
+    fn a_screen_that_drops_for_good_keeps_the_terminal() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, true, true);
+        let refused = trinect_rfb::Error::AuthFailed("senha trocada".into());
+        app.session_event(&ctx, tab, Event::Disconnected(Some(refused)));
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            panic!("the tab failed with its terminal")
+        };
+        assert!(session.terminal.is_some());
+        assert!(!session.services.vnc && session.vnc_route.is_none());
+        assert!(session.vnc_failed.as_deref().is_some_and(|reason| reason.contains("senha trocada")));
+
+        // Without a terminal or SFTP, nothing is left to keep.
+        let alone = open_session_tab(&mut app, true, false);
+        app.session_event(&ctx, alone, Event::Disconnected(None));
+        assert!(matches!(app.sessions.get_mut(alone).unwrap().state, TabState::Failed(_)));
     }
 
     /// A configuration folder with an editable team `n2` whose shared file,

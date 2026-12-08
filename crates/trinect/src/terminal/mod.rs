@@ -114,6 +114,9 @@ pub enum TabStatus {
     Opening,
     Open,
     Closed(String),
+    /// The SSH connection did not open the shell or dropped it; the tab
+    /// can open a new shell in place.
+    Lost(String),
 }
 
 /// What the I/O task and the UI share for one tab.
@@ -174,7 +177,7 @@ impl Tab {
     fn label(&self) -> String {
         let label = t!("terminal-tab-title", number = self.number, title = self.title());
         match self.status() {
-            TabStatus::Closed(_) => t!("terminal-tab-closed", title = label),
+            TabStatus::Closed(_) | TabStatus::Lost(_) => t!("terminal-tab-closed", title = label),
             _ => label,
         }
     }
@@ -242,14 +245,15 @@ async fn run(
         *lock(&shared.status) = status;
         ctx.request_repaint();
     };
-    let opened = match link.connection().await {
-        Ok(connection) => connection.shell(TERM, size).await,
-        Err(error) => Err(error),
+    let connection = link.connection().await;
+    let opened = match &connection {
+        Ok(connection) => connection.shell(TERM, size).await.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
     };
     let (mut reader, writer) = match opened {
         Ok(shell) => shell,
         Err(error) => {
-            return set_status(TabStatus::Closed(t!("terminal-not-opened", error = error.to_string())));
+            return set_status(TabStatus::Lost(t!("terminal-not-opened", error = error)));
         }
     };
     set_status(TabStatus::Open);
@@ -301,6 +305,11 @@ async fn run(
     if let Some(file) = log {
         let _ = file.finish();
     }
+    // A shell whose channel closes without an exit status went with the
+    // connection.
+    let lost = ended.is_some()
+        || (reader.exit_status().is_none()
+            && connection.as_ref().is_ok_and(|connection| connection.is_closed()));
     let reason = match (ended, reader.exit_status()) {
         (Some(error), _) => t!("terminal-connection-lost", error = error),
         (None, Some(code)) => t!("terminal-shell-exited-code", code = code),
@@ -310,7 +319,7 @@ async fn run(
         Some(error) => t!("terminal-reason-and-error", reason = reason, error = error),
         None => reason,
     };
-    set_status(TabStatus::Closed(reason));
+    set_status(if lost { TabStatus::Lost(reason) } else { TabStatus::Closed(reason) });
 }
 
 /// The terminal column of a session.
@@ -325,6 +334,9 @@ pub struct TerminalColumn {
     error: Option<String>,
     /// "+" was clicked in the bar; the tab opens with the size of the body.
     new_tab: bool,
+    /// The tabs that lost their shell open a new one with the size of the
+    /// body.
+    reopen: bool,
     /// Saved commands for this connection, set by the app every frame.
     pub saved: Vec<SavedCommand>,
     /// What the bar asked this frame, returned by `show`.
@@ -449,6 +461,7 @@ impl TerminalColumn {
             settings: None,
             error: None,
             new_tab: false,
+            reopen: false,
             saved: Vec::new(),
             request: None,
         }
@@ -457,6 +470,12 @@ impl TerminalColumn {
     /// The working directory of the active tab, when its shell reports it.
     pub fn cwd(&self) -> Option<String> {
         self.tabs.get(self.active).and_then(Tab::cwd)
+    }
+
+    /// Opens a new shell in each tab whose shell went with the connection,
+    /// once the column is drawn.
+    pub fn reopen_lost(&mut self) {
+        self.reopen = true;
     }
 
     /// Gives the keyboard to the active terminal, for F6.
@@ -658,6 +677,14 @@ impl TerminalColumn {
 
         let font = view::TermFont::new(ui.ctx(), settings.font_size);
         let (size, pixels) = view::grid_for(available.size(), &font);
+        if std::mem::take(&mut self.reopen) {
+            for tab in &mut self.tabs {
+                if matches!(tab.status(), TabStatus::Lost(_)) {
+                    let link = Arc::clone(&self.link);
+                    *tab = Tab::open(tab.number, link, &self.runtime, ui.ctx(), settings, size, pixels);
+                }
+            }
+        }
         if new_tab {
             let tab = Tab::open(
                 self.next_number,
@@ -692,9 +719,9 @@ impl TerminalColumn {
         if let Some(path) = sftp_drop(ui, available) {
             let _ = commands.send(Command::Write(format!("{} ", shell_quote(&path.0)).into_bytes()));
         }
-        if let TabStatus::Opening | TabStatus::Closed(_) = &status {
+        if let TabStatus::Opening | TabStatus::Closed(_) | TabStatus::Lost(_) = &status {
             let text = match &status {
-                TabStatus::Closed(reason) => reason.clone(),
+                TabStatus::Closed(reason) | TabStatus::Lost(reason) => reason.clone(),
                 _ => t!("terminal-opening"),
             };
             let area = body;
