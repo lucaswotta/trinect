@@ -99,6 +99,8 @@ multi-ok = exit 0
 multi-failed-code = failed, exit { $code }
 multi-failed-nocode = failed, no exit status
 multi-failed-timeout = failed, timed out
+multi-interrupted = interrupted, may have gone on in the machine
+multi-output-cut = Output cut: the first { $kb } KB were left out.
 multi-skipped = not run
 multi-show-output = Show the output
 multi-hide-output = Hide the output
@@ -108,6 +110,12 @@ multi-summary-skipped = , { $count } not run
 multi-retry = Retry the failed ones
 multi-copy-report = Copy report
 multi-report-copied = Report copied: one line per machine with output and time.
+multi-stop-question = { $count ->
+    [one] 1 machine is still running. Stop?
+   *[other] { $count } machines are still running. Stop?
+}
+multi-keep-running = Keep running
+multi-stop = Stop
 multi-no-ssh-login = The connection has no SSH login.
 terminal-commands = Commands
 terminal-commands-hint = Saved commands

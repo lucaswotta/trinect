@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use trinect_ssh::HostKeyPrompt;
 
@@ -55,6 +56,10 @@ pub struct MultiWizard {
     /// The connections of the result, for "Repetir nas que falharam".
     ran: Vec<Connection>,
     task: Option<JoinHandle<()>>,
+    /// Ends the running batch, leaving the result of each machine.
+    stop: Arc<Notify>,
+    /// Closing while machines run asks first whether to stop them.
+    confirm_stop: bool,
 }
 
 fn in_folder(connection: &Connection, folder: &str) -> bool {
@@ -82,6 +87,8 @@ impl MultiWizard {
             runs: Arc::new(Mutex::new(Vec::new())),
             ran: Vec::new(),
             task: None,
+            stop: Arc::default(),
+            confirm_stop: false,
         };
         let ids = ids.unwrap_or_else(|| wizard.source_ids(catalog, sessions, false));
         wizard.picked = ids.into_iter().filter(|id| ended(sessions, id).is_none()).collect();
@@ -160,12 +167,28 @@ impl MultiWizard {
             let mut go = None;
             let mut cancel = false;
             let mut close = false;
+            let running = self.busy();
+            self.confirm_stop &= running;
+            let mut keep_running = false;
+            let mut stop = false;
+            let confirm_stop = self.confirm_stop;
             components::dialog_footer(
                 ui,
                 |ui| {
-                    cancel = self.step < 4 && ui.add(components::button(t!("app-cancel"))).clicked();
+                    if confirm_stop {
+                        let count =
+                            self.runs.lock().expect("runs lock poisoned").iter().filter(|r| r.busy()).count();
+                        ui.label(RichText::new(t!("multi-stop-question", count = count)).strong());
+                    } else {
+                        cancel = self.step < 4 && ui.add(components::button(t!("app-cancel"))).clicked();
+                    }
                 },
                 |ui| {
+                    if confirm_stop {
+                        keep_running = ui.add(components::button(t!("multi-keep-running"))).clicked();
+                        stop = ui.add(components::danger(t!("multi-stop"))).clicked();
+                        return;
+                    }
                     if (2..4).contains(&self.step) && ui.add(components::button(t!("multi-back"))).clicked() {
                         go = Some(self.step - 1);
                     }
@@ -191,8 +214,9 @@ impl MultiWizard {
                             }
                         }
                         _ => {
-                            let busy = self.busy();
-                            if ui.add_enabled(!busy, components::button(t!("multi-other-command"))).clicked()
+                            if ui
+                                .add_enabled(!running, components::button(t!("multi-other-command")))
+                                .clicked()
                             {
                                 go = Some(2);
                             }
@@ -203,6 +227,13 @@ impl MultiWizard {
             );
             if cancel || close {
                 action = Some(MultiAction::Close);
+            }
+            if keep_running {
+                self.confirm_stop = false;
+            }
+            if stop {
+                self.confirm_stop = false;
+                self.stop.notify_one();
             }
             match go {
                 Some(4) => {
@@ -221,6 +252,12 @@ impl MultiWizard {
         });
         if modal.should_close() && action.is_none() {
             action = Some(MultiAction::Close);
+        }
+        // The batch would end with the window and lose what each machine
+        // did, while a command already sent may go on in its machine.
+        if matches!(action, Some(MultiAction::Close)) && self.busy() {
+            self.confirm_stop = true;
+            action = None;
         }
         if matches!(action, Some(MultiAction::Close))
             && let Some(task) = self.task.take()
@@ -256,7 +293,7 @@ impl MultiWizard {
             self.ran.iter().map(|c| (c.clone(), Jump::resolve(&c.ssh.jump, &catalog.connections))).collect();
         let machines = Arc::new(machines);
         let (command, prefs, prompt) = (self.command.trim().to_string(), prefs.clone(), prompt.clone());
-        let exec = move |index: usize| {
+        let login = move |index: usize| {
             let (connection, jump) = machines[index].clone();
             let (command, prefs, prompt, sudo) =
                 (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
@@ -268,10 +305,7 @@ impl MultiWizard {
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                let link = trinect_ssh::Connection::open(&config, prompt).await.map_err(|e| e.to_string())?;
-                let result = link.exec(&command, sudo.as_deref()).await.map_err(|e| e.to_string());
-                link.close().await;
-                result
+                multi_run::login(&config, prompt, command, sudo).await
             }
         };
         let plan = Plan {
@@ -282,9 +316,11 @@ impl MultiWizard {
         };
         let repaint = ctx.clone();
         let runs = self.runs.clone();
-        self.task = Some(
-            runtime.spawn(multi_run::run_batch(runs, picked, plan, exec, move || repaint.request_repaint())),
-        );
+        self.stop = Arc::default();
+        let batch = multi_run::run_batch(runs, picked, plan, self.stop.clone(), login, move || {
+            repaint.request_repaint()
+        });
+        self.task = Some(runtime.spawn(batch));
     }
 
     fn targets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, sessions: &[OpenSession]) {
@@ -693,16 +729,22 @@ fn state_label(run: &MachineRun) -> String {
         RunState::Failed(Failure::Exit(None)) => t!("multi-failed-nocode"),
         RunState::Failed(Failure::Connect) => t!("multi-failed-code", code = "255"),
         RunState::Failed(Failure::Timeout) => t!("multi-failed-timeout"),
+        RunState::Failed(Failure::Interrupted) => t!("multi-interrupted"),
         RunState::Skipped => t!("multi-skipped"),
     }
+}
+
+fn cut_note(run: &MachineRun) -> Option<String> {
+    (run.cut > 0).then(|| t!("multi-output-cut", kb = run.cut.div_ceil(1024)))
 }
 
 /// One line per machine with its result, time and output.
 fn report(runs: &[MachineRun], comma: bool) -> String {
     runs.iter()
         .map(|r| {
+            let lines = r.output.lines().map(str::trim_end).filter(|l| !l.is_empty());
             let output =
-                r.output.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+                cut_note(r).into_iter().chain(lines.map(str::to_string)).collect::<Vec<_>>().join(" | ");
             let time = multi_run::seconds(r.elapsed, comma);
             format!("{}\t{}\t{}\t{time}\t{output}", r.name, r.host, state_label(r))
         })
@@ -787,15 +829,25 @@ fn result_row(ui: &mut egui::Ui, run: &MachineRun, comma: bool, theme: &crate::t
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt(("multi-out", &run.id)).max_height(120.0).show(
-                    ui,
-                    |ui| {
-                        let text = RichText::new(run.output.trim_end())
-                            .font(FontId::monospace(style::TEXT_CAPTION))
-                            .color(foreground);
-                        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap).selectable(true));
-                    },
-                );
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let font = FontId::monospace(style::TEXT_CAPTION);
+                if let Some(note) = cut_note(run) {
+                    ui.label(RichText::new(note).font(font.clone()).color(foreground.gamma_multiply(0.6)));
+                }
+                // Only the lines in view are laid out: the output may hold
+                // thousands, redrawn every frame.
+                let lines: Vec<&str> = run.output.trim_end().lines().collect();
+                let height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+                egui::ScrollArea::both()
+                    .id_salt(("multi-out", &run.id))
+                    .max_height(120.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, height, lines.len(), |ui, range| {
+                        for line in &lines[range] {
+                            let text = RichText::new(*line).font(font.clone()).color(foreground);
+                            ui.add(egui::Label::new(text).extend().selectable(true));
+                        }
+                    });
             });
     }
     clicked
@@ -995,7 +1047,7 @@ mod tests {
         let mut ok = MachineRun::new("1", "web301", "192.0.2.1");
         ok.state = RunState::Ok;
         ok.elapsed = std::time::Duration::from_millis(1240);
-        ok.output = "a\n\nb\n".to_string();
+        ok.output = "a\n\nb\n".into();
         let mut down = MachineRun::new("2", "web303", "192.0.2.3");
         down.state = RunState::Failed(Failure::Connect);
         let text = report(&[ok, down], true);
@@ -1003,5 +1055,16 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("web301\t192.0.2.1\t") && lines[0].ends_with("\t1,2 s\ta | b"));
         assert!(lines[1].starts_with("web303\t192.0.2.3\t"));
+    }
+
+    #[test]
+    fn the_report_shows_an_interrupted_machine_and_a_cut_output() {
+        let mut stopped = MachineRun::new("1", "web301", "192.0.2.1");
+        stopped.state = RunState::Failed(Failure::Interrupted);
+        stopped.output = "fim\n".into();
+        stopped.cut = 3000;
+        let text = report(&[stopped], true);
+        assert!(text.contains(&format!("\t{}\t", t!("multi-interrupted"))), "{text}");
+        assert!(text.ends_with(&format!("{} | fim", t!("multi-output-cut", kb = 3))), "{text}");
     }
 }

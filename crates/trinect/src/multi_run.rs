@@ -5,12 +5,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 /// Machines that run at once in parallel; the others wait in line.
 pub const MAX_PARALLEL: usize = 8;
-/// A machine that has not answered after this long fails.
+/// A command that has not ended this long after the login fails.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Words that stop a service, erase data or restart the machine.
@@ -94,6 +94,9 @@ pub enum Failure {
     /// The login did not happen; the text says why.
     Connect,
     Timeout,
+    /// Stopped by the user while it ran; the command may still go on in the
+    /// machine, as the channel closes without a PTY to hang up.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,8 @@ pub enum RunState {
     Running,
     Ok,
     Failed(Failure),
-    /// Not run: an earlier machine failed with "stop on the first failure".
+    /// Not run: an earlier machine failed with "stop on the first failure",
+    /// or the user stopped the batch before its turn.
     Skipped,
 }
 
@@ -114,7 +118,10 @@ pub struct MachineRun {
     pub host: String,
     pub state: RunState,
     pub elapsed: Duration,
-    pub output: String,
+    /// Shared, as the window copies the lines every frame.
+    pub output: Arc<str>,
+    /// Bytes of output that did not fit before `output`.
+    pub cut: usize,
     pub open: bool,
 }
 
@@ -126,7 +133,8 @@ impl MachineRun {
             host: host.to_string(),
             state: RunState::Waiting,
             elapsed: Duration::ZERO,
-            output: String::new(),
+            output: Arc::from(""),
+            cut: 0,
             open: false,
         }
     }
@@ -144,80 +152,141 @@ impl MachineRun {
     }
 }
 
-/// What one machine gave: the result of the command, or why the login failed.
+/// What one machine gave: the result of the command, or why it failed.
 pub type Outcome = Result<trinect_ssh::Exec, String>;
 
 pub type Runs = Arc<Mutex<Vec<MachineRun>>>;
 
-/// Runs `exec` for the lines at `picked` of `runs` and writes each result
-/// in its line as it comes; `changed` is called after every change.
-pub async fn run_batch<E, F, C>(runs: Runs, picked: Vec<usize>, plan: Plan, exec: E, changed: C)
-where
-    E: Fn(usize) -> F + Send + Sync + 'static,
-    F: Future<Output = Outcome> + Send + 'static,
+/// Runs `login` for the lines at `picked` of `runs` and then the command it
+/// gives, and writes each result in its line as it comes; `changed` is
+/// called after every change. Only the command counts against the timeout:
+/// the login may wait on the user for the host key, and has its own.
+/// `stop` ends the batch: the running lines become interrupted, the waiting
+/// ones not run.
+pub async fn run_batch<L, F, G, C>(
+    runs: Runs,
+    picked: Vec<usize>,
+    plan: Plan,
+    stop: Arc<Notify>,
+    login: L,
+    changed: C,
+) where
+    L: Fn(usize) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<G, String>> + Send + 'static,
+    G: Future<Output = Outcome> + Send + 'static,
     C: Fn() + Send + Sync + 'static,
 {
-    let exec = Arc::new(exec);
+    let login = Arc::new(login);
     let changed = Arc::new(changed);
+    let mut stopped = false;
     match plan.order {
         Order::Serial => {
-            let mut stop = false;
+            let mut failed = false;
             for index in picked {
-                if stop {
+                if failed || stopped {
                     set(&runs, index, |run| run.state = RunState::Skipped);
                     changed();
                     continue;
                 }
-                run_one(&runs, index, plan.timeout, exec.as_ref(), changed.as_ref()).await;
-                stop = plan.stop_on_fail && lock(&runs)[index].failed();
+                tokio::select! {
+                    () = run_one(&runs, index, plan.timeout, login.as_ref(), changed.as_ref()) => {}
+                    () = stop.notified() => stopped = true,
+                }
+                failed = plan.stop_on_fail && lock(&runs)[index].failed();
             }
         }
         Order::Parallel => {
             let gate = Arc::new(Semaphore::new(plan.limit.max(1)));
             let mut tasks = JoinSet::new();
             for index in picked {
-                let (runs, gate, exec, changed) = (runs.clone(), gate.clone(), exec.clone(), changed.clone());
+                let (runs, gate, login, changed) =
+                    (runs.clone(), gate.clone(), login.clone(), changed.clone());
                 tasks.spawn(async move {
                     let _permit = gate.acquire().await.expect("the gate is never closed");
-                    run_one(&runs, index, plan.timeout, exec.as_ref(), changed.as_ref()).await;
+                    run_one(&runs, index, plan.timeout, login.as_ref(), changed.as_ref()).await;
                 });
             }
-            while tasks.join_next().await.is_some() {}
+            loop {
+                tokio::select! {
+                    next = tasks.join_next() => if next.is_none() { break },
+                    () = stop.notified() => {
+                        stopped = true;
+                        // Waits for every task to end, so none writes its
+                        // line after it is marked.
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        break;
+                    }
+                }
+            }
         }
+    }
+    if stopped {
+        for run in lock(&runs).iter_mut() {
+            match run.state {
+                RunState::Running => run.state = RunState::Failed(Failure::Interrupted),
+                RunState::Waiting => run.state = RunState::Skipped,
+                _ => {}
+            }
+        }
+        changed();
     }
 }
 
-async fn run_one<E, F>(
+async fn run_one<L, F, G>(
     runs: &Runs,
     index: usize,
     timeout: Duration,
-    exec: &E,
+    login: &L,
     changed: &(dyn Fn() + Send + Sync),
 ) where
-    E: Fn(usize) -> F,
-    F: Future<Output = Outcome>,
+    L: Fn(usize) -> F,
+    F: Future<Output = Result<G, String>>,
+    G: Future<Output = Outcome>,
 {
     set(runs, index, |run| run.state = RunState::Running);
     changed();
     let started = Instant::now();
-    let outcome = tokio::time::timeout(timeout, exec(index)).await;
+    let outcome = match login(index).await {
+        Ok(command) => tokio::time::timeout(timeout, command).await.map_err(|_| ()),
+        Err(reason) => Ok(Err(reason)),
+    };
     let elapsed = started.elapsed();
     set(runs, index, |run| {
         run.elapsed = elapsed;
-        (run.state, run.output) = match outcome {
+        match outcome {
             Ok(Ok(exec)) => {
-                let output = String::from_utf8_lossy(&exec.output).into_owned();
-                let state = match exec.code {
+                run.state = match exec.code {
                     Some(0) => RunState::Ok,
                     code => RunState::Failed(Failure::Exit(code)),
                 };
-                (state, output)
+                run.output = String::from_utf8_lossy(&exec.output).into();
+                run.cut = exec.cut;
             }
-            Ok(Err(reason)) => (RunState::Failed(Failure::Connect), reason),
-            Err(_) => (RunState::Failed(Failure::Timeout), String::new()),
-        };
+            Ok(Err(reason)) => {
+                run.state = RunState::Failed(Failure::Connect);
+                run.output = reason.into();
+            }
+            Err(()) => run.state = RunState::Failed(Failure::Timeout),
+        }
     });
     changed();
+}
+
+/// Logs in to one machine and gives the command to run there, which closes
+/// the connection when it ends.
+pub async fn login(
+    config: &trinect_ssh::Config,
+    prompt: trinect_ssh::HostKeyPrompt,
+    command: String,
+    sudo_password: Option<String>,
+) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
+    let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| e.to_string())?;
+    Ok(async move {
+        let result = link.exec(&command, sudo_password.as_deref()).await.map_err(|e| e.to_string());
+        link.close().await;
+        result
+    })
 }
 
 fn lock(runs: &Runs) -> std::sync::MutexGuard<'_, Vec<MachineRun>> {
@@ -295,39 +364,58 @@ mod tests {
     }
 
     fn exited(code: u32, output: &str) -> Outcome {
-        Ok(trinect_ssh::Exec { code: Some(code), output: output.as_bytes().to_vec() })
+        Ok(trinect_ssh::Exec { code: Some(code), output: output.as_bytes().to_vec(), cut: 0 })
+    }
+
+    /// A login that takes no time and gives `command`.
+    async fn logged<G: Future<Output = Outcome>>(command: G) -> Result<G, String> {
+        Ok(command)
+    }
+
+    async fn batch<L, F, G>(runs: &Runs, picked: Vec<usize>, plan: Plan, login: L)
+    where
+        L: Fn(usize) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<G, String>> + Send + 'static,
+        G: Future<Output = Outcome> + Send + 'static,
+    {
+        run_batch(runs.clone(), picked, plan, Arc::default(), login, || {}).await;
     }
 
     #[tokio::test]
     async fn each_machine_keeps_its_own_result() {
         let runs = machines(4);
-        let exec = |index: usize| async move {
-            match index {
-                1 => Err("connect to host 192.0.2.2 port 22: Connection refused".to_string()),
-                2 => exited(3, "no such file"),
-                _ => exited(0, &format!("out {index}")),
+        let login = |index: usize| async move {
+            if index == 1 {
+                return Err("connect to host 192.0.2.2 port 22: Connection refused".to_string());
             }
+            Ok(async move {
+                match index {
+                    2 => exited(3, "no such file"),
+                    _ => exited(0, &format!("out {index}")),
+                }
+            })
         };
-        run_batch(runs.clone(), vec![0, 1, 2, 3], plan(Order::Parallel, false), exec, || {}).await;
+        batch(&runs, vec![0, 1, 2, 3], plan(Order::Parallel, false), login).await;
         let runs = lock(&runs);
         assert_eq!(runs[0].state, RunState::Ok);
-        assert_eq!(runs[0].output, "out 0");
+        assert_eq!(&*runs[0].output, "out 0");
         assert_eq!(runs[1].state, RunState::Failed(Failure::Connect));
         assert!(runs[1].output.contains("refused"));
         assert_eq!(runs[2].state, RunState::Failed(Failure::Exit(Some(3))));
-        assert_eq!(runs[3].output, "out 3");
+        assert_eq!(&*runs[3].output, "out 3");
     }
 
     #[tokio::test]
     async fn serial_stops_at_the_first_failure_when_asked() {
-        let exec = |index: usize| async move { if index == 1 { exited(1, "") } else { exited(0, "") } };
+        let exec =
+            |index: usize| logged(async move { if index == 1 { exited(1, "") } else { exited(0, "") } });
         let runs = machines(3);
-        run_batch(runs.clone(), vec![0, 1, 2], plan(Order::Serial, true), exec, || {}).await;
+        batch(&runs, vec![0, 1, 2], plan(Order::Serial, true), exec).await;
         let states: Vec<_> = lock(&runs).iter().map(|run| run.state.clone()).collect();
         assert_eq!(states, [RunState::Ok, RunState::Failed(Failure::Exit(Some(1))), RunState::Skipped]);
 
         let runs = machines(3);
-        run_batch(runs.clone(), vec![0, 1, 2], plan(Order::Serial, false), exec, || {}).await;
+        batch(&runs, vec![0, 1, 2], plan(Order::Serial, false), exec).await;
         assert_eq!(lock(&runs)[2].state, RunState::Ok);
     }
 
@@ -338,38 +426,99 @@ mod tests {
         let (in_exec, peak_in_exec) = (now.clone(), peak.clone());
         let exec = move |_| {
             let (now, peak) = (in_exec.clone(), peak_in_exec.clone());
-            async move {
+            logged(async move {
                 let running = now.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(running, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 now.fetch_sub(1, Ordering::SeqCst);
                 exited(0, "")
-            }
+            })
         };
         let runs = machines(7);
         let limited = Plan { limit: 3, ..plan(Order::Parallel, false) };
-        run_batch(runs.clone(), (0..7).collect(), limited, exec, || {}).await;
+        batch(&runs, (0..7).collect(), limited, exec).await;
         assert_eq!(peak.load(Ordering::SeqCst), 3);
         assert!(lock(&runs).iter().all(|run| run.state == RunState::Ok));
     }
 
     #[tokio::test]
     async fn a_machine_that_hangs_times_out_alone() {
-        let exec = |index: usize| async move {
-            if index == 0 {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-            exited(0, "")
+        let exec = |index: usize| {
+            logged(async move {
+                if index == 0 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                exited(0, "")
+            })
         };
         let runs = machines(2);
         let short = Plan { timeout: Duration::from_millis(50), ..plan(Order::Parallel, false) };
         let started = Instant::now();
-        run_batch(runs.clone(), vec![0, 1], short, exec, || {}).await;
+        batch(&runs, vec![0, 1], short, exec).await;
         assert!(started.elapsed() < Duration::from_secs(2));
         let runs = lock(&runs);
         assert_eq!(runs[0].state, RunState::Failed(Failure::Timeout));
         assert!(runs[0].elapsed >= Duration::from_millis(50));
         assert_eq!(runs[1].state, RunState::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_host_key_question_does_not_count_against_the_timeout() {
+        // The user takes longer than the timeout to answer before the login.
+        let login = |_| async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(async { exited(0, "") })
+        };
+        let runs = machines(2);
+        let short = Plan { timeout: Duration::from_millis(50), ..plan(Order::Parallel, false) };
+        batch(&runs, vec![0, 1], short, login).await;
+        assert!(lock(&runs).iter().all(|run| run.state == RunState::Ok));
+    }
+
+    #[tokio::test]
+    async fn the_output_that_did_not_fit_is_counted() {
+        let login =
+            |_| logged(async { Ok(trinect_ssh::Exec { code: Some(0), output: b"fim".to_vec(), cut: 9 }) });
+        let runs = machines(1);
+        batch(&runs, vec![0], plan(Order::Serial, false), login).await;
+        let runs = lock(&runs);
+        assert_eq!((&*runs[0].output, runs[0].cut), ("fim", 9));
+    }
+
+    /// Stops a batch of three once the machines of `hang`, which never end,
+    /// are running, and gives the state of each.
+    async fn stopped(order: Order, hang: &'static [usize]) -> Vec<RunState> {
+        let login = move |index: usize| {
+            logged(async move {
+                if hang.contains(&index) {
+                    std::future::pending::<()>().await;
+                }
+                exited(0, "")
+            })
+        };
+        let runs = machines(3);
+        let stop = Arc::new(Notify::new());
+        let limited = Plan { limit: 2, ..plan(order, false) };
+        let task = tokio::spawn(run_batch(runs.clone(), vec![0, 1, 2], limited, stop.clone(), login, || {}));
+        while hang.iter().any(|&index| lock(&runs)[index].state != RunState::Running) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.notify_one();
+        task.await.unwrap();
+        lock(&runs).iter().map(|run| run.state.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn stopping_marks_the_running_and_the_waiting() {
+        let interrupted = RunState::Failed(Failure::Interrupted);
+        assert_eq!(
+            stopped(Order::Serial, &[1]).await,
+            [RunState::Ok, interrupted.clone(), RunState::Skipped]
+        );
+        assert_eq!(
+            stopped(Order::Parallel, &[0, 1]).await,
+            [interrupted.clone(), interrupted, RunState::Skipped]
+        );
     }
 
     #[test]
@@ -405,14 +554,11 @@ mod tests {
             };
             async move {
                 let accept: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { true }));
-                let link = trinect_ssh::Connection::open(&config, accept).await.map_err(|e| e.to_string())?;
-                let result = link.exec("uptime; df -h / | tail -n 1", None).await.map_err(|e| e.to_string());
-                link.close().await;
-                result
+                login(&config, accept, "uptime; df -h / | tail -n 1".to_string(), None).await
             }
         };
         let runs = machines(3);
-        run_batch(Arc::clone(&runs), vec![0, 1, 2], plan(Order::Parallel, false), exec, || {}).await;
+        batch(&runs, vec![0, 1, 2], plan(Order::Parallel, false), exec).await;
         let runs = runs.lock().unwrap();
         for run in &runs[..2] {
             assert_eq!(run.state, RunState::Ok, "{}", run.output);
