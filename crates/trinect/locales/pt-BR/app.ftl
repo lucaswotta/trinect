@@ -7,6 +7,9 @@ app-no-config-dir = sem pasta de configuração: o catálogo não será salvo
 app-font-missing = fonte { $font } não encontrada; o terminal usa a padrão
 app-catalog-not-saved = catálogo não salvo: { $error }
 app-settings-not-saved = configurações não salvas: { $error }
+app-file-unreadable = { $error }. Nada é gravado por cima dele: uma cópia fica ao lado antes da primeira gravação.
+app-file-kept = O arquivo que não carregou foi copiado para { $path } antes de ser gravado por cima.
+catalog-newer-format = gravado por um Trinect mais novo (formato de catálogo { $format }); atualize o Trinect para abri-lo
 app-migrated = Dados da versão anterior copiados para { $folders }. As pastas antigas ficaram como estavam.
 app-migration-failed = { $from } não foi copiada para { $to }: { $error }. A pasta antiga ficou como estava.
 app-disconnected = Conexão encerrada: { $error }
@@ -39,6 +42,10 @@ app-export-failed = exportação falhou: { $error }
 app-imported = { $count ->
     [1] 1 conexão importada de { $path }; a senha é pedida ao conectar
    *[other] { $count } conexões importadas de { $path }; as senhas são pedidas ao conectar
+}
+app-imported-replaced = { $count ->
+    [1] 1 conexão deste catálogo foi substituída pela versão do arquivo
+   *[other] { $count } conexões deste catálogo foram substituídas pela versão do arquivo
 }
 app-import-failed = importação falhou: { $path }: { $error }
 app-quick-connect = Conexão rápida

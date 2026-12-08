@@ -714,6 +714,7 @@ mod tests {
             source: String::new(),
             mode: crate::team::Mode::Ro,
             synced: None,
+            unloaded: false,
         });
         catalog.normalize();
         assert_eq!(

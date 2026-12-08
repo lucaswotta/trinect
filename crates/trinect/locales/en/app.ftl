@@ -7,6 +7,9 @@ app-no-config-dir = no configuration folder: the catalog will not be saved
 app-font-missing = font { $font } not found; the terminal uses the default
 app-catalog-not-saved = catalog not saved: { $error }
 app-settings-not-saved = settings not saved: { $error }
+app-file-unreadable = { $error }. Nothing is written over it: a copy is kept beside it before the first save.
+app-file-kept = The file that did not load was copied to { $path } before being saved over.
+catalog-newer-format = written by a newer Trinect (catalog format { $format }); update Trinect to open it
 app-migrated = Data of the earlier version copied to { $folders }. The old folders were left as they were.
 app-migration-failed = { $from } was not copied to { $to }: { $error }. The old folder was left as it was.
 app-disconnected = Connection closed: { $error }
@@ -39,6 +42,10 @@ app-export-failed = export failed: { $error }
 app-imported = { $count ->
     [one] 1 connection imported from { $path }; the password is asked on connecting
    *[other] { $count } connections imported from { $path }; passwords are asked on connecting
+}
+app-imported-replaced = { $count ->
+    [one] 1 connection of this catalog was replaced by the file's version
+   *[other] { $count } connections of this catalog were replaced by the file's version
 }
 app-import-failed = import failed: { $path }: { $error }
 app-quick-connect = Quick connection

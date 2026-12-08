@@ -626,7 +626,7 @@ impl SettingsView {
                                         Kind::Git => t!("team-kind-git"),
                                         Kind::Folder => t!("team-kind-folder"),
                                     };
-                                    let mode = if source.read_only() {
+                                    let mode = if source.mode == Mode::Ro {
                                         t!("team-mode-ro")
                                     } else {
                                         t!("team-mode-rw")
@@ -806,6 +806,7 @@ impl SettingsView {
                                     source: form.source.trim().to_string(),
                                     mode: if form.editable { Mode::Rw } else { Mode::Ro },
                                     synced: None,
+                                    unloaded: false,
                                 }));
                                 close = true;
                             }

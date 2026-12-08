@@ -40,7 +40,7 @@ pub enum Mode {
     Rw,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub id: String,
     pub name: String,
@@ -52,11 +52,28 @@ pub struct Source {
     /// Unix seconds of the last sync that ended well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced: Option<u64>,
+    /// `local.toml` did not load at startup. The team then has no
+    /// connections here, so it is neither written, synced nor edited: an
+    /// empty copy would read, at the next sync, as every team connection
+    /// deleted here.
+    #[serde(skip)]
+    pub unloaded: bool,
+}
+
+/// `unloaded` is of this process alone; the files never hold it, so two
+/// windows comparing their team lists must not see it as a change.
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, &self.name, self.kind, &self.source, self.mode, self.synced)
+            == (&other.id, &other.name, other.kind, &other.source, other.mode, other.synced)
+    }
 }
 
 impl Source {
+    /// Nothing of it changes here but the favorites: a read-only team, or
+    /// one whose `local.toml` did not load.
     pub fn read_only(&self) -> bool {
-        self.mode == Mode::Ro
+        self.mode == Mode::Ro || self.unloaded
     }
 
     /// `@id`, the root of its groups in the app catalog.
@@ -224,12 +241,29 @@ pub fn dir(config_dir: &Path, id: &str) -> PathBuf {
     config_dir.join("teams").join(id)
 }
 
+/// A missing `local.toml` is rebuilt from `base.toml`, the team file as of
+/// the last sync: an empty copy would read, at the next sync, as every
+/// team connection deleted here.
 pub fn load_local(team_dir: &Path) -> Result<Catalog, String> {
-    Catalog::load(&team_dir.join("local.toml"))
+    let local = local_path(team_dir);
+    if !local.exists() {
+        return Catalog::load(&team_dir.join("base.toml"));
+    }
+    Catalog::load(&local)
+}
+
+pub fn local_path(team_dir: &Path) -> PathBuf {
+    team_dir.join("local.toml")
+}
+
+/// `local.toml` as a store, so a save merges what another Trinect window
+/// wrote there since this one read it.
+pub fn open_local(team_dir: &Path) -> Result<(catalog::Store<Catalog>, Catalog), String> {
+    catalog::Store::read(local_path(team_dir), |_| load_local(team_dir))
 }
 
 pub fn save_local(team_dir: &Path, part: &Catalog) -> Result<(), String> {
-    part.save(&team_dir.join("local.toml"))
+    part.save(&local_path(team_dir))
 }
 
 /// What one sync did, sent back to the interface.
@@ -429,6 +463,31 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_local_copy_is_rebuilt_from_the_last_sync_and_deletes_nothing() {
+        let shared = temp("local-missing-shared").join("catalog.toml");
+        let team_dir = temp("local-missing");
+        let source = Source {
+            id: "n2".into(),
+            name: "N2".into(),
+            kind: Kind::Folder,
+            source: shared.to_string_lossy().into_owned(),
+            mode: Mode::Rw,
+            synced: None,
+            unloaded: false,
+        };
+        let team = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]);
+        team.save(&shared).unwrap();
+        team.save(&team_dir.join("base.toml")).unwrap();
+        let local = load_local(&team_dir).unwrap();
+        assert_eq!(local.connections.len(), 2, "rebuilt from base.toml");
+        let synced = sync(&source, &team_dir, &local).unwrap();
+        assert!(!synced.published);
+        assert_eq!(Catalog::load(&shared).unwrap().connections.len(), 2, "the team keeps its connections");
+        std::fs::remove_dir_all(&team_dir).unwrap();
+        std::fs::remove_dir_all(shared.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_favorite_alone_is_no_change_and_read_only_takes_the_team() {
         let base = cat(vec![conn("a", "Rede", 22)]);
         let local = cat(vec![Connection { favorite: true, last_used: Some(9), ..conn("a", "Rede", 2201) }]);
@@ -476,6 +535,7 @@ mod tests {
             source: file.to_string_lossy().into(),
             mode: Mode::Rw,
             synced: None,
+            unloaded: false,
         };
         let team_dir = dir.join("state");
         let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
@@ -507,6 +567,7 @@ mod tests {
             source: file.to_string_lossy().into(),
             mode: Mode::Ro,
             synced: None,
+            unloaded: false,
         };
         let edited = cat(vec![conn("a", "Rede", 2201), conn("x", "Rede", 22)]);
         let synced = sync(&source, &dir.join("state"), &edited).unwrap();
@@ -544,6 +605,7 @@ mod tests {
             source: remote.to_string_lossy().into(),
             mode: Mode::Rw,
             synced: None,
+            unloaded: false,
         };
         let (ana, bia) = (dir.join("ana"), dir.join("bia"));
         let ana_copy = sync(&source, &ana, &Catalog::default()).unwrap().merge.merged;

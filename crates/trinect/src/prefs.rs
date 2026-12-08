@@ -369,9 +369,81 @@ impl Preferences {
     }
 }
 
+impl crate::catalog::Stored for Preferences {
+    fn load(path: &Path) -> Result<Self, String> {
+        match Preferences::load(path) {
+            (prefs, None) => Ok(prefs),
+            (_, Some(error)) => Err(error),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        Preferences::save(self, path)
+    }
+
+    /// Merged key by key, tables included, through their TOML form.
+    fn rebase(base: &Self, mine: &Self, theirs: &Self) -> Self {
+        let value = |prefs: &Preferences| toml::Value::try_from(prefs).expect("preferences always serialize");
+        rebase_value(&value(base), &value(mine), &value(theirs)).try_into().unwrap_or_else(|_| mine.clone())
+    }
+}
+
+fn rebase_value(base: &toml::Value, mine: &toml::Value, theirs: &toml::Value) -> toml::Value {
+    use toml::Value;
+    match (base, mine, theirs) {
+        (Value::Table(base), Value::Table(mine), Value::Table(theirs)) => Value::Table(
+            mine.keys()
+                .chain(theirs.keys())
+                .filter_map(|key| {
+                    let chosen = match (base.get(key), mine.get(key), theirs.get(key)) {
+                        (Some(base), Some(mine), Some(theirs)) => Some(rebase_value(base, mine, theirs)),
+                        (base, mine, theirs) => if mine == base { theirs } else { mine }.cloned(),
+                    };
+                    chosen.map(|value| (key.clone(), value))
+                })
+                .collect(),
+        ),
+        _ if mine == base => theirs.clone(),
+        _ => mine.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Store;
+
+    #[test]
+    fn two_windows_changing_different_settings_keep_both() {
+        let dir = std::env::temp_dir().join(format!("trinect-prefs-two-windows-{}", std::process::id()));
+        let path = dir.join("preferences.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        Preferences::default().save(&path).unwrap();
+        let (mut first, mut first_prefs, _) = Store::<Preferences>::open(path.clone());
+        let (mut second, mut second_prefs, _) = Store::<Preferences>::open(path.clone());
+        first_prefs.language = Language::En;
+        first.save(&first_prefs).unwrap();
+        second_prefs.auto_reconnect = !second_prefs.auto_reconnect;
+        let merged = second.save(&second_prefs).unwrap().merged.expect("the other window wrote it");
+        assert_eq!(merged.language, Language::En);
+        assert_eq!(merged.auto_reconnect, second_prefs.auto_reconnect);
+        assert_eq!(Preferences::load(&path).0, merged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preferences_that_did_not_load_are_copied_aside_before_the_defaults_replace_them() {
+        let dir = std::env::temp_dir().join(format!("trinect-prefs-unreadable-{}", std::process::id()));
+        let path = dir.join("preferences.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let unknown = "language = \"klingon\"\ntheme = \"Meu\"\n";
+        std::fs::write(&path, unknown).unwrap();
+        let (mut store, prefs, error) = Store::<Preferences>::open(path.clone());
+        assert!(error.is_some());
+        let kept = store.save(&prefs).unwrap().kept.expect("the file is kept");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), unknown);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn toml_round_trip_and_defaults() {

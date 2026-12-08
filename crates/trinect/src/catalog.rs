@@ -7,6 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Layout version written at the top of every catalog file. A file of a
+/// later version is refused instead of read without what it added.
+pub const FORMAT: u32 = 1;
+
 pub const DEFAULT_VNC_PORT: u16 = 5900;
 pub const DEFAULT_SSH_PORT: u16 = 22;
 /// Separates the levels of a folder path, as in "Filiais/Filial 117".
@@ -337,6 +341,15 @@ pub fn new_id() -> String {
     format!("{nanos:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// What `Catalog::import` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Imported {
+    /// Connections in the file.
+    pub count: usize,
+    /// Of those, the ones that replaced a different version here.
+    pub replaced: usize,
+}
+
 /// Trims a folder path typed by the user: no empty levels, no spaces
 /// around the separators.
 pub fn clean_folder(folder: &str) -> String {
@@ -359,15 +372,28 @@ pub fn parse_tags(text: &str) -> Vec<String> {
     tags
 }
 
+/// The part of a catalog file read before the rest, to refuse a file of a
+/// later Trinect with a clear reason rather than a field it cannot parse.
+#[derive(Deserialize)]
+struct Header {
+    #[serde(default)]
+    format: u32,
+}
+
 impl Catalog {
     pub fn from_toml(text: &str) -> Result<Self, String> {
+        let header: Header = toml::from_str(text).map_err(|error| error.to_string())?;
+        if header.format > FORMAT {
+            return Err(crate::i18n::t!("catalog-newer-format", format = header.format));
+        }
         let mut catalog: Catalog = toml::from_str(text).map_err(|error| error.to_string())?;
         catalog.normalize();
         Ok(catalog)
     }
 
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).expect("the catalog always serializes")
+        let body = toml::to_string_pretty(self).expect("the catalog always serializes");
+        format!("format = {FORMAT}\n\n{body}")
     }
 
     /// A missing file is an empty catalog.
@@ -383,19 +409,98 @@ impl Catalog {
         write_atomically(path, &self.to_toml())
     }
 
-    /// Adds the imported connections; one whose id is already here replaces
-    /// it. Returns how many came in.
-    pub fn import(&mut self, other: Catalog) -> usize {
-        let count = other.connections.len();
+    /// Adds the imported connections; one whose id is already here is
+    /// replaced by the file's version, and counted so the user is told.
+    /// Group colors, group credentials and saved commands come too where
+    /// this catalog has none of its own.
+    pub fn import(&mut self, other: Catalog) -> Imported {
+        let mut imported = Imported { count: other.connections.len(), replaced: 0 };
         self.folders.extend(other.folders);
+        for (folder, color) in other.folder_colors {
+            self.folder_colors.entry(folder).or_insert(color);
+        }
+        for (folder, credential) in other.folder_credentials {
+            self.folder_credentials.entry(folder).or_insert(credential);
+        }
+        for command in other.commands {
+            if !self.commands.iter().any(|current| current.name == command.name) {
+                self.commands.push(command);
+            }
+        }
         for connection in other.connections {
             match self.connections.iter_mut().find(|current| current.id == connection.id) {
-                Some(current) => *current = connection,
+                Some(current) => {
+                    imported.replaced += usize::from(*current != connection);
+                    *current = connection;
+                }
                 None => self.connections.push(connection),
             }
         }
         self.normalize();
-        count
+        imported
+    }
+
+    /// Three-way merge by connection id, group, saved command and team id:
+    /// whatever `mine` changed since `base` wins, the rest comes from
+    /// `theirs`.
+    pub fn rebase(base: &Catalog, mine: &Catalog, theirs: &Catalog) -> Catalog {
+        fn pick<'a, T: PartialEq>(
+            base: Option<&'a T>,
+            mine: Option<&'a T>,
+            theirs: Option<&'a T>,
+        ) -> Option<&'a T> {
+            if mine == base { theirs } else { mine }
+        }
+        fn by_group<V: Clone + PartialEq>(
+            base: &BTreeMap<String, V>,
+            mine: &BTreeMap<String, V>,
+            theirs: &BTreeMap<String, V>,
+        ) -> BTreeMap<String, V> {
+            mine.keys()
+                .chain(theirs.keys())
+                .filter_map(|key| {
+                    let chosen = pick(base.get(key), mine.get(key), theirs.get(key));
+                    chosen.map(|value| (key.clone(), value.clone()))
+                })
+                .collect()
+        }
+        fn by_id<T: Clone + PartialEq>(base: &[T], mine: &[T], theirs: &[T], id: fn(&T) -> &str) -> Vec<T> {
+            fn find<'a, T>(list: &'a [T], key: &str, id: fn(&T) -> &str) -> Option<&'a T> {
+                list.iter().find(|item| id(item) == key)
+            }
+            let find = |list, key| find(list, key, id);
+            let mut keys: Vec<&str> = theirs.iter().map(id).collect();
+            keys.extend(mine.iter().map(id).filter(|key| find(theirs, key).is_none()));
+            keys.into_iter()
+                .filter_map(|key| pick(find(base, key), find(mine, key), find(theirs, key)).cloned())
+                .collect()
+        }
+        // For lists without an id, an edit is a removal and an addition.
+        fn by_item<T: Clone + PartialEq>(base: &[T], mine: &[T], theirs: &[T]) -> Vec<T> {
+            let kept = |item: &T| {
+                if mine.contains(item) == base.contains(item) {
+                    theirs.contains(item)
+                } else {
+                    mine.contains(item)
+                }
+            };
+            let added = theirs.iter().filter(|item| !mine.contains(item));
+            mine.iter().chain(added).filter(|item| kept(item)).cloned().collect()
+        }
+        let mut merged = Catalog {
+            folders: by_item(&base.folders, &mine.folders, &theirs.folders),
+            folder_colors: by_group(&base.folder_colors, &mine.folder_colors, &theirs.folder_colors),
+            folder_credentials: by_group(
+                &base.folder_credentials,
+                &mine.folder_credentials,
+                &theirs.folder_credentials,
+            ),
+            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id),
+            commands: by_item(&base.commands, &mine.commands, &theirs.commands),
+            teams: by_id(&base.teams, &mine.teams, &theirs.teams, |team| &team.id),
+        };
+        merged.normalize();
+        merged
     }
 
     /// Every folder and its parents listed once, sorted.
@@ -598,9 +703,135 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(describe)?;
     }
-    let temporary = path.with_extension("toml.tmp");
+    // One per process: two Trinect windows saving at once must not swap
+    // each other's half-written file.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     std::fs::write(&temporary, text).map_err(describe)?;
     std::fs::rename(&temporary, path).map_err(describe)
+}
+
+/// A file the app reads whole at startup and writes back whole.
+pub trait Stored: Clone + Default {
+    /// A missing file is the default value.
+    fn load(path: &Path) -> Result<Self, String>;
+    fn save(&self, path: &Path) -> Result<(), String>;
+    /// Three-way merge for a file another window wrote since this one read
+    /// it: what `mine` changed since `base` wins, the rest is `theirs`.
+    fn rebase(base: &Self, mine: &Self, theirs: &Self) -> Self;
+}
+
+impl Stored for Catalog {
+    fn load(path: &Path) -> Result<Self, String> {
+        Catalog::load(path)
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        Catalog::save(self, path)
+    }
+
+    fn rebase(base: &Self, mine: &Self, theirs: &Self) -> Self {
+        Catalog::rebase(base, mine, theirs)
+    }
+}
+
+/// What a save did besides writing.
+#[derive(Debug)]
+pub struct Saved<T> {
+    /// Another Trinect window wrote the file since this one read it: both
+    /// sides merged, which is what was written and what the app shows now.
+    pub merged: Option<T>,
+    /// The file there had not loaded and was copied here first.
+    pub kept: Option<PathBuf>,
+}
+
+/// When and how big a file was, to tell whether someone else wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Stamp { modified: metadata.modified().ok(), len: metadata.len() })
+}
+
+/// `catalog.toml` or `preferences.toml` as this process last read or wrote
+/// it. Each window keeps the whole file in memory, so a save checks first
+/// whether another one wrote it in between.
+#[derive(Debug)]
+pub struct Store<T> {
+    path: PathBuf,
+    /// What the file held then, the base of the merge.
+    base: T,
+    stamp: Option<Stamp>,
+    /// The file did not load (bad syntax, a value of a later version, no
+    /// permission): the app runs on the defaults, and the first save copies
+    /// the file aside so those defaults never replace it unseen.
+    unreadable: bool,
+}
+
+impl<T: Stored> Store<T> {
+    /// Reads the file; when it does not load, the value is the default and
+    /// the error says why.
+    pub fn open(path: PathBuf) -> (Self, T, Option<String>) {
+        match Self::read(path.clone(), T::load) {
+            Ok((store, value)) => (store, value, None),
+            Err(error) => {
+                let store = Self { stamp: stamp(&path), path, base: T::default(), unreadable: true };
+                (store, T::default(), Some(error))
+            }
+        }
+    }
+
+    /// Reads the file with `load`, which may fill in a missing file; no
+    /// store when it does not load.
+    pub fn read(path: PathBuf, load: impl FnOnce(&Path) -> Result<T, String>) -> Result<(Self, T), String> {
+        // Taken first: a write by another window during the read shows up
+        // as a change at the next save instead of being missed.
+        let stamp = stamp(&path);
+        let value = load(&path)?;
+        Ok((Self { path, base: value.clone(), stamp, unreadable: false }, value))
+    }
+
+    pub fn save(&mut self, mine: &T) -> Result<Saved<T>, String> {
+        let mut saved = Saved { merged: None, kept: None };
+        // A file gone since is not read as everything deleted: `mine` is
+        // written back.
+        if let Some(now) = stamp(&self.path)
+            && !self.unreadable
+            && Some(now) != self.stamp
+        {
+            match T::load(&self.path) {
+                Ok(theirs) => saved.merged = Some(T::rebase(&self.base, mine, &theirs)),
+                Err(_) => self.unreadable = true,
+            }
+        }
+        if self.unreadable {
+            // Nothing is written while the copy fails: the file stays as it is.
+            saved.kept = keep_aside(&self.path)?;
+            self.unreadable = false;
+        }
+        let written = saved.merged.as_ref().unwrap_or(mine);
+        written.save(&self.path)?;
+        self.base = written.clone();
+        self.stamp = stamp(&self.path);
+        Ok(saved)
+    }
+}
+
+/// Copies `path` to `<name>.unreadable-<unix seconds>` beside it; `None`
+/// when there is no file.
+fn keep_aside(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let kept = path.with_file_name(format!("{name}.unreadable-{seconds}"));
+    std::fs::copy(path, &kept).map_err(|error| format!("{}: {error}", kept.display()))?;
+    Ok(Some(kept))
 }
 
 #[cfg(test)]
@@ -781,18 +1012,28 @@ mod tests {
             folder_colors: BTreeMap::new(),
             connections: vec![first.clone()],
         };
+        catalog.folder_colors.insert("Filial 117".into(), "#000000".into());
         let renamed = Connection { name: "Estação 301 novo".into(), ..first };
+        let command = SavedCommand { name: "uptime".into(), command: "uptime".into(), ..Default::default() };
         let other = Catalog {
             folder_credentials: BTreeMap::new(),
-            commands: vec![],
+            commands: vec![command.clone()],
             teams: vec![],
-            folders: vec![],
-            folder_colors: BTreeMap::new(),
+            folders: vec!["Vazia".into()],
+            folder_colors: BTreeMap::from([
+                ("Filial 117".into(), "#ffffff".into()),
+                ("Vazia".into(), "#3b82f6".into()),
+            ]),
             connections: vec![renamed, machine("Estação 302", "Filial 117", &[])],
         };
-        assert_eq!(catalog.import(other), 2);
+        assert_eq!(catalog.import(other), Imported { count: 2, replaced: 1 });
         let names: Vec<_> = catalog.connections.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Estação 301 novo", "Estação 302"]);
+        assert_eq!(catalog.folder_colors["Filial 117"], "#000000", "the color here stays");
+        assert_eq!(catalog.folder_colors["Vazia"], "#3b82f6");
+        assert_eq!(catalog.commands, [command]);
+        let same = catalog.clone();
+        assert_eq!(catalog.import(same).replaced, 0, "an identical connection is no replacement");
     }
 
     #[test]
@@ -819,6 +1060,123 @@ mod tests {
         catalog.save(&path).unwrap();
         assert_eq!(Catalog::load(&path).unwrap(), catalog);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_that_did_not_load_is_copied_aside_before_the_first_save() {
+        let dir = std::env::temp_dir().join(format!("trinect-unreadable-{}", std::process::id()));
+        let path = dir.join("catalog.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "[[connection]]\nid = \"a\"\nname = \"x\n";
+        std::fs::write(&path, broken).unwrap();
+        let (mut store, catalog, error) = Store::<Catalog>::open(path.clone());
+        assert!(error.is_some_and(|error| error.contains("catalog.toml")));
+        assert_eq!(catalog, Catalog::default());
+        let mine = Catalog { connections: vec![machine("Nova", "", &[])], ..Catalog::default() };
+        let kept = store.save(&mine).unwrap().kept.expect("the broken file is kept");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), broken);
+        assert_eq!(Catalog::load(&path).unwrap().connections.len(), 1);
+        assert!(store.save(&mine).unwrap().kept.is_none(), "one copy, before the first save");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_saving_the_same_catalog_keep_both_changes() {
+        let dir = std::env::temp_dir().join(format!("trinect-two-windows-{}", std::process::id()));
+        let path = dir.join("catalog.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = Catalog { connections: vec![machine("A", "Rede", &[])], ..Catalog::default() };
+        start.save(&path).unwrap();
+        let (mut first, mut first_catalog, _) = Store::<Catalog>::open(path.clone());
+        let (mut second, mut second_catalog, _) = Store::<Catalog>::open(path.clone());
+        first_catalog.upsert(Connection { id: "x".into(), ..machine("X", "Lab", &[]) });
+        assert!(first.save(&first_catalog).unwrap().merged.is_none());
+        let a = second_catalog.connections[0].id.clone();
+        second_catalog.connections[0].last_used = Some(1_764_500_000);
+        second_catalog.folders.push("Vazio".into());
+        let merged = second.save(&second_catalog).unwrap().merged.expect("the other window wrote it");
+        let on_disk = Catalog::load(&path).unwrap();
+        assert_eq!(merged, on_disk);
+        assert!(on_disk.get("x").is_some(), "the connection of the first window stays");
+        assert_eq!(on_disk.get(&a).unwrap().last_used, Some(1_764_500_000));
+        assert!(
+            on_disk.folders.contains(&"Vazio".to_string()) && on_disk.folders.contains(&"Lab".to_string())
+        );
+        assert!(first.save(&first_catalog).unwrap().merged.is_some(), "and the first one sees the second");
+        assert_eq!(Catalog::load(&path).unwrap().get(&a).unwrap().last_used, Some(1_764_500_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rebase_takes_mine_where_it_changed_and_theirs_elsewhere() {
+        let base = Catalog {
+            connections: vec![machine("A", "", &[]), machine("B", "", &[]), machine("C", "", &[])],
+            ..Catalog::default()
+        };
+        let (a, b, c) =
+            (base.connections[0].id.clone(), base.connections[1].id.clone(), base.connections[2].id.clone());
+        let mut mine = base.clone();
+        mine.remove(&a);
+        mine.connections.iter_mut().find(|x| x.id == b).unwrap().host = "mine".into();
+        let mut theirs = base.clone();
+        theirs.connections.iter_mut().find(|x| x.id == c).unwrap().host = "theirs".into();
+        theirs.folder_colors.insert("Rede".into(), "#3b82f6".into());
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        assert!(merged.get(&a).is_none());
+        assert_eq!(merged.get(&b).unwrap().host, "mine");
+        assert_eq!(merged.get(&c).unwrap().host, "theirs");
+        assert_eq!(merged.folder_colors.len(), 1);
+    }
+
+    #[test]
+    fn rebase_merges_each_team_and_saved_command() {
+        let team = |id: &str| crate::team::Source {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: crate::team::Kind::Folder,
+            source: String::new(),
+            mode: crate::team::Mode::Rw,
+            synced: None,
+            unloaded: false,
+        };
+        let command =
+            |name: &str| SavedCommand { name: name.into(), command: "uptime".into(), ..Default::default() };
+        let base = Catalog {
+            teams: vec![team("t1"), team("t2")],
+            commands: vec![command("a"), command("b")],
+            ..Catalog::default()
+        };
+        // Each window synced a different team and edited its own command.
+        let mut mine = base.clone();
+        mine.teams[1].synced = Some(2);
+        mine.teams[1].unloaded = true;
+        mine.commands[0].command = "df -h".into();
+        let mut theirs = base.clone();
+        theirs.teams[0].synced = Some(1);
+        theirs.teams.push(team("t3"));
+        theirs.commands.retain(|c| c.name != "b");
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        let synced: Vec<_> = merged.teams.iter().map(|t| (t.id.as_str(), t.synced)).collect();
+        assert_eq!(synced, [("t1", Some(1)), ("t2", Some(2)), ("t3", None)]);
+        let commands: Vec<_> =
+            merged.commands.iter().map(|c| (c.name.as_str(), c.command.as_str())).collect();
+        assert_eq!(commands, [("a", "df -h")]);
+        // The flag of this process alone is no change to the file.
+        let flagged = Catalog {
+            teams: vec![crate::team::Source { unloaded: true, ..team("t1") }],
+            ..Catalog::default()
+        };
+        assert_eq!(flagged.teams, vec![team("t1")]);
+    }
+
+    #[test]
+    fn a_catalog_of_a_later_format_is_refused_not_read_as_empty() {
+        let newer = "format = 2\n\n[[connection]]\nid = \"a\"\nname = \"x\"\nhost = \"h\"\n";
+        assert!(Catalog::from_toml(newer).unwrap_err().contains('2'));
+        let catalog = Catalog { connections: vec![machine("A", "", &[])], ..Catalog::default() };
+        let text = catalog.to_toml();
+        assert!(text.starts_with(&format!("format = {FORMAT}\n")));
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
     }
 
     #[test]

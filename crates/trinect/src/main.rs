@@ -392,6 +392,10 @@ struct Trinect {
     ctrl: CtrlHold,
     config_dir: Option<PathBuf>,
     catalog: Catalog,
+    /// `catalog.toml` and `preferences.toml`; `None` without a
+    /// configuration folder.
+    catalog_file: Option<catalog::Store<Catalog>>,
+    prefs_file: Option<catalog::Store<Preferences>>,
     prefs: Preferences,
     saved_prefs: Preferences,
     catalog_view: CatalogView,
@@ -413,6 +417,9 @@ struct Trinect {
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
     team_syncing: Option<String>,
+    /// `local.toml` of each team that loaded; a team missing here is
+    /// `unloaded` and is not written.
+    team_files: HashMap<String, catalog::Store<Catalog>>,
     team_conflicts: Option<TeamConflicts>,
     file_dialog: Option<FileDialog>,
     import: Option<import_view::ImportWizard>,
@@ -473,23 +480,32 @@ impl Trinect {
     fn new(runtime: Runtime, config_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut problems = Vec::new();
-        let (prefs, catalog) = match &config_dir {
+        let mut team_files = HashMap::new();
+        let (prefs, catalog, prefs_file, catalog_file) = match &config_dir {
             Some(dir) => {
-                let (prefs, error) = Preferences::load(&dir.join(PREFERENCES_FILE));
-                problems.extend(error);
-                let mut catalog = Catalog::load(&dir.join(CATALOG_FILE)).unwrap_or_else(|error| {
-                    problems.push(error);
-                    Catalog::default()
-                });
-                for source in catalog.teams.clone() {
-                    match team::load_local(&team::dir(dir, &source.id)) {
-                        Ok(part) => team::attach(&mut catalog, &source.id, &part),
-                        Err(error) => problems.push(error),
+                let (prefs_file, prefs, error) =
+                    catalog::Store::<Preferences>::open(dir.join(PREFERENCES_FILE));
+                problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
+                let (catalog_file, mut catalog, error) =
+                    catalog::Store::<Catalog>::open(dir.join(CATALOG_FILE));
+                problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
+                for index in 0..catalog.teams.len() {
+                    let id = catalog.teams[index].id.clone();
+                    match team::open_local(&team::dir(dir, &id)) {
+                        Ok((file, part)) => {
+                            team::attach(&mut catalog, &id, &part);
+                            team_files.insert(id, file);
+                        }
+                        Err(error) => {
+                            let name = &catalog.teams[index].name;
+                            problems.push(t!("team-local-unreadable", team = name, error = error));
+                            catalog.teams[index].unloaded = true;
+                        }
                     }
                 }
-                (prefs, catalog)
+                (prefs, catalog, Some(prefs_file), Some(catalog_file))
             }
-            None => (Preferences::default(), Catalog::default()),
+            None => (Preferences::default(), Catalog::default(), None, None),
         };
         i18n::set_locale(i18n::Locale::of(prefs.language));
         if config_dir.is_none() {
@@ -507,6 +523,8 @@ impl Trinect {
             ctrl: CtrlHold::default(),
             config_dir,
             catalog,
+            catalog_file,
+            prefs_file,
             saved_prefs: prefs.clone(),
             language: prefs.language,
             themes: None,
@@ -531,6 +549,7 @@ impl Trinect {
             confirm_command: None,
             undo: UndoStack::default(),
             team_syncing: None,
+            team_files,
             team_conflicts: None,
             file_dialog: None,
             import: None,
@@ -641,16 +660,46 @@ impl Trinect {
     /// `catalog.toml` keeps only this person's connections; each team part
     /// goes to its own `local.toml`.
     fn save_catalog(&mut self) {
-        let Some(dir) = &self.config_dir else { return };
-        let teams = self.catalog.teams.iter().map(|source| {
-            team::save_local(&team::dir(dir, &source.id), &team::part(&self.catalog, &source.id))
-        });
-        let saved = std::iter::once(self.catalog.personal().save(&dir.join(CATALOG_FILE)))
-            .chain(teams)
-            .collect::<Result<(), String>>();
-        if let Err(error) = saved {
-            self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now());
+        self.undo.settle(&self.catalog);
+        let Some(file) = &mut self.catalog_file else { return };
+        let personal = match file.save(&self.catalog.personal()) {
+            Ok(saved) => {
+                if let Some(merged) = saved.merged {
+                    self.adopt_catalog(merged);
+                }
+                Ok(saved.kept)
+            }
+            Err(error) => Err(error),
+        };
+        let ids: Vec<String> = self.catalog.teams.iter().map(|source| source.id.clone()).collect();
+        let teams = ids.iter().map(|id| self.save_team(id)).collect::<Vec<_>>();
+        for saved in std::iter::once(personal).chain(teams) {
+            match saved {
+                Ok(kept) => self.notify_kept(kept),
+                Err(error) => self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now()),
+            }
         }
+    }
+
+    /// Writes the `local.toml` of team `id`, merged first with what another
+    /// window wrote there: the copy in memory may lack a connection that
+    /// window synced, which the next sync here would publish as deleted.
+    fn save_team(&mut self, id: &str) -> Result<Option<PathBuf>, String> {
+        let Some(dir) = &self.config_dir else { return Ok(None) };
+        if self.catalog.teams.iter().any(|source| source.id == id && source.unloaded) {
+            return Ok(None);
+        }
+        let file = match self.team_files.entry(id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(team::open_local(&team::dir(dir, id))?.0)
+            }
+        };
+        let saved = file.save(&team::part(&self.catalog, id))?;
+        if let Some(merged) = saved.merged {
+            team::attach(&mut self.catalog, id, &merged);
+        }
+        Ok(saved.kept)
     }
 
     fn save_prefs_if_changed(&mut self) {
@@ -658,11 +707,61 @@ impl Trinect {
             return;
         }
         self.saved_prefs = self.prefs.clone();
-        if let Some(dir) = &self.config_dir
-            && let Err(error) = self.prefs.save(&dir.join(PREFERENCES_FILE))
-        {
-            self.notices.error(t!("app-settings-not-saved", error = error), Instant::now());
+        let Some(file) = &mut self.prefs_file else { return };
+        match file.save(&self.prefs) {
+            Ok(saved) => {
+                if let Some(merged) = saved.merged {
+                    self.saved_prefs = merged.clone();
+                    self.prefs = merged;
+                }
+                self.notify_kept(saved.kept);
+            }
+            Err(error) => self.notices.error(t!("app-settings-not-saved", error = error), Instant::now()),
         }
+    }
+
+    /// Takes the personal catalog merged with what another window wrote,
+    /// with the team parts this window has in memory; `save_team` then
+    /// merges each with its `local.toml`.
+    fn adopt_catalog(&mut self, mut merged: Catalog) {
+        for index in 0..merged.teams.len() {
+            let id = merged.teams[index].id.clone();
+            let part = match self.catalog.teams.iter().find(|known| known.id == id) {
+                Some(known) if known.unloaded => Err(None),
+                Some(_) => Ok(team::part(&self.catalog, &id)),
+                None => match &self.config_dir {
+                    Some(dir) => team::open_local(&team::dir(dir, &id))
+                        .map(|(file, part)| {
+                            self.team_files.insert(id.clone(), file);
+                            part
+                        })
+                        .map_err(Some),
+                    None => Ok(Catalog::default()),
+                },
+            };
+            match part {
+                Ok(part) => team::attach(&mut merged, &id, &part),
+                Err(error) => {
+                    let source = &mut merged.teams[index];
+                    source.unloaded = true;
+                    if let Some(error) = error {
+                        let text = t!("team-local-unreadable", team = source.name.as_str(), error = error);
+                        self.notices.error(text, Instant::now());
+                    }
+                }
+            }
+        }
+        self.team_files.retain(|id, _| merged.teams.iter().any(|source| &source.id == id));
+        self.catalog = merged;
+    }
+
+    /// Says where a file that did not load at startup was copied before
+    /// the first save wrote over it.
+    fn notify_kept(&mut self, kept: Option<PathBuf>) {
+        let Some(kept) = kept else { return };
+        let path = kept.display().to_string();
+        let copy = notices::Action { label: t!("app-copy-path"), run: NoticeAction::Copy(path.clone()) };
+        self.notices.push(NoticeKind::Warn, t!("app-file-kept", path = path), Some(copy), Instant::now());
     }
 
     /// Runs a vault operation off the UI thread; failures reach the status
@@ -1575,8 +1674,25 @@ impl Trinect {
         if self.team_syncing.is_some() {
             return;
         }
-        let local = team::part(&self.catalog, id);
         let team_dir = team::dir(dir, id);
+        if source.unloaded {
+            let path = team::local_path(&team_dir).display().to_string();
+            let copy = notices::Action { label: t!("app-copy-path"), run: NoticeAction::Copy(path.clone()) };
+            let text = t!("team-local-not-synced", team = source.name, path = path);
+            self.notices.push(NoticeKind::Error, text, Some(copy), Instant::now());
+            return;
+        }
+        // What another window synced or edited since joins the copy here
+        // first, or the sync would read its absence as a deletion.
+        match self.save_team(id) {
+            Ok(kept) => self.notify_kept(kept),
+            Err(error) => {
+                return self
+                    .notices
+                    .error(t!("team-sync-failed", team = source.name, error = error), Instant::now());
+            }
+        }
+        let local = team::part(&self.catalog, id);
         self.team_syncing = Some(id.to_string());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
@@ -1649,6 +1765,7 @@ impl Trinect {
 
     /// The team connections leave the app; nothing changes at the source.
     fn remove_team(&mut self, id: &str) {
+        self.team_files.remove(id);
         team::detach(&mut self.catalog, id);
         self.catalog.teams.retain(|source| source.id != id);
         if let catalog_list::Filter::Group(folder) = &self.catalog_view.filter
@@ -1781,10 +1898,18 @@ impl Trinect {
     }
 
     fn undo_catalog(&mut self, ctx: &egui::Context) {
-        let _ = ctx;
-        match self.undo.undo() {
-            Some(step) => {
-                self.catalog = step.before;
+        match self.undo.undo(&self.catalog) {
+            Some(restored) => {
+                // A connection the step created leaves with its passwords.
+                let created = self
+                    .catalog
+                    .connections
+                    .iter()
+                    .filter(|connection| restored.get(&connection.id).is_none())
+                    .map(|connection| connection.id.clone())
+                    .collect();
+                self.catalog = restored;
+                self.purge(ctx, created);
                 self.save_catalog();
                 self.notices.push(NoticeKind::Info, t!("app-undone"), None, Instant::now());
             }
@@ -2144,9 +2269,15 @@ impl Trinect {
                 .and_then(|text| Catalog::from_toml(&text))
             {
                 Ok(imported) => {
-                    let count = self.catalog.import(imported);
+                    self.remember(ctx, Vec::new());
+                    let imported = self.catalog.import(imported);
                     self.save_catalog();
-                    (NoticeKind::Ok, t!("app-imported", count = count, path = path.trim()))
+                    let mut text = t!("app-imported", count = imported.count, path = path.trim());
+                    if imported.replaced > 0 {
+                        text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
+                    }
+                    self.notify_undo(text);
+                    return;
                 }
                 Err(error) => (NoticeKind::Error, t!("app-import-failed", path = path.trim(), error = error)),
             },
@@ -5568,5 +5699,80 @@ mod tests {
         // Cancelling leaves the form with the tab.
         app.close_quick();
         assert!(app.quick.is_none() && app.sessions.get_mut(tab).unwrap().form.is_some());
+    }
+
+    /// A configuration folder with an editable team `n2` whose shared file,
+    /// `base.toml` and `local.toml` hold connection `a`.
+    fn team_config(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("trinect-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = dir.join("shared.toml");
+        let source = team::Source {
+            id: "n2".into(),
+            name: "N2".into(),
+            kind: team::Kind::Folder,
+            source: shared.to_string_lossy().into_owned(),
+            mode: team::Mode::Rw,
+            synced: Some(1),
+            unloaded: false,
+        };
+        Catalog { teams: vec![source], ..Catalog::default() }.save(&dir.join(CATALOG_FILE)).unwrap();
+        let mut a = Connection::new();
+        a.id = "a".into();
+        a.name = "Sensor".into();
+        a.host = "192.0.2.30".into();
+        a.folder = "Rede".into();
+        let part = Catalog { connections: vec![a], ..Catalog::default() };
+        let team_dir = team::dir(&dir, "n2");
+        for file in [shared.clone(), team_dir.join("base.toml"), team::local_path(&team_dir)] {
+            part.save(&file).unwrap();
+        }
+        (dir, team_dir)
+    }
+
+    #[test]
+    fn a_team_whose_local_copy_did_not_load_is_not_saved_synced_or_edited() {
+        let (dir, team_dir) = team_config("team-unloaded");
+        let local = team::local_path(&team_dir);
+        std::fs::write(&local, "[[connection]\n").unwrap();
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        assert!(app.catalog.teams[0].unloaded);
+        assert!(app.catalog.read_only("@n2/Rede"), "nothing moves into its groups");
+        app.save_catalog();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "[[connection]\n", "the file stays as it was");
+        app.sync_team(&egui::Context::default(), "n2");
+        assert!(app.team_syncing.is_none(), "no sync starts");
+        let shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        assert!(shared.get("a").is_some(), "the team keeps its connection");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_team_copy_another_window_wrote_is_merged_before_save_and_sync() {
+        let (dir, team_dir) = team_config("team-two-windows");
+        let mut first = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut second = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut stale = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        // The first window adds `x` to the team, as a sync there would.
+        let mut x = first.catalog.get("a").unwrap().clone();
+        x.id = "x".into();
+        first.catalog.upsert(x);
+        first.save_catalog();
+        // The second window, which never saw `x`, saves its own change.
+        second.catalog.connections.iter_mut().find(|c| c.id == "a").unwrap().favorite = true;
+        second.save_catalog();
+        let local = team::load_local(&team_dir).unwrap();
+        assert!(local.get("x").is_some(), "the second window keeps `x`");
+        assert!(local.get("a").unwrap().favorite && second.catalog.get("x").is_some());
+        // A window that saved nothing since reads the file before a sync,
+        // or `x` would go to the team as deleted here.
+        stale.sync_team(&egui::Context::default(), "n2");
+        assert!(stale.catalog.get("x").is_some());
+        assert!(matches!(
+            stale.rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Message::TeamSynced(_, _, Ok(_)))
+        ));
+        assert!(Catalog::load(&dir.join("shared.toml")).unwrap().get("x").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
