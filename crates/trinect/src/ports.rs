@@ -134,9 +134,27 @@ impl Ports {
         }
     }
 
-    /// Picks up the forwards that finished starting.
-    pub fn poll(&mut self) {
+    /// Picks up the forwards that finished starting, and starts again on
+    /// the new connection those whose connection was replaced, which carry
+    /// nothing any more. Runs every frame, also with the dialog closed.
+    pub fn poll(&mut self, ctx: &egui::Context) {
         for running in &mut self.forwards {
+            if let State::Active(handle) = &running.state
+                && handle.is_stale(&self.link)
+                && let State::Active(stale) = std::mem::replace(&mut running.state, State::Stopped)
+            {
+                let (tx, rx) = mpsc::channel();
+                let link = Arc::clone(&self.link);
+                let forward = running.forward.clone();
+                let repaint = ctx.clone();
+                self.runtime.spawn(async move {
+                    // The old `-L` listener holds the port until it stops.
+                    stale.stop().await;
+                    let _ = tx.send(forward_through(&link, &forward).await);
+                    repaint.request_repaint();
+                });
+                running.state = State::Starting(rx);
+            }
             if let State::Starting(rx) = &running.state {
                 match rx.try_recv() {
                     Ok(Ok(handle)) => running.state = State::Active(handle),
@@ -179,10 +197,10 @@ impl Ports {
         jump: Option<&str>,
         editable: bool,
     ) -> Option<PortsClick> {
+        self.poll(ctx);
         if !self.open {
             return None;
         }
-        self.poll();
         let theme = theme::current(ctx);
         let mut click = None;
         let mut close = false;

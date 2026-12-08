@@ -342,3 +342,38 @@ async fn local_forward_carries_sockets_until_dropped() {
     tokio::task::yield_now().await;
     assert!(TcpStream::connect(("127.0.0.1", listen)).await.is_err());
 }
+
+#[tokio::test]
+async fn forward_on_a_replaced_connection_is_stale_and_starts_again() {
+    let port = start_server("host_a", ALL_METHODS).await;
+    let echo = start_echo().await;
+    let dir = TempDir::new("forward-stale");
+    let config = Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+    let link = Link::new(config, accept_all());
+
+    let first = link.connection().await.unwrap();
+    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let forward = first.forward(Direction::Local, listen, "127.0.0.1", echo).await.unwrap();
+    assert!(!forward.is_stale(&link));
+
+    first.close().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !first.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The Ports dialog showed it as active while it refused every socket.
+    assert!(forward.is_stale(&link));
+    forward.stop().await;
+
+    let fresh = link.connection().await.unwrap();
+    let again = fresh.forward(Direction::Local, listen, "127.0.0.1", echo).await.unwrap();
+    assert!(!again.is_stale(&link));
+    let mut socket = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
+}

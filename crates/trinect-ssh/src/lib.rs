@@ -602,6 +602,12 @@ impl Link {
         }
     }
 
+    /// Whether the link moved on from `connection` to another one or to
+    /// none. A link in use by another task counts as not replaced.
+    pub fn replaced(&self, connection: &Connection) -> bool {
+        self.current.try_lock().is_ok_and(|current| !current.as_ref().is_some_and(|c| c.same_as(connection)))
+    }
+
     async fn forget(&self, stale: &Connection) {
         let mut current = self.current.lock().await;
         if current.as_ref().is_some_and(|connection| connection.same_as(stale)) {
