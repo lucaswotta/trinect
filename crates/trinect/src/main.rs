@@ -304,7 +304,7 @@ enum Message {
     Fonts(Vec<MonoFont>),
     /// A team sync ended: the team id, its part of the catalog when the
     /// sync started, and what came of it.
-    TeamSynced(String, Box<Catalog>, Result<team::Synced, String>),
+    TeamSynced(String, Box<Catalog>, Result<Box<team::Synced>, String>),
 }
 
 /// Conflicts of a team sync, answered one at a time.
@@ -399,7 +399,9 @@ struct ConfirmCommand {
 /// Import or export of the catalog, with the file path being typed.
 enum FileDialog {
     Import(String),
-    Export(String),
+    /// The path typed, and the file found there once Export was clicked:
+    /// a second click on the same path replaces it.
+    Export(String, Option<PathBuf>),
 }
 
 /// The changed host key dialog, and the host being typed once "Remove the
@@ -706,10 +708,11 @@ impl Trinect {
     }
 
     /// `catalog.toml` keeps only this person's connections; each team part
-    /// goes to its own `local.toml`.
-    fn save_catalog(&mut self) {
+    /// goes to its own `local.toml`. Returns the teams whose `local.toml`
+    /// could not be written.
+    fn save_catalog(&mut self) -> Vec<String> {
         self.undo.settle(&self.catalog);
-        let Some(file) = &mut self.catalog_file else { return };
+        let Some(file) = &mut self.catalog_file else { return Vec::new() };
         let personal = match file.save(&self.catalog.personal()) {
             Ok(saved) => {
                 if let Some(merged) = saved.merged {
@@ -721,12 +724,15 @@ impl Trinect {
         };
         let ids: Vec<String> = self.catalog.teams.iter().map(|source| source.id.clone()).collect();
         let teams = ids.iter().map(|id| self.save_team(id)).collect::<Vec<_>>();
+        let failed =
+            ids.iter().zip(&teams).filter(|(_, saved)| saved.is_err()).map(|(id, _)| id.clone()).collect();
         for saved in std::iter::once(personal).chain(teams) {
             match saved {
                 Ok(kept) => self.notify_kept(kept),
                 Err(error) => self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now()),
             }
         }
+        failed
     }
 
     /// Writes the `local.toml` of team `id`, merged first with what another
@@ -1295,7 +1301,9 @@ impl Trinect {
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::TeamSynced(id, before, result) => self.team_synced(ctx, id, *before, result),
+                Message::TeamSynced(id, before, result) => {
+                    self.team_synced(ctx, id, *before, result.map(|synced| *synced))
+                }
                 Message::Connected(id, session) => {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
@@ -1830,7 +1838,7 @@ impl Trinect {
                     t!("app-group-deleted", name = name)
                 });
             }
-            CatalogAction::Import => self.file_dialog = Some(FileDialog::Import(default_export_path())),
+            CatalogAction::Import => self.file_dialog = Some(FileDialog::Import(default_import_path())),
             CatalogAction::ImportFrom(source) => self.import = Some(import_view::ImportWizard::new(source)),
             CatalogAction::ImportSsh => {
                 self.ssh_import = Some(ssh_import_view::SshImport::open(&self.catalog));
@@ -1842,7 +1850,7 @@ impl Trinect {
                 };
                 self.bulk = Some(import_view::BulkForm::new(folder));
             }
-            CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path())),
+            CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path(), None)),
             CatalogAction::Settings => self.settings = Some(SettingsView::new(&self.prefs)),
             CatalogAction::GroupCredential(group) => {
                 self.group_credential =
@@ -1902,7 +1910,7 @@ impl Trinect {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
             let result = team::sync(&source, &team_dir, &local);
-            let _ = tx.send(Message::TeamSynced(source.id, Box::new(local), result));
+            let _ = tx.send(Message::TeamSynced(source.id, Box::new(local), result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -1928,12 +1936,15 @@ impl Trinect {
                 return;
             }
         };
-        if team::part(&self.catalog, &id) != before {
-            let text = t!("team-changed-during-sync", team = name);
-            self.notices.push(NoticeKind::Warn, text, None, now);
-            return;
-        }
-        team::attach(&mut self.catalog, &id, &synced.merge.merged);
+        // An edit made here while the sync ran joins its result; the sync
+        // itself wrote neither `local.toml` nor `base.toml`.
+        let current = team::part(&self.catalog, &id);
+        let merged = if current == before {
+            synced.merge.merged.clone()
+        } else {
+            Catalog::rebase(&before, &current, &synced.merge.merged)
+        };
+        team::attach(&mut self.catalog, &id, &merged);
         if !synced.merge.conflicts.is_empty() {
             self.save_catalog();
             self.team_conflicts = Some(TeamConflicts { team: id, list: synced.merge.conflicts, next: 0 });
@@ -1944,7 +1955,18 @@ impl Trinect {
         let pending = self.undo.pending_deletes();
         self.purge(ctx, pending);
         self.undo = UndoStack::default();
-        self.save_catalog();
+        let unsaved = self.save_catalog();
+        // Only after `local.toml` holds the result: see `team::save_base`.
+        // A failed write was already reported; the base stays where it was.
+        if unsaved.contains(&id) {
+            return;
+        }
+        if let Some(dir) = &self.config_dir
+            && let Err(error) = team::save_base(&team::dir(dir, &id), &synced)
+        {
+            self.notices.error(t!("team-sync-failed", team = name, error = error), now);
+            return;
+        }
         let at = chrono::Local::now().format("%H:%M").to_string();
         let text = match (synced.received, synced.published) {
             (0, false) => t!("team-synced-none", team = name, at = at),
@@ -2338,6 +2360,7 @@ impl Trinect {
                     self.catalog.upsert(connection);
                 }
                 self.save_catalog();
+                self.catalog_view.imported();
                 self.sessions.show_catalog();
                 self.wall_shown = false;
                 let label = self.catalog.folder_label(&group);
@@ -2418,9 +2441,16 @@ impl Trinect {
 
     fn file_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.file_dialog else { return };
-        let (title, action, icon, path) = match dialog {
-            FileDialog::Import(path) => (t!("app-import-title"), t!("app-import"), Icon::Import, path),
-            FileDialog::Export(path) => (t!("app-export-title"), t!("app-export"), Icon::Export, path),
+        let (title, action, icon, path, existing) = match dialog {
+            FileDialog::Import(path) => (t!("app-import-title"), t!("app-import"), Icon::Import, path, None),
+            FileDialog::Export(path, existing) => {
+                // Editing the path drops a replacement asked for another file.
+                if existing.as_ref().is_some_and(|file| *file != catalog::expand_home(path)) {
+                    *existing = None;
+                }
+                let action = if existing.is_some() { t!("app-export-replace") } else { t!("app-export") };
+                (t!("app-export-title"), action, Icon::Export, path, existing.clone())
+            }
         };
         let mut done = None;
         let modal = components::dialog(ctx, egui::Id::unique("catalog-file"), style::DIALOG_M, |ui| {
@@ -2439,6 +2469,11 @@ impl Trinect {
                 }
                 enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 components::note(ui, &t!("app-catalog-file-hint"));
+                if let Some(file) = &existing {
+                    let warn = theme::current(ui.ctx()).warn.color32();
+                    let text = t!("app-export-exists", path = file.display().to_string());
+                    ui.label(egui::RichText::new(text).color(warn));
+                }
             });
             components::dialog_footer(
                 ui,
@@ -2457,19 +2492,29 @@ impl Trinect {
             done = Some(false);
         }
         let Some(confirmed) = done else { return };
+        if confirmed
+            && let Some(FileDialog::Export(path, existing)) = &mut self.file_dialog
+            && existing.is_none()
+        {
+            let file = catalog::expand_home(path);
+            if file.exists() {
+                *existing = Some(file);
+                return;
+            }
+        }
         let dialog = self.file_dialog.take().expect("dialog is open");
         if !confirmed {
             return;
         }
         let (kind, text) = match dialog {
-            FileDialog::Export(path) => match self.catalog.personal().save(Path::new(path.trim())) {
+            FileDialog::Export(path, _) => match self.catalog.personal().save(&catalog::expand_home(&path)) {
                 Ok(()) => (
                     NoticeKind::Ok,
                     t!("app-exported", count = self.catalog.personal().connections.len(), path = path.trim()),
                 ),
                 Err(error) => (NoticeKind::Error, t!("app-export-failed", error = error)),
             },
-            FileDialog::Import(path) => match self.import_catalog_file(ctx, path.trim()) {
+            FileDialog::Import(path) => match self.import_catalog_file(ctx, &path) {
                 Ok(text) => {
                     self.notify_undo(text);
                     return;
@@ -2483,16 +2528,34 @@ impl Trinect {
     /// Adds the connections of a catalog file as one step to undo; the
     /// text of the notice.
     fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
-        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let path = path.trim();
+        let text = std::fs::read_to_string(catalog::expand_home(path)).map_err(|error| error.to_string())?;
         let imported = Catalog::from_toml(&text)?;
         self.remember(ctx, Vec::new());
         let imported = self.catalog.import(imported);
         self.save_catalog();
+        self.catalog_view.imported();
         let mut text = t!("app-imported", count = imported.count, path = path);
         if imported.replaced > 0 {
             text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
         }
         Ok(text)
+    }
+
+    /// Adds the rows the wizard picked as one step to undo.
+    fn apply_import(&mut self, ctx: &egui::Context, wizard: &mut import_view::ImportWizard) {
+        self.remember(ctx, Vec::new());
+        let from = wizard.source_from();
+        let copy_name = |name: &str| t!("import-copy-name", name = name);
+        let notes = t!("import-notes", from = from.clone());
+        let labels = import::Labels { copy_name: &copy_name, notes: &notes };
+        let outcome =
+            import::apply(&mut self.catalog, &wizard.rows, &wizard.choices, &wizard.destination, &labels);
+        self.save_catalog();
+        // The summary's main button only closes the wizard.
+        self.catalog_view.imported();
+        self.notify_undo(t!("import-applied", added = outcome.added, updated = outcome.updated, from = from));
+        wizard.applied(outcome);
     }
 
     fn import_ui(&mut self, ctx: &egui::Context) {
@@ -2502,26 +2565,7 @@ impl Trinect {
             Some(import_view::WizardAction::Close) => self.import = None,
             Some(import_view::WizardAction::Apply) => {
                 let mut wizard = self.import.take().expect("wizard is open");
-                self.remember(ctx, Vec::new());
-                let source = wizard.source_name();
-                let copy_name = |name: &str| t!("import-copy-name", name = name);
-                let notes = t!("import-notes", source = source.clone());
-                let labels = import::Labels { copy_name: &copy_name, notes: &notes };
-                let outcome = import::apply(
-                    &mut self.catalog,
-                    &wizard.rows,
-                    &wizard.choices,
-                    &wizard.destination,
-                    &labels,
-                );
-                self.save_catalog();
-                self.notify_undo(t!(
-                    "import-applied",
-                    added = outcome.added,
-                    updated = outcome.updated,
-                    source = source
-                ));
-                wizard.applied(outcome);
+                self.apply_import(ctx, &mut wizard);
                 self.import = Some(wizard);
             }
             Some(import_view::WizardAction::Undo) => {
@@ -2531,11 +2575,7 @@ impl Trinect {
             }
             Some(import_view::WizardAction::Show(folder)) => {
                 self.import = None;
-                self.catalog_view.filter = if folder.is_empty() {
-                    catalog_list::Filter::All
-                } else {
-                    catalog_list::Filter::Group(folder)
-                };
+                self.catalog_view.show_imported(folder);
             }
         }
     }
@@ -3780,11 +3820,19 @@ fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
     click
 }
 
-fn default_export_path() -> String {
-    let dir = directories::UserDirs::new()
+fn home_folder() -> PathBuf {
+    directories::UserDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.join(EXPORT_FILE).display().to_string()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_import_path() -> String {
+    home_folder().join(EXPORT_FILE).display().to_string()
+}
+
+/// A name not taken yet, so exporting twice keeps both files.
+fn default_export_path() -> String {
+    catalog::free_path(&home_folder(), EXPORT_FILE).display().to_string()
 }
 
 /// Whether the preferences differ from the file, apart from the ones whose
@@ -6261,6 +6309,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_whose_local_copy_was_not_written_keeps_the_base() {
+        let (dir, team_dir) = team_config("team-local-unwritten");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        let mut b = shared.get("a").unwrap().clone();
+        b.id = "b".into();
+        shared.upsert(b);
+        shared.save(&dir.join("shared.toml")).unwrap();
+        let before = team::part(&app.catalog, "n2");
+        let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+        // A directory in the place of `local.toml` fails the write on
+        // every platform, as a full disk would.
+        let local = team::local_path(&team_dir);
+        std::fs::remove_file(&local).unwrap();
+        std::fs::create_dir(&local).unwrap();
+        app.team_synced(&egui::Context::default(), "n2".into(), before, Ok(synced));
+        let base = Catalog::load(&team_dir.join("base.toml")).unwrap();
+        assert!(base.get("b").is_none(), "the base does not get ahead of `local.toml`");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_team_whose_local_copy_did_not_load_is_not_saved_synced_or_edited() {
         let (dir, team_dir) = team_config("team-unloaded");
         let local = team::local_path(&team_dir);
@@ -6290,12 +6360,27 @@ mod tests {
         let mut theirs = Connection { name: "Nova".into(), ..mine };
         theirs.host = "192.0.2.40".into();
         Catalog { connections: vec![theirs], ..Catalog::default() }.save(&file).unwrap();
+        app.catalog_view.select("p".into());
         let text = app.import_catalog_file(&egui::Context::default(), &file.to_string_lossy()).unwrap();
+        assert!(app.catalog_view.picked().is_empty(), "the rows picked before are dropped");
         assert!(text.contains(&t!("app-imported-replaced", count = 1)), "{text}");
         assert_eq!(Catalog::load(&dir.join(CATALOG_FILE)).unwrap().get("p").unwrap().name, "Nova");
         let restored = app.undo.undo(&app.catalog).expect("the import is a step");
         assert_eq!(restored.get("p").unwrap().name, "Antiga");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn applying_a_wizard_import_drops_the_rows_picked_before() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let mut picked = Connection::new();
+        picked.id = "p".into();
+        app.catalog.upsert(picked);
+        app.catalog_view.select("p".into());
+        assert!(!app.catalog_view.picked().is_empty());
+        let mut wizard = import_view::ImportWizard::new(import::Source::Csv);
+        app.apply_import(&egui::Context::default(), &mut wizard);
+        assert!(app.catalog_view.picked().is_empty(), "closing the summary leaves no stale picks");
     }
 
     #[test]

@@ -195,25 +195,42 @@ impl QuickTarget {
     pub fn is_vnc_port(&self) -> bool {
         self.port.is_some_and(|port| (5900..6000).contains(&port))
     }
+
+    /// A user or a port says the text is an address; a bare word must be an
+    /// IPv4 address, `localhost` or a dotted name with a letter, so that a
+    /// search for a number or a store name is not taken for a host.
+    pub fn looks_like_host(&self) -> bool {
+        let host = &self.host;
+        let dotted_name = host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && host.chars().any(char::is_alphabetic)
+            && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        !self.user.is_empty()
+            || self.port.is_some()
+            || host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::Ipv4Addr>().is_ok()
+            || dotted_name
+    }
 }
 
-/// The search offers "Connect to …" when the text reads as an address
-/// and either looks like one (`@`, `:` or `.`) or finds no connection. The
-/// host of a catalog connection shows only the connections, unless the
-/// text names a user or a port and finds none: another login to that
-/// host, which would otherwise have no way in.
+/// The search offers "Connect to …" when the text looks like an address
+/// (see [`QuickTarget::looks_like_host`]). The host of a catalog
+/// connection shows only the connections, unless the text names a user or
+/// a port and finds none: another login to that host, which would
+/// otherwise have no way in.
 pub fn quick_target(query: &str, catalog: &Catalog, shown: usize) -> Option<QuickTarget> {
     let text = query.trim();
     if text.is_empty() || text.contains(char::is_whitespace) || text.starts_with('#') {
         return None;
     }
-    let target = QuickTarget::parse(text)?;
+    let target = QuickTarget::parse(text).filter(QuickTarget::looks_like_host)?;
     let known = catalog.connections.iter().any(|c| c.host.eq_ignore_ascii_case(&target.host));
     let bare = target.user.is_empty() && target.port.is_none();
     if known && (bare || shown > 0) {
         return None;
     }
-    (text.contains(['@', ':', '.']) || shown == 0).then_some(target)
+    Some(target)
 }
 
 /// Connections may drop on a group when at least one of them is elsewhere.
@@ -458,8 +475,12 @@ mod tests {
             Some(QuickTarget { user: "ops".into(), host: "203.0.113.9".into(), port: Some(2222) })
         );
         assert!(target("novo.host", 3).is_some());
-        assert!(target("web1", 0).is_some());
-        assert!(target("web1", 2).is_none(), "a loose name that finds connections shows only them");
+        assert!(target("localhost", 0).is_some());
+        assert!(target("192.0.2.30", 0).is_some());
+        assert!(target("web1", 0).is_none(), "a bare word is a search, not a host");
+        assert!(target("12345", 0).is_none(), "a number is a search, not a host");
+        assert!(target("1.5", 0).is_none(), "a dotted number that is no IPv4 address");
+        assert!(target("web1:22", 0).is_some());
         assert!(target("srv.local", 1).is_none(), "a host in the catalog shows only the connection");
         assert!(target("root@SRV.LOCAL", 1).is_none());
         assert!(target("root@SRV.LOCAL", 0).is_some(), "another login to a known host, nothing else to show");

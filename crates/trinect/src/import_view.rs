@@ -2,7 +2,7 @@
 //! columns, preview with a box per entry and a summary with Undo. The
 //! catalog is written by `main.rs`, as one undo step.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
@@ -93,8 +93,10 @@ impl ImportWizard {
         }
     }
 
-    pub fn source_name(&self) -> String {
-        source_name(self.source)
+    /// "from PuTTY", "da planilha CSV": the source with the words before
+    /// it, which in Portuguese change with the name.
+    pub fn source_from(&self) -> String {
+        source_from(self.source)
     }
 
     /// The source file was written into the catalog.
@@ -105,7 +107,7 @@ impl ImportWizard {
 
     fn read(&mut self, catalog: &Catalog) {
         self.error = None;
-        let expanded = expand_home(self.path.trim());
+        let expanded = catalog::expand_home(&self.path);
         let path = expanded.as_path();
         if self.source == Source::Csv && self.step == Step::Source {
             match import::read_csv(path) {
@@ -270,28 +272,27 @@ impl ImportWizard {
             components::field(ui, field, None);
             ui.end_row();
             ui.label("");
-            components::note(ui, &t!("import-path-hint", source = source_name(self.source)));
+            components::note(ui, &t!("import-path-hint", from = source_from(self.source)));
             ui.end_row();
-            if self.source == Source::Csv {
-                ui.label("");
-                let template =
-                    components::button(t!("import-template")).icon(crate::icons::Icon::Download).small();
-                if ui.add(template).clicked() {
-                    let dir = directories::UserDirs::new()
-                        .and_then(|dirs| {
-                            dirs.download_dir()
-                                .map(Path::to_path_buf)
-                                .or_else(|| Some(dirs.home_dir().to_path_buf()))
-                        })
-                        .unwrap_or_default();
-                    let path = dir.join("modelo-trinect.csv");
-                    self.error = match catalog::write_atomically(&path, import::CSV_TEMPLATE) {
-                        Ok(()) => Some(t!("import-template-saved", path = home_short(&path))),
-                        Err(error) => Some(error),
-                    };
-                }
-                ui.end_row();
+            // The row stays, empty, for the other sources, so that picking
+            // CSV neither grows the dialog nor moves the fields.
+            ui.label("");
+            let template =
+                components::button(t!("import-template")).icon(crate::icons::Icon::Download).small();
+            if ui.add_visible(self.source == Source::Csv, template).clicked() {
+                let dir = directories::UserDirs::new()
+                    .and_then(|dirs| {
+                        dirs.download_dir()
+                            .map(Path::to_path_buf)
+                            .or_else(|| Some(dirs.home_dir().to_path_buf()))
+                    })
+                    .unwrap_or_default();
+                self.error = match save_template(&dir) {
+                    Ok(path) => Some(t!("import-template-saved", path = home_short(&path))),
+                    Err(error) => Some(error),
+                };
             }
+            ui.end_row();
         });
     }
 
@@ -413,13 +414,9 @@ impl ImportWizard {
                     let name = caption(&row.name)
                         .font(style::strong(style::TEXT_CAPTION))
                         .color(theme.text_strong.color32());
-                    ui.add(egui::Label::new(name).truncate());
-                    if row.merged {
-                        ui.add(
-                            egui::Label::new(caption(format!(" · {}", t!("import-merged"))).color(weak))
-                                .truncate(),
-                        );
-                    }
+                    let merged =
+                        row.merged.then(|| caption(format!("· {}", t!("import-merged"))).color(weak));
+                    tagged_label(ui, name, merged);
                 });
                 cell(ui, cells[2], egui::Align::Min, |ui| {
                     ui.add(egui::Label::new(caption(&row.host).monospace()).truncate());
@@ -429,13 +426,12 @@ impl ImportWizard {
                 ui.interact(services, ui.scope_id().with(("import-services", index)), egui::Sense::hover())
                     .on_hover_text(services_text(row.services));
                 let group = import::target_group(catalog, &self.destination, &row.group);
-                let mut group_text =
+                let group_text =
                     if group.is_empty() { t!("import-top") } else { catalog.folder_label(&group) };
-                if !group.is_empty() && !catalog.folders.contains(&group) {
-                    group_text = format!("{group_text} {}", t!("import-new-group"));
-                }
+                let new_group = (!group.is_empty() && !catalog.folders.contains(&group))
+                    .then(|| caption(t!("import-new-group")).color(weak));
                 cell(ui, cells[4], egui::Align::Min, |ui| {
-                    ui.add(egui::Label::new(caption(group_text).color(weak)).truncate());
+                    tagged_label(ui, caption(group_text).color(weak), new_group);
                 });
                 cell(ui, cells[5], egui::Align::Max, |ui| match &row.duplicate {
                     Some(id) => {
@@ -650,13 +646,27 @@ fn home_short(path: &Path) -> String {
     }
 }
 
-/// The path typed, with a leading `~` for the home folder.
-fn expand_home(path: &str) -> std::path::PathBuf {
-    match (path.strip_prefix('~'), std::env::home_dir()) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
-        }
-        _ => std::path::PathBuf::from(path),
+/// `text` cut to the room `tag` leaves, then `tag` whole: a short marker
+/// such as "juntou SSH e VNC" or "(novo)" must not be the part that goes
+/// when a long name or group fills the column. The cut text shows whole
+/// on hover.
+fn tagged_label(ui: &mut egui::Ui, text: egui::RichText, tag: Option<egui::RichText>) {
+    let tag = tag.map(|tag| {
+        egui::WidgetText::from(tag).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+    });
+    let gap = ui.spacing().item_spacing.x;
+    let room = ui.available_width() - tag.as_ref().map_or(0.0, |tag| tag.size().x + gap);
+    ui.scope(|ui| {
+        ui.set_max_width(room.max(0.0));
+        ui.add(egui::Label::new(text).truncate());
+    });
+    if let Some(tag) = tag {
+        ui.add(egui::Label::new(tag));
     }
 }
 
@@ -776,6 +786,17 @@ fn source_name(source: Source) -> String {
         Source::Putty => t!("import-source-putty"),
         Source::MobaXterm => t!("import-source-mobaxterm"),
         Source::Csv => t!("import-source-csv"),
+    }
+}
+
+fn source_from(source: Source) -> String {
+    match source {
+        Source::SshConfig => t!("import-from-ssh-config"),
+        Source::Remmina => t!("import-from-remmina"),
+        Source::MRemoteNg => t!("import-from-mremoteng"),
+        Source::Putty => t!("import-from-putty"),
+        Source::MobaXterm => t!("import-from-mobaxterm"),
+        Source::Csv => t!("import-from-csv"),
     }
 }
 
@@ -1097,9 +1118,30 @@ fn service_box(ui: &mut egui::Ui, name: &str, on: &mut bool, width: f32) {
         });
 }
 
+/// Writes the CSV template in `dir` under a free name: a template saved
+/// before may already hold the sheet someone filled in.
+fn save_template(dir: &Path) -> Result<PathBuf, String> {
+    let path = catalog::free_path(dir, "modelo-trinect.csv");
+    catalog::write_atomically(&path, import::CSV_TEMPLATE)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_template_does_not_overwrite_the_first() {
+        let dir = std::env::temp_dir().join(format!("trinect-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save_template(&dir).unwrap();
+        std::fs::write(&first, "Nome;Host\nPDV 1;192.0.2.1\n").unwrap();
+        let second = save_template(&dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "Nome;Host\nPDV 1;192.0.2.1\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), import::CSV_TEMPLATE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn preview_tracks_match_the_mockup_row() {
@@ -1108,6 +1150,64 @@ mod tests {
         // 1.3fr of the 482 px left would be 169, under the 210 floor.
         let expected = [20.0, 158.67, 120.0, 24.0, 113.33, 210.0];
         assert!(widths.iter().zip(expected).all(|(width, want)| (width - want).abs() < 0.01), "{widths:?}");
+    }
+
+    fn frame(run: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, run);
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn picking_csv_keeps_the_source_step_height() {
+        let height = |source: Source| {
+            let mut wizard = ImportWizard::new(source);
+            let mut height = 0.0;
+            frame(|ui| {
+                ui.set_width(WIDTH);
+                height = ui.scope(|ui| wizard.source_ui(ui)).response.rect.height();
+            });
+            height
+        };
+        let ssh = height(Source::SshConfig);
+        assert!(ssh > 0.0);
+        for source in Source::ALL {
+            assert_eq!(height(source), ssh, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_leaves_its_tag_whole() {
+        let output = frame(|ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(160.0, ROW_HEIGHT));
+            cell(ui, rect, egui::Align::Min, |ui| {
+                tagged_label(
+                    ui,
+                    caption("Estação de atendimento 302 da filial 117"),
+                    Some(caption("· juntou SSH e VNC")),
+                );
+            });
+        });
+        let texts: Vec<(String, bool, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.job.text.clone(),
+                    text.galley.elided,
+                    text.visual_bounding_rect().right(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let tag = texts.iter().find(|(text, ..)| text.contains("juntou")).expect("the tag is drawn");
+        assert!(!tag.1 && tag.2 <= 160.5, "{texts:?}");
+        assert!(texts.iter().any(|(text, elided, _)| text.starts_with("Estação") && *elided), "{texts:?}");
     }
 
     #[test]

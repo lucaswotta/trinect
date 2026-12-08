@@ -250,8 +250,14 @@ import-source-mobaxterm = MobaXterm
 import-source-mobaxterm-what = MobaXterm.ini ou .mxtsessions
 import-source-csv = Planilha CSV
 import-source-csv-what = uma linha por máquina
+import-from-ssh-config = do ~/.ssh/config
+import-from-remmina = do Remmina
+import-from-mremoteng = do mRemoteNG
+import-from-putty = do PuTTY
+import-from-mobaxterm = do MobaXterm
+import-from-csv = da planilha CSV
 import-path = Arquivo ou pasta
-import-path-hint = Caminho padrão do { $source }. Nada é gravado antes da prévia.
+import-path-hint = Caminho padrão { $from }. Nada é gravado antes da prévia.
 import-template = Baixar modelo CSV
 import-template-saved = Modelo salvo em { $path }.
 import-next-columns = Próximo: colunas
@@ -321,7 +327,7 @@ import-done-ignored = { $count ->
 import-undo = Desfazer a importação
 import-show = Ver as importadas
 import-copy-name = { $name } (importada)
-import-notes = Importada do { $source }.
+import-notes = Importada { $from }.
 import-read-failed = Não foi possível ler: { $error }
 import-nothing = Nenhuma entrada encontrada em { $path }.
 import-mremoteng-encrypted = o arquivo está cifrado por inteiro; no mRemoteNG desligue “Encrypt complete connection file” e salve de novo
@@ -333,7 +339,7 @@ import-applied = { $added ->
     [0] {""}
     [1] {" "}e 1 atualizada
    *[other] {" "}e { $updated } atualizadas
-} do { $source }.
+} { $from }.
 bulk-title = Várias conexões
 bulk-range = Faixa de IPs
 bulk-to = até

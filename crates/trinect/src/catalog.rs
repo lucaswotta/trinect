@@ -824,6 +824,33 @@ impl Catalog {
     }
 }
 
+/// The path typed in a file field, with a leading `~` for the home folder,
+/// as a shell reads it; without this `~/backup.toml` would become a folder
+/// named `~` in the working folder.
+pub fn expand_home(path: &str) -> PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix('~'), std::env::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => {
+            home.join(rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `file` in `dir`, or the first of `name-2.ext`, `name-3.ext`… not taken,
+/// so a second export does not land on the first.
+pub fn free_path(dir: &Path, file: &str) -> PathBuf {
+    let (stem, extension) = file.rsplit_once('.').map_or((file, ""), |(stem, ext)| (stem, ext));
+    std::iter::once(dir.join(file))
+        .chain((2..).map(|n| {
+            let name =
+                if extension.is_empty() { format!("{stem}-{n}") } else { format!("{stem}-{n}.{extension}") };
+            dir.join(name)
+        }))
+        .find(|path| !path.exists())
+        .expect("some name is free")
+}
+
 /// Creates the folder when missing and writes the file with `replace_file`.
 pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     std::fs::create_dir_all(folder_of(path)).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -992,6 +1019,27 @@ fn keep_aside(path: &Path) -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_paths_read_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(expand_home("~/backup.toml"), home.join("backup.toml"));
+        assert_eq!(expand_home(" ~ "), home);
+        assert_eq!(expand_home("~outro/a.toml"), PathBuf::from("~outro/a.toml"));
+        assert_eq!(expand_home("pasta/a.toml"), PathBuf::from("pasta/a.toml"));
+    }
+
+    #[test]
+    fn a_second_export_gets_a_free_name() {
+        let dir = std::env::temp_dir().join(format!("trinect-free-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo.toml"));
+        std::fs::write(dir.join("catalogo.toml"), "").unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo-2.toml"));
+        std::fs::write(dir.join("catalogo-2.toml"), "").unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo-3.toml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn machine(name: &str, folder: &str, tags: &[&str]) -> Connection {
         Connection {

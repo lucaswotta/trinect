@@ -889,6 +889,16 @@ fn report(runs: &[MachineRun], comma: bool) -> String {
         .join("\n")
 }
 
+/// `label` from the left of a column `width` wide. `add_sized` would centre
+/// a text shorter than the column, leaving a gap after the state icon.
+fn left_cell(row: &mut egui::Ui, width: f32, label: egui::Label) {
+    let (rect, _) = row.allocate_exact_size(vec2(width, style::CONTROL_HEIGHT), Sense::hover());
+    let mut cell = row.new_child(
+        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    cell.add(label);
+}
+
 /// `.res-row`: icon, name and host, state, time and the output toggle.
 /// Returns whether the toggle was clicked.
 fn result_row(ui: &mut egui::Ui, run: &MachineRun, comma: bool, theme: &crate::theme::AppTheme) -> bool {
@@ -926,16 +936,10 @@ fn result_row(ui: &mut egui::Ui, run: &MachineRun, comma: bool, theme: &crate::t
         0.0,
         egui::TextFormat::simple(FontId::monospace(style::TEXT_CAPTION), theme.text_weak.color32()),
     );
-    row.add_sized(
-        [name_width, style::CONTROL_HEIGHT],
-        egui::Label::new(job).truncate().halign(egui::Align::Min),
-    );
+    left_cell(&mut row, name_width, egui::Label::new(job).truncate());
     let color = if run.failed() { theme.danger.color32() } else { theme.text_weak.color32() };
     let label = RichText::new(state_label(run)).size(style::TEXT_CAPTION).color(color);
-    row.add_sized(
-        [120.0, style::CONTROL_HEIGHT],
-        egui::Label::new(label).truncate().halign(egui::Align::Min),
-    );
+    left_cell(&mut row, 120.0, egui::Label::new(label).truncate());
     let time = if run.busy() { String::new() } else { multi_run::seconds(run.elapsed, comma) };
     row.add_sized(
         [56.0, style::CONTROL_HEIGHT],
@@ -1178,6 +1182,34 @@ mod tests {
         // at once.
         assert!(!wrapped(question).await);
         assert!(asked.recv().await.unwrap().is_closed());
+    }
+
+    #[test]
+    fn result_names_start_right_after_the_icon() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 600.0))),
+            ..Default::default()
+        };
+        let run = MachineRun::new("a", "PDV 1", "192.0.2.10");
+        let mut output = ctx.run_ui(input, |ui| {
+            let theme = crate::theme::current(ui.ctx());
+            result_row(ui, &run, false, &theme);
+        });
+        output.textures_delta.clear();
+        let left_of = |needle: &str| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                    Some(text.visual_bounding_rect().left())
+                }
+                _ => None,
+            })
+        };
+        let name = left_of("PDV 1").expect("the name is drawn");
+        // Row margin, icon and gap, plus the margin of the frame's panel.
+        assert!(name < style::SPACE_3 + 16.0 + style::SPACE_2 + 12.0, "name starts at {name}");
+        let state = left_of(&state_label(&run)).expect("the state is drawn");
+        assert!(state < 900.0 - 120.0 - 56.0, "state starts at {state}");
     }
 
     fn session(id: &str, ended: Option<&str>) -> OpenSession {

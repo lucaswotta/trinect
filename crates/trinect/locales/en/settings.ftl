@@ -236,6 +236,9 @@ team-none = No team catalog.
 team-kind-git = Git repository
 team-kind-folder = Shared folder
 team-kind-git-long = Git repository
+team-kind-csv = CSV spreadsheet
+team-kind-csv-long = Inventory CSV spreadsheet (read-only)
+team-csv-no-host = no column of the sheet looks like the address (host, IP)
 team-kind-folder-long = TOML file in a shared folder
 team-mode-ro = Read-only
 team-mode-rw = Can edit
@@ -268,7 +271,6 @@ team-path = Path or URL
 team-permission = Permission
 team-add-sync = Add and sync
 team-sync-failed = { $team } did not sync: { $error }
-team-changed-during-sync = { $team } changed here during the sync; nothing was applied. Sync again.
 team-synced-none = { $team } synced at { $at }: no changes.
 team-synced = { $team } synced at { $at }: { $received ->
     [0] nothing received

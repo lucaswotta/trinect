@@ -447,35 +447,55 @@ pub struct CsvTable {
 }
 
 /// The separator is the one of `;`, `,` and tab found most in the first
-/// line; quoted fields may hold it.
+/// line; quoted fields may hold it and line breaks, as RFC 4180 allows,
+/// so a notes column exported from a sheet stays in its row.
 pub fn parse_csv(text: &str) -> CsvTable {
     let text = text.trim_start_matches('\u{feff}');
     let first = text.lines().next().unwrap_or_default();
     let separator = [';', ',', '\t'].into_iter().max_by_key(|&c| first.matches(c).count()).unwrap_or(';');
-    let mut lines =
-        text.lines().filter(|line| !line.trim().is_empty()).map(|line| split_csv_line(line, separator));
-    let head = lines.next().unwrap_or_default();
-    CsvTable { separator, head, rows: lines.collect() }
+    let mut records = split_csv(text, separator).into_iter();
+    let head = records.next().unwrap_or_default();
+    CsvTable { separator, head, rows: records.collect() }
 }
 
-fn split_csv_line(line: &str, separator: char) -> Vec<String> {
+/// The records of `text`, blank lines left out.
+fn split_csv(text: &str, separator: char) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
+    let mut end_record = |fields: &mut Vec<String>, field: &mut String| {
+        fields.push(std::mem::take(field).trim().to_string());
+        let record = std::mem::take(fields);
+        if record.iter().any(|field| !field.is_empty()) || record.len() > 1 {
+            records.push(record);
+        }
+    };
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
                 field.push('"');
                 chars.next();
             }
-            '"' => quoted = !quoted,
+            '"' if quoted => quoted = false,
+            // A quote opens a quoted field only at its start, as in RFC 4180:
+            // a stray one inside a field would swallow the rest of the file
+            // as one field.
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' if !quoted => end_record(&mut fields, &mut field),
             c if c == separator && !quoted => fields.push(std::mem::take(&mut field).trim().to_string()),
             c => field.push(c),
         }
     }
-    fields.push(field.trim().to_string());
-    fields
+    if !field.is_empty() || !fields.is_empty() {
+        end_record(&mut fields, &mut field);
+    }
+    records
 }
 
 /// What a CSV column holds.
@@ -790,6 +810,15 @@ pub fn apply(
     outcome
 }
 
+/// A new connection with the address, services and login of `row`.
+pub fn row_connection(row: &Row) -> Connection {
+    let mut connection = Connection::new();
+    connection.name = row.name.clone();
+    connection.tags = row.tags.clone();
+    fill(&mut connection, row);
+    connection
+}
+
 fn fill(connection: &mut Connection, row: &Row) {
     connection.host = row.host.clone();
     connection.services = row.services;
@@ -1028,6 +1057,26 @@ mod tests {
             ]
         );
         assert_eq!(entries[0].tags, vec![s("estacao"), s("recepcao")]);
+    }
+
+    #[test]
+    fn csv_quoted_field_keeps_its_line_break_in_the_row() {
+        let text = "Nome;Host;Obs\r\n\"PDV 1\";192.0.2.10;\"linha 1\r\nlinha 2; fim\";\r\n\r\n\"PDV 2\";192.0.2.11;ok\r\n";
+        let table = parse_csv(text);
+        assert_eq!(table.head, [s("Nome"), s("Host"), s("Obs")]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec![s("PDV 1"), s("192.0.2.10"), s("linha 1\nlinha 2; fim"), s("")],
+                vec![s("PDV 2"), s("192.0.2.11"), s("ok")],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_stray_quote_inside_a_field_stays_in_its_row() {
+        let table = parse_csv("Nome;Host\nTV 32\";192.0.2.1\nPDV 2;192.0.2.2\n");
+        assert_eq!(table.rows, vec![vec![s("TV 32\""), s("192.0.2.1")], vec![s("PDV 2"), s("192.0.2.2")]]);
     }
 
     #[test]

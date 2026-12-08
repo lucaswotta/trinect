@@ -237,6 +237,9 @@ team-kind-git = Repositório git
 team-kind-folder = Pasta compartilhada
 team-kind-git-long = Repositório git
 team-kind-folder-long = Arquivo TOML numa pasta compartilhada
+team-kind-csv = Planilha CSV
+team-kind-csv-long = Planilha CSV de inventário (somente leitura)
+team-csv-no-host = nenhuma coluna da planilha parece ser o endereço (host, IP)
 team-mode-ro = Somente leitura
 team-mode-rw = Pode editar
 team-syncing = Sincronizando…
@@ -268,7 +271,6 @@ team-path = Caminho ou URL
 team-permission = Permissão
 team-add-sync = Adicionar e sincronizar
 team-sync-failed = { $team } não sincronizou: { $error }
-team-changed-during-sync = { $team } mudou aqui durante a sincronização; nada foi aplicado. Sincronize de novo.
 team-synced-none = { $team } sincronizado às { $at }: nenhuma mudança.
 team-synced = { $team } sincronizado às { $at }: { $received ->
     [0] nada recebido

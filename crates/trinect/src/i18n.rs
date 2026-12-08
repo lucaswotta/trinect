@@ -369,12 +369,16 @@ mod tests {
             let mut args = FluentArgs::new();
             args.set("added", added);
             args.set("updated", updated);
-            args.set("source", "PuTTY");
+            let from = text_in(locale, "import-from-csv", None);
+            args.set("from", from);
             text_in(locale, "import-applied", Some(&args)).replace(['\u{2068}', '\u{2069}'], "")
         };
-        assert_eq!(notice(Locale::PtBr, 2, 0), "2 conexões importadas do PuTTY.");
-        assert_eq!(notice(Locale::PtBr, 1, 1), "1 conexão importada e 1 atualizada do PuTTY.");
-        assert_eq!(notice(Locale::En, 0, 3), "0 connections imported and 3 updated from PuTTY.");
+        assert_eq!(notice(Locale::PtBr, 2, 0), "2 conexões importadas da planilha CSV.");
+        assert_eq!(notice(Locale::PtBr, 1, 1), "1 conexão importada e 1 atualizada da planilha CSV.");
+        assert_eq!(
+            notice(Locale::En, 0, 3),
+            "0 connections imported and 3 updated from the CSV spreadsheet."
+        );
     }
 
     #[test]
