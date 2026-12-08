@@ -417,6 +417,9 @@ struct Trinect {
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
     team_syncing: Option<String>,
+    /// Teams whose `local.toml` did not load: their part is not written nor
+    /// synced, or the empty copy would delete their connections everywhere.
+    unloaded_teams: Vec<String>,
     team_conflicts: Option<TeamConflicts>,
     file_dialog: Option<FileDialog>,
     import: Option<import_view::ImportWizard>,
@@ -477,6 +480,7 @@ impl Trinect {
     fn new(runtime: Runtime, config_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut problems = Vec::new();
+        let mut unloaded_teams = Vec::new();
         let (prefs, catalog, prefs_file, catalog_file) = match &config_dir {
             Some(dir) => {
                 let (prefs_file, prefs, error) =
@@ -488,7 +492,10 @@ impl Trinect {
                 for source in catalog.teams.clone() {
                     match team::load_local(&team::dir(dir, &source.id)) {
                         Ok(part) => team::attach(&mut catalog, &source.id, &part),
-                        Err(error) => problems.push(error),
+                        Err(error) => {
+                            problems.push(t!("team-local-unreadable", team = source.name, error = error));
+                            unloaded_teams.push(source.id);
+                        }
                     }
                 }
                 (prefs, catalog, Some(prefs_file), Some(catalog_file))
@@ -537,6 +544,7 @@ impl Trinect {
             confirm_command: None,
             undo: UndoStack::default(),
             team_syncing: None,
+            unloaded_teams,
             team_conflicts: None,
             file_dialog: None,
             import: None,
@@ -649,9 +657,9 @@ impl Trinect {
     fn save_catalog(&mut self) {
         let (Some(dir), Some(file)) = (&self.config_dir, &mut self.catalog_file) else { return };
         let personal = file.save(&self.catalog.personal());
-        let teams = self.catalog.teams.iter().map(|source| {
-            team::save_local(&team::dir(dir, &source.id), &team::part(&self.catalog, &source.id))
-        });
+        let teams = self.catalog.teams.iter().filter(|source| !self.unloaded_teams.contains(&source.id)).map(
+            |source| team::save_local(&team::dir(dir, &source.id), &team::part(&self.catalog, &source.id)),
+        );
         let teams = teams.collect::<Result<(), String>>();
         for saved in [personal.map(|saved| self.notify_kept(saved)), teams] {
             if let Err(error) = saved {
@@ -1591,6 +1599,13 @@ impl Trinect {
         if self.team_syncing.is_some() {
             return;
         }
+        if self.unloaded_teams.iter().any(|unloaded| unloaded == id) {
+            let path = team::local_path(&team::dir(dir, id)).display().to_string();
+            let copy = notices::Action { label: t!("app-copy-path"), run: NoticeAction::Copy(path.clone()) };
+            let text = t!("team-local-not-synced", team = source.name, path = path);
+            self.notices.push(NoticeKind::Error, text, Some(copy), Instant::now());
+            return;
+        }
         let local = team::part(&self.catalog, id);
         let team_dir = team::dir(dir, id);
         self.team_syncing = Some(id.to_string());
@@ -1665,6 +1680,7 @@ impl Trinect {
 
     /// The team connections leave the app; nothing changes at the source.
     fn remove_team(&mut self, id: &str) {
+        self.unloaded_teams.retain(|unloaded| unloaded != id);
         team::detach(&mut self.catalog, id);
         self.catalog.teams.retain(|source| source.id != id);
         if let catalog_list::Filter::Group(folder) = &self.catalog_view.filter

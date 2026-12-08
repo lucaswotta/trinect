@@ -224,12 +224,23 @@ pub fn dir(config_dir: &Path, id: &str) -> PathBuf {
     config_dir.join("teams").join(id)
 }
 
+/// A missing `local.toml` is rebuilt from `base.toml`, the team file as of
+/// the last sync: an empty copy would read, at the next sync, as every
+/// team connection deleted here.
 pub fn load_local(team_dir: &Path) -> Result<Catalog, String> {
-    Catalog::load(&team_dir.join("local.toml"))
+    let local = local_path(team_dir);
+    if !local.exists() {
+        return Catalog::load(&team_dir.join("base.toml"));
+    }
+    Catalog::load(&local)
+}
+
+pub fn local_path(team_dir: &Path) -> PathBuf {
+    team_dir.join("local.toml")
 }
 
 pub fn save_local(team_dir: &Path, part: &Catalog) -> Result<(), String> {
-    part.save(&team_dir.join("local.toml"))
+    part.save(&local_path(team_dir))
 }
 
 /// What one sync did, sent back to the interface.
@@ -426,6 +437,30 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].theirs.as_ref().unwrap().ssh.port, 2222);
         assert_eq!(merged.folders, ["Lab", "Rede"]);
+    }
+
+    #[test]
+    fn a_missing_local_copy_is_rebuilt_from_the_last_sync_and_deletes_nothing() {
+        let shared = temp("local-missing-shared").join("catalog.toml");
+        let team_dir = temp("local-missing");
+        let source = Source {
+            id: "n2".into(),
+            name: "N2".into(),
+            kind: Kind::Folder,
+            source: shared.to_string_lossy().into_owned(),
+            mode: Mode::Rw,
+            synced: None,
+        };
+        let team = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]);
+        team.save(&shared).unwrap();
+        team.save(&team_dir.join("base.toml")).unwrap();
+        let local = load_local(&team_dir).unwrap();
+        assert_eq!(local.connections.len(), 2, "rebuilt from base.toml");
+        let synced = sync(&source, &team_dir, &local).unwrap();
+        assert!(!synced.published);
+        assert_eq!(Catalog::load(&shared).unwrap().connections.len(), 2, "the team keeps its connections");
+        std::fs::remove_dir_all(&team_dir).unwrap();
+        std::fs::remove_dir_all(shared.parent().unwrap()).unwrap();
     }
 
     #[test]
