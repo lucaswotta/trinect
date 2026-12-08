@@ -1,0 +1,59 @@
+name: Bug
+description: Algo não funciona como deveria
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Falha de segurança não vai para issue pública: relate em privado, como diz o [SECURITY.md](https://github.com/lucaswotta/trinect/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Versão e sistema
+      description: Em Configurações > Sobre, botão "Copiar versão e sistema".
+      placeholder: trinect 1.0.0 (linux x86_64)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribuição e ambiente
+      description: Distribuição e versão, Wayland ou X11, pacote usado (.deb, AppImage, instalador, portátil).
+      placeholder: Ubuntu 24.04, Wayland, .deb
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Servidor remoto
+      description: Se o problema envolve uma conexão, o servidor do outro lado (OpenSSH 9.6, TigerVNC 1.13, RealVNC...).
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para reproduzir
+      placeholder: |
+        1. Abrir a conexão ...
+        2. Clicar em ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Esperado
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Obtido
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Trecho de `trinect.log`, na pasta mostrada em Configurações > Sobre. Com "Log detalhado das conexões" ligado (vale a partir da próxima abertura), o log mostra cada passo das conexões. Tire senhas e nomes de host internos antes de colar.
+      render: text
+    validations:
+      required: true
