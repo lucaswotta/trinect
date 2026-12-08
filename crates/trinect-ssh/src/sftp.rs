@@ -7,7 +7,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::{Connection, Error};
 
@@ -65,6 +65,10 @@ pub struct Stamp {
     pub size: u64,
     pub modified: Option<u32>,
 }
+
+/// Added to the name of the file [`Sftp::write_file`] writes before it takes
+/// the place of the original.
+const TEMP_SUFFIX: &str = ".trinect-tmp";
 
 /// `path` joined to `name` with `/`, as SFTP paths are on the wire.
 pub fn join(path: &str, name: &str) -> String {
@@ -251,9 +255,51 @@ impl Sftp {
         Ok(self.session.read(path).await?)
     }
 
-    /// Replaces the contents of `path`, keeping its permissions.
-    pub async fn write_file(&self, path: &str, contents: &[u8]) -> Result<(), Error> {
-        Ok(self.session.write(path, contents).await?)
+    /// Replaces the contents of `path`, keeping its permissions and owner.
+    /// The contents go to a temporary file beside it that takes its place
+    /// once complete, so a dropped link leaves the old file whole. Where
+    /// the server refuses that, as in a folder the user cannot write to or
+    /// for a file of another owner that a rename would give to the user,
+    /// the file is rewritten in place and `false` is returned.
+    pub async fn write_file(&self, path: &str, contents: &[u8]) -> Result<bool, Error> {
+        // A link keeps pointing at the file it pointed at, now with the new
+        // contents, instead of being replaced by a file.
+        let target = match self.session.symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_symlink() => self.canonicalize(path).await?,
+            _ => path.to_string(),
+        };
+        let temp = format!("{target}{TEMP_SUFFIX}");
+        let original = self.stat(&target).await?;
+        match self.write_beside(&temp, contents, original.as_ref()).await {
+            Ok(()) => {
+                self.replace(&temp, &target).await?;
+                Ok(true)
+            }
+            Err(error) if !error.is_retryable() => {
+                let _ = self.session.remove_file(temp.as_str()).await;
+                self.session.write(target.as_str(), contents).await?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes `contents` to `temp` with the owner and permissions of
+    /// `original`.
+    async fn write_beside(&self, temp: &str, contents: &[u8], original: Option<&Entry>) -> Result<(), Error> {
+        let mut file = self.open_write(temp, 0).await?;
+        file.write_all(contents).await?;
+        // Waits for the server to confirm every write.
+        file.shutdown().await?;
+        let Some(original) = original else { return Ok(()) };
+        // Before the mode: a change of owner may clear the setuid bits.
+        if let (Some(uid), Some(gid)) = (original.uid, original.gid) {
+            self.chown(temp, uid, gid).await?;
+        }
+        if let Some(mode) = original.mode {
+            self.chmod(temp, mode).await?;
+        }
+        Ok(())
     }
 }
 

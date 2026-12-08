@@ -58,6 +58,8 @@ enum Reply {
         remote: String,
         stamp: Stamp,
         local_modified: SystemTime,
+        /// Rewritten in place, as the server refused a temporary file beside it.
+        in_place: bool,
     },
     EditConflict(String),
     EditFailed(String, String),
@@ -549,7 +551,10 @@ impl SftpColumn {
                 self.error = edit::open_with_system(&edit.local).err();
                 self.edits.push(edit);
             }
-            Reply::EditSent { remote, stamp, local_modified } => {
+            Reply::EditSent { remote, stamp, local_modified, in_place } => {
+                if in_place {
+                    self.error = Some(t!("sftp-edit-in-place", remote = remote.as_str()));
+                }
                 if let Some(edit) = self.edits.iter_mut().find(|edit| edit.remote == remote) {
                     edit.remote_stamp = stamp;
                     edit.local_modified = Some(local_modified);
@@ -637,9 +642,9 @@ impl SftpColumn {
                         return Ok(Reply::EditConflict(remote));
                     }
                     let contents = std::fs::read(&local)?;
-                    sftp.write_file(&remote, &contents).await?;
+                    let in_place = !sftp.write_file(&remote, &contents).await?;
                     let stamp = sftp.stamp(&remote).await?.unwrap_or(Stamp { size: 0, modified: None });
-                    Ok(Reply::EditSent { remote, stamp, local_modified })
+                    Ok(Reply::EditSent { remote, stamp, local_modified, in_place })
                 }
             },
         );
