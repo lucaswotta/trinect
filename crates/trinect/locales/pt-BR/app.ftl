@@ -33,6 +33,8 @@ app-import-title = Importar catálogo TOML
 app-import = Importar
 app-export-title = Exportar catálogo
 app-export = Exportar
+app-export-replace = Substituir
+app-export-exists = Já existe um arquivo em { $path }. Clique em Substituir para gravar por cima ou mude o nome.
 app-catalog-file-hint = Arquivo TOML; senhas nunca entram nele.
 app-exported = { $count ->
     [1] 1 conexão exportada para { $path }

@@ -397,7 +397,9 @@ struct ConfirmCommand {
 /// Import or export of the catalog, with the file path being typed.
 enum FileDialog {
     Import(String),
-    Export(String),
+    /// The path typed, and the file found there once Export was clicked:
+    /// a second click on the same path replaces it.
+    Export(String, Option<PathBuf>),
 }
 
 /// The changed host key dialog, and the host being typed once "Remove the
@@ -1787,7 +1789,7 @@ impl Trinect {
                     t!("app-group-deleted", name = name)
                 });
             }
-            CatalogAction::Import => self.file_dialog = Some(FileDialog::Import(default_export_path())),
+            CatalogAction::Import => self.file_dialog = Some(FileDialog::Import(default_import_path())),
             CatalogAction::ImportFrom(source) => self.import = Some(import_view::ImportWizard::new(source)),
             CatalogAction::ImportSsh => {
                 self.ssh_import = Some(ssh_import_view::SshImport::open(&self.catalog));
@@ -1799,7 +1801,7 @@ impl Trinect {
                 };
                 self.bulk = Some(import_view::BulkForm::new(folder));
             }
-            CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path())),
+            CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path(), None)),
             CatalogAction::Settings => self.settings = Some(SettingsView::new(&self.prefs)),
             CatalogAction::GroupCredential(group) => {
                 self.group_credential =
@@ -2375,9 +2377,16 @@ impl Trinect {
 
     fn file_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.file_dialog else { return };
-        let (title, action, icon, path) = match dialog {
-            FileDialog::Import(path) => (t!("app-import-title"), t!("app-import"), Icon::Import, path),
-            FileDialog::Export(path) => (t!("app-export-title"), t!("app-export"), Icon::Export, path),
+        let (title, action, icon, path, existing) = match dialog {
+            FileDialog::Import(path) => (t!("app-import-title"), t!("app-import"), Icon::Import, path, None),
+            FileDialog::Export(path, existing) => {
+                // Editing the path drops a replacement asked for another file.
+                if existing.as_ref().is_some_and(|file| *file != catalog::expand_home(path)) {
+                    *existing = None;
+                }
+                let action = if existing.is_some() { t!("app-export-replace") } else { t!("app-export") };
+                (t!("app-export-title"), action, Icon::Export, path, existing.clone())
+            }
         };
         let mut done = None;
         let modal = components::dialog(ctx, egui::Id::unique("catalog-file"), style::DIALOG_M, |ui| {
@@ -2396,6 +2405,11 @@ impl Trinect {
                 }
                 enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 components::note(ui, &t!("app-catalog-file-hint"));
+                if let Some(file) = &existing {
+                    let warn = theme::current(ui.ctx()).warn.color32();
+                    let text = t!("app-export-exists", path = file.display().to_string());
+                    ui.label(egui::RichText::new(text).color(warn));
+                }
             });
             components::dialog_footer(
                 ui,
@@ -2414,19 +2428,29 @@ impl Trinect {
             done = Some(false);
         }
         let Some(confirmed) = done else { return };
+        if confirmed
+            && let Some(FileDialog::Export(path, existing)) = &mut self.file_dialog
+            && existing.is_none()
+        {
+            let file = catalog::expand_home(path);
+            if file.exists() {
+                *existing = Some(file);
+                return;
+            }
+        }
         let dialog = self.file_dialog.take().expect("dialog is open");
         if !confirmed {
             return;
         }
         let (kind, text) = match dialog {
-            FileDialog::Export(path) => match self.catalog.personal().save(Path::new(path.trim())) {
+            FileDialog::Export(path, _) => match self.catalog.personal().save(&catalog::expand_home(&path)) {
                 Ok(()) => (
                     NoticeKind::Ok,
                     t!("app-exported", count = self.catalog.personal().connections.len(), path = path.trim()),
                 ),
                 Err(error) => (NoticeKind::Error, t!("app-export-failed", error = error)),
             },
-            FileDialog::Import(path) => match self.import_catalog_file(ctx, path.trim()) {
+            FileDialog::Import(path) => match self.import_catalog_file(ctx, &path) {
                 Ok(text) => {
                     self.notify_undo(text);
                     return;
@@ -2440,7 +2464,8 @@ impl Trinect {
     /// Adds the connections of a catalog file as one step to undo; the
     /// text of the notice.
     fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
-        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let path = path.trim();
+        let text = std::fs::read_to_string(catalog::expand_home(path)).map_err(|error| error.to_string())?;
         let imported = Catalog::from_toml(&text)?;
         self.remember(ctx, Vec::new());
         let imported = self.catalog.import(imported);
@@ -3714,11 +3739,19 @@ fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
     click
 }
 
-fn default_export_path() -> String {
-    let dir = directories::UserDirs::new()
+fn home_folder() -> PathBuf {
+    directories::UserDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.join(EXPORT_FILE).display().to_string()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_import_path() -> String {
+    home_folder().join(EXPORT_FILE).display().to_string()
+}
+
+/// A name not taken yet, so exporting twice keeps both files.
+fn default_export_path() -> String {
+    catalog::free_path(&home_folder(), EXPORT_FILE).display().to_string()
 }
 
 /// Opens a host clicked in the terminal as a quick connection in a new

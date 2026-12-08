@@ -107,7 +107,7 @@ impl ImportWizard {
 
     fn read(&mut self, catalog: &Catalog) {
         self.error = None;
-        let expanded = expand_home(self.path.trim());
+        let expanded = catalog::expand_home(&self.path);
         let path = expanded.as_path();
         if self.source == Source::Csv && self.step == Step::Source {
             match import::read_csv(path) {
@@ -644,16 +644,6 @@ fn home_short(path: &Path) -> String {
             format!("~{}", shown.strip_prefix(&home.display().to_string()).unwrap_or_default())
         }
         _ => shown,
-    }
-}
-
-/// The path typed, with a leading `~` for the home folder.
-fn expand_home(path: &str) -> std::path::PathBuf {
-    match (path.strip_prefix('~'), std::env::home_dir()) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
-        }
-        _ => std::path::PathBuf::from(path),
     }
 }
 
