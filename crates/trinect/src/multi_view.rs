@@ -352,9 +352,9 @@ impl MultiWizard {
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
                 let job = match folder {
-                    Some(folder) => {
-                        multi_run::fetch(&config, prompt, command, folder).await.map(|job| Box::pin(job) as Job)
-                    }
+                    Some(folder) => multi_run::fetch(&config, prompt, command, folder)
+                        .await
+                        .map(|job| Box::pin(job) as Job),
                     None => multi_run::login(&config, prompt, command, sudo, output)
                         .await
                         .map(|job| Box::pin(job) as Job),
@@ -366,7 +366,11 @@ impl MultiWizard {
             order: self.order,
             stop_on_fail: self.stop_on_fail && self.order == Order::Serial,
             limit: multi_run::MAX_PARALLEL,
-            timeout: if self.fetch { multi_run::FETCH_TIMEOUT } else { Duration::from_secs(self.timeout_secs) },
+            timeout: if self.fetch {
+                multi_run::FETCH_TIMEOUT
+            } else {
+                Duration::from_secs(self.timeout_secs)
+            },
         };
         let repaint = ctx.clone();
         let runs = self.runs.clone();

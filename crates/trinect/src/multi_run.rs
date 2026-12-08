@@ -337,7 +337,8 @@ pub async fn fetch(
     remote: String,
     folder: PathBuf,
 ) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
-    let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    let link =
+        trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
     Ok(async move {
         let fetched = fetch_files(&link, &remote, &folder).await;
         link.close().await;
