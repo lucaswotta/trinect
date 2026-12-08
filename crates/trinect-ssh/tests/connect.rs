@@ -101,6 +101,37 @@ async fn host_key_is_asked_once_and_refused_when_it_changes() {
 }
 
 #[tokio::test]
+async fn host_key_trusted_by_the_system_ssh_is_not_asked() {
+    let dir = TempDir::new("system-known-hosts");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let port = start_server("host_a", ALL_METHODS).await;
+    let system = dir.0.join("system_known_hosts");
+    let config = Config {
+        password: Some(PASSWORD.into()),
+        system_known_hosts: Some(system.clone()),
+        ..config(port, &dir)
+    };
+    let line = |name: &str| {
+        let key = std::fs::read_to_string(fixture(&format!("{name}.pub"))).unwrap();
+        format!("[127.0.0.1]:{port} {key}")
+    };
+
+    // Another key for the host in the system file does not vouch for this one.
+    std::fs::write(&system, line("host_b")).unwrap();
+    let refused = Connection::open(&config, prompt(false, Arc::clone(&asked))).await.err().unwrap();
+    assert!(matches!(refused, Error::HostKeyRejected(_)), "{refused}");
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+    std::fs::write(&system, line("host_a")).unwrap();
+    Connection::open(&config, prompt(false, Arc::clone(&asked))).await.unwrap();
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    // Recorded in Trinect's own file, which then catches a change.
+    let recorded = std::fs::read_to_string(&config.known_hosts).unwrap();
+    assert!(recorded.contains(&format!("[127.0.0.1]:{port} ssh-ed25519 ")), "{recorded}");
+    assert_eq!(std::fs::read_to_string(&system).unwrap(), line("host_a"), "the system file is only read");
+}
+
+#[tokio::test]
 async fn link_reuses_and_replaces_the_connection() {
     let port = start_server("host_a", ALL_METHODS).await;
     let echo = start_echo().await;

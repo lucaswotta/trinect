@@ -124,6 +124,9 @@ pub struct Config {
     pub key_passphrase: Option<String>,
     pub use_agent: bool,
     pub known_hosts: PathBuf,
+    /// The system `ssh`'s `known_hosts`, read only: a key it already trusts
+    /// is accepted without asking.
+    pub system_known_hosts: Option<PathBuf>,
     /// Covers TCP connect, key exchange and authentication, but not the time
     /// the user takes to answer the host key question.
     pub connect_timeout: Duration,
@@ -136,7 +139,7 @@ pub struct Config {
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Config {
-    /// Port 22, agent on, Trinect's own `known_hosts`.
+    /// Port 22, agent on, Trinect's own `known_hosts` and the system's.
     pub fn new(host: impl Into<String>, user: impl Into<String>) -> Result<Self, Error> {
         Ok(Self {
             host: host.into(),
@@ -147,6 +150,7 @@ impl Config {
             key_passphrase: None,
             use_agent: true,
             known_hosts: known_hosts::default_path().ok_or(Error::NoKnownHostsPath)?,
+            system_known_hosts: known_hosts::system_path(),
             connect_timeout: CONNECT_TIMEOUT,
             jump: None,
         })
@@ -172,10 +176,20 @@ struct ClientHandler {
     host: String,
     port: u16,
     known_hosts: PathBuf,
+    system_known_hosts: Option<PathBuf>,
     prompt: HostKeyPrompt,
     remote_forwards: forward::RemoteMap,
     /// Set once the user is asked, which lifts the handshake timeout.
     asked: Arc<AtomicBool>,
+}
+
+impl ClientHandler {
+    /// A system file that cannot be read trusts nothing.
+    fn trusted_by_system(&self, key: &russh::keys::PublicKey) -> bool {
+        self.system_known_hosts.as_deref().is_some_and(|path| {
+            matches!(known_hosts::check(path, &self.host, self.port, key), Ok(HostKeyStatus::Known))
+        })
+    }
 }
 
 impl client::Handler for ClientHandler {
@@ -193,6 +207,13 @@ impl client::Handler for ClientHandler {
                 offered: known_hosts::fingerprint(key),
                 recorded,
             }),
+            // A key the system `ssh` was already told to trust needs no
+            // second question; it is recorded here so a later change is
+            // still caught.
+            HostKeyStatus::Unknown if self.trusted_by_system(key) => {
+                known_hosts::learn(&self.known_hosts, &self.host, self.port, key)?;
+                Ok(true)
+            }
             HostKeyStatus::Unknown => {
                 let question = UnknownHostKey {
                     protocol: "SSH",
@@ -287,6 +308,7 @@ impl Connection {
             host: config.host.clone(),
             port: config.port,
             known_hosts: config.known_hosts.clone(),
+            system_known_hosts: config.system_known_hosts.clone(),
             prompt,
             remote_forwards: remote_forwards.clone(),
             asked: Arc::clone(&asked),

@@ -242,6 +242,9 @@ pub fn config(port: u16, known_hosts: &TempDir) -> Config {
         port,
         use_agent: false,
         known_hosts: known_hosts.0.join("known_hosts"),
+        // Keys the developer's own `ssh` trusts must not answer the
+        // questions the tests count.
+        system_known_hosts: None,
         ..Config::new("127.0.0.1", USER).unwrap()
     }
 }
