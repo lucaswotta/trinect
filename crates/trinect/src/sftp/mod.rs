@@ -2628,7 +2628,7 @@ fn same_local(a: &Path, b: &Path) -> bool {
 /// shell; only the user's own processes can be read, others are skipped.
 fn shell_cwd_command(tag: &str) -> String {
     let wanted = shell_quote(&format!("{}={tag}", crate::terminal::SHELL_TAG));
-    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "#; // shell
+    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' 2>/dev/null < "$p/environ" | grep -qx "#; // shell
     let print = r#" && printf '%s %s\n' "${p#/proc/}" "$(readlink "$p/cwd")"; done"#; // shell
     format!("{each}{wanted}{print}")
 }
@@ -2919,6 +2919,9 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
+        // Processes of other users are skipped quietly: the server merges
+        // what the loop prints on stderr into the output of the command.
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
         assert_eq!(found.map(|(_, cwd)| std::path::PathBuf::from(cwd)), Some(dir.canonicalize().unwrap()));
     }
 
