@@ -21,7 +21,7 @@ jobs:
         target: [server_stream, handshake, ra2, vencrypt]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: taiki-e/install-action@v2
         with:
@@ -32,7 +32,7 @@ jobs:
       - run: mkdir -p fuzz/corpus/${{ matrix.target }} && cp crates/trinect-rfb/tests/fixtures/*.bin fuzz/corpus/${{ matrix.target }}/
       - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -max_len=65536
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
@@ -41,7 +41,7 @@ jobs:
     name: coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
