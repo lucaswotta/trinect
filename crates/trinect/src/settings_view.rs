@@ -60,6 +60,8 @@ pub struct SettingsView {
     confirm_restore: bool,
     /// "Copiar informações" was clicked while the pane is open.
     about_copied: bool,
+    /// Why the log folder did not open, under its button.
+    logs_error: Option<String>,
     /// The preferences before a restore, for the app to offer Undo.
     restored: Option<Preferences>,
     /// "Restore the default layout" asks in its own window.
@@ -1048,11 +1050,26 @@ impl SettingsView {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             components::section_title(ui, &t!("settings-diagnostics-title"));
+            let logs = crate::logging::dir();
+            components::fingerprint_box(ui, &logs.as_deref().map(home_relative).unwrap_or_default());
+            ui.add_space(6.0);
             components::note(ui, &t!("settings-diagnostics-note"));
             ui.add_space(style::SPACE_3);
-            let restore = components::danger(t!("settings-restore-button")).icon(Icon::Refresh);
-            if ui.add(restore).clicked() {
-                self.confirm_restore = true;
+            ui.horizontal_wrapped(|ui| {
+                let open = components::button(t!("settings-diagnostics-open")).icon(Icon::Folder);
+                if ui.add_enabled(logs.is_some(), open).clicked()
+                    && let Some(logs) = &logs
+                {
+                    self.logs_error = open_folder(logs).err();
+                }
+                let restore = components::danger(t!("settings-restore-button")).icon(Icon::Refresh);
+                if ui.add(restore).clicked() {
+                    self.confirm_restore = true;
+                }
+            });
+            if let Some(error) = &self.logs_error {
+                ui.add_space(style::SPACE_2);
+                components::field_error(ui, error);
             }
         });
     }

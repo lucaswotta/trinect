@@ -121,7 +121,8 @@ settings-pane-session = Session
 settings-pane-keyboard = Keyboard
 settings-pane-about = About
 settings-privacy-note = On its own, the app only reaches the network to test whether the catalog machines answer (it opens and closes a TCP connection) and does not look for updates. Beyond that, it opens the connections you ask for and syncs the team catalog when you tell it to. Passwords stay in the system vault, never in the catalog or the preferences.
-settings-diagnostics-note = The log goes to standard error; RUST_LOG=debug shows every step of the connections.
+settings-diagnostics-note = Each run writes its log to trinect.log in this folder; the five before it stay as trinect.1.log to trinect.5.log, and a crash leaves its message and backtrace there. RUST_LOG=debug shows every step of the connections.
+settings-diagnostics-open = Open the logs folder
 settings-about-description = Remote access client that brings VNC, SSH and SFTP to the same host in one window.
 settings-about-version = Version
 settings-about-license = License

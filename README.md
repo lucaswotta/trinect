@@ -132,6 +132,8 @@ Na coluna SFTP, o botão direito num item baixa, renomeia, muda permissões e do
 
 Em `~/.config/trinect` no Linux e em `%APPDATA%\trinect` no Windows. "Exportar catálogo…", no menu "…" do catálogo, grava o catálogo sem senhas em outro arquivo. Quem usava o ShellView, nome anterior do app, tem conexões, senhas e temas copiados na primeira abertura.
 
+O log fica em `~/.cache/trinect/logs` no Linux e em `%LOCALAPPDATA%\trinect\logs` no Windows: `trinect.log` é a execução atual e `trinect.1.log` a `trinect.5.log` são as cinco anteriores. Um travamento grava ali a mensagem e o backtrace. O nível padrão registra avisos; `RUST_LOG=debug trinect` registra cada passo das conexões. Configurações > Sobre > Diagnóstico abre a pasta.
+
 ## Estrutura
 
 | Crate | Conteúdo |
