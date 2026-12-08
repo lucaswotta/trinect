@@ -3046,7 +3046,7 @@ impl Trinect {
                 None => t!("session-info-auth-password"),
             };
             info.push((t!("session-info-auth"), auth));
-            let forwards: Vec<String> = connection.ssh.forwards.iter().map(ports::forward_text).collect();
+            let forwards: Vec<String> = connection.forwards().iter().map(ports::forward_text).collect();
             info.push((t!("session-info-forwards"), forwards.join("\n")));
             info.push((t!("session-info-jump"), connection.ssh.jump.clone()));
         }

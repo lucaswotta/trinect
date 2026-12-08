@@ -92,6 +92,10 @@ pub struct GroupCredential {
     /// As `SshSettings::jump`: a connection id, a typed address or empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jump: String,
+    /// Forwards of every connection in the group and its subgroups, inherit
+    /// or not, besides the connection's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +141,10 @@ pub struct Connection {
     /// by `Catalog::sync_inherited`, never saved.
     #[serde(skip)]
     pub inherited_vaults: Vec<String>,
+    /// The forwards of its groups, nearest first; kept by
+    /// `Catalog::sync_inherited`, never saved.
+    #[serde(skip)]
+    pub group_forwards: Vec<Forward>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -264,7 +272,21 @@ impl Connection {
             notes: String::new(),
             inherit: false,
             inherited_vaults: Vec::new(),
+            group_forwards: Vec::new(),
         }
+    }
+
+    /// Its own forwards, then those of its groups; a group's forward on a
+    /// port the connection already listens on gives way to its own.
+    pub fn forwards(&self) -> Vec<Forward> {
+        let mut forwards = self.ssh.forwards.clone();
+        for forward in &self.group_forwards {
+            if !forwards.iter().any(|taken| taken.remote == forward.remote && taken.listen == forward.listen)
+            {
+                forwards.push(forward.clone());
+            }
+        }
+        forwards
     }
 
     pub fn tunnels_vnc(&self) -> bool {
@@ -591,14 +613,16 @@ impl Catalog {
     pub fn sync_inherited(&mut self) {
         for connection in &mut self.connections {
             connection.inherited_vaults.clear();
-            if !connection.inherit {
-                continue;
-            }
             let found: Vec<&GroupCredential> =
                 group_credentials(&self.folder_credentials, &connection.folder)
                     .into_iter()
                     .map(|(_, found)| found)
                     .collect();
+            connection.group_forwards =
+                found.iter().flat_map(|credential| credential.forwards.iter().cloned()).collect();
+            if !connection.inherit {
+                continue;
+            }
             if let Some(nearest) = found.iter().find(|credential| credential.has_login()) {
                 nearest.apply(connection);
             }
@@ -1305,6 +1329,7 @@ mod tests {
             auth: CredentialAuth::Key,
             key_file: Some("~/.ssh/filial117".into()),
             jump: catalog.connections[0].id.clone(),
+            forwards: Vec::new(),
         };
         catalog.folder_credentials.insert("Filiais".into(), credential.clone());
         catalog.normalize();
@@ -1336,6 +1361,38 @@ mod tests {
         catalog.connections.clear();
         catalog.delete_folder("Empresa", "");
         assert!(catalog.folder_credentials.is_empty());
+    }
+
+    #[test]
+    fn group_forwards_reach_every_connection_of_the_group() {
+        let forward = |listen: u16, port: u16| Forward {
+            remote: false,
+            listen,
+            host: "127.0.0.1".into(),
+            port,
+            auto: true,
+            note: String::new(),
+        };
+        let mut catalog = Catalog {
+            connections: vec![
+                machine("Estação 301", "Filiais/Filial 117", &[]),
+                machine("Estação 302", "Matriz", &[]),
+            ],
+            ..Catalog::default()
+        };
+        catalog.connections[0].ssh.forwards = vec![forward(8080, 80)];
+        catalog.normalize();
+        let group = GroupCredential {
+            forwards: vec![forward(8080, 8000), forward(15432, 5432)],
+            ..Default::default()
+        };
+        catalog.set_group_credential("Filiais", Some(group));
+        // Without "inherit": the forwards are not a credential.
+        assert!(!catalog.connections[0].inherit);
+        assert_eq!(catalog.connections[0].forwards(), [forward(8080, 80), forward(15432, 5432)]);
+        assert!(catalog.connections[1].forwards().is_empty());
+        let text = catalog.to_toml();
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
     }
 
     #[test]

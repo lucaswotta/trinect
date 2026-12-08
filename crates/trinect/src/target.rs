@@ -188,7 +188,7 @@ impl Target {
             ssh,
             tunnel: connection.tunnels_vnc(),
             jump: if needs_ssh { jump } else { None },
-            forwards: if needs_ssh { connection.ssh.forwards.clone() } else { Vec::new() },
+            forwards: if needs_ssh { connection.forwards() } else { Vec::new() },
         };
         target.apply(prefs);
         Ok(target)
