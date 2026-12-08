@@ -380,6 +380,9 @@ enum TabClick {
     Duplicate(TabId),
     CloseOthers(TabId),
     SaveQuick(TabId),
+    /// Into a window of its own, or back into the tab bar.
+    Detach(TabId),
+    Attach(TabId),
 }
 
 /// The action of a notice of the status bar.
@@ -421,6 +424,21 @@ struct KeyChanged {
     forget: Option<String>,
 }
 
+/// A session in a window of its own: a viewport of this process, so its
+/// connections, transfers and terminal history stay as they are.
+struct SessionWindow {
+    tab: TabId,
+    /// No system shortcut capture: the platform grab belongs to the main
+    /// window, and the keys reach the remote screen through egui.
+    grab: Option<KeyboardGrab>,
+}
+
+impl SessionWindow {
+    fn viewport(&self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("session-window", self.tab))
+    }
+}
+
 struct Trinect {
     runtime: Runtime,
     /// The TCP test of each machine, on request.
@@ -429,6 +447,8 @@ struct Trinect {
     /// focus.
     deferred_input: Vec<egui::Event>,
     sessions: Tabs<Tab>,
+    /// Sessions moved to a window of their own, out of the tab bar.
+    windows: Vec<SessionWindow>,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
     shown: Option<Option<TabId>>,
@@ -568,6 +588,7 @@ impl Trinect {
             checker: port_check::Checker::default(),
             deferred_input: Vec::new(),
             sessions: Tabs::default(),
+            windows: Vec::new(),
             shown: None,
             ctrl: CtrlHold::default(),
             config_dir,
@@ -1228,7 +1249,8 @@ impl Trinect {
 
     fn wall_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool) {
         let ctx = ui.ctx().clone();
-        tab_bar_panel(ui, &self.sessions, self.wall_tab(), numbers, None, click);
+        let away = self.away();
+        tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, None, click);
         let others: Vec<_> = self
             .catalog
             .connections
@@ -3010,9 +3032,11 @@ impl Trinect {
         let ctx = ui.ctx().clone();
         let dialog_open = self.dialog_open();
         let wall_tab = self.wall_tab();
+        let away = self.away();
         let sessions = &self.sessions;
         let side = Some(!self.catalog_view.rail);
-        let tabs = |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, wall_tab.as_ref(), numbers, side);
+        let tabs =
+            |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, &away, wall_tab.as_ref(), numbers, side);
         let state = |id: &str| {
             sessions
                 .iter()
@@ -3142,7 +3166,16 @@ impl Trinect {
         }
     }
 
-    fn session_tab_ui(&mut self, ui: &mut egui::Ui, id: TabId, click: &mut Option<TabClick>, numbers: bool) {
+    /// One session under the tab bar, or alone in its own `window`, with
+    /// the way back to the main window in place of the bar.
+    fn session_tab_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: TabId,
+        click: &mut Option<TabClick>,
+        numbers: bool,
+        window: bool,
+    ) {
         let ctx = ui.ctx().clone();
         // Ctrl+B stays with a terminal or remote screen that holds the keys,
         // where it means something to the remote side (tmux, for one).
@@ -3150,10 +3183,12 @@ impl Trinect {
             && self.settings.is_none()
             && !self.grab.as_ref().is_some_and(KeyboardGrab::is_active);
         let keys = shortcuts::current(&ctx);
-        if keys_free && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Sidebar)) {
+        if !window && keys_free && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Sidebar)) {
             self.session_side = !self.session_side;
         }
-        if self.session_side {
+        if window {
+            window_bar_panel(ui, id, click);
+        } else if self.session_side {
             let (action, picked) = self.catalog_view.session_sidebar(ui, &self.catalog);
             if picked {
                 *click = Some(TabClick::Catalog);
@@ -3162,7 +3197,11 @@ impl Trinect {
                 self.catalog_action(&ctx, action);
             }
         }
-        tab_bar_panel(ui, &self.sessions, self.wall_tab(), numbers, Some(self.session_side), click);
+        if !window {
+            let away = self.away();
+            let side = Some(self.session_side);
+            tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, side, click);
+        }
         let meta = self.sessions.get(id).map(|tab| {
             let columns = match &tab.state {
                 TabState::Open(session) => Some(&session.columns),
@@ -3506,6 +3545,70 @@ impl Trinect {
                     self.editor = Some(ConnectionForm::new(connection, true, &self.catalog.connections));
                 }
             }
+            TabClick::Detach(id) => self.detach(id),
+            TabClick::Attach(id) => self.attach(id),
+        }
+    }
+
+    /// The tabs in windows of their own.
+    fn away(&self) -> Vec<TabId> {
+        self.windows.iter().map(|window| window.tab).collect()
+    }
+
+    fn detach(&mut self, id: TabId) {
+        if self.sessions.get(id).is_none() || self.away().contains(&id) {
+            return;
+        }
+        // Moving releases the keyboard, as switching tabs does.
+        if let Some(grab) = &mut self.grab {
+            grab.set_active(false);
+        }
+        if self.sessions.active() == Some(id) {
+            self.sessions.show_catalog();
+        }
+        self.windows.push(SessionWindow { tab: id, grab: Some(KeyboardGrab::unavailable()) });
+    }
+
+    /// Back into the tab bar of the main window, shown.
+    fn attach(&mut self, id: TabId) {
+        self.windows.retain(|window| window.tab != id);
+        if self.sessions.get(id).is_some() {
+            self.sessions.activate(id);
+            self.wall_shown = false;
+        }
+    }
+
+    /// A tab shown in the main window (Ctrl+number, a notice) that lives in
+    /// a window of its own brings that window to the front instead. Runs
+    /// before the main window draws, so no session is drawn in two windows.
+    fn raise_away_tab(&mut self, ctx: &egui::Context) {
+        let active = self.sessions.active();
+        if let Some(window) = self.windows.iter().find(|window| Some(window.tab) == active) {
+            ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::Focus);
+            self.sessions.show_catalog();
+        }
+    }
+
+    /// Each session in a window of its own, drawn as in the main window
+    /// without the tab bar. Closing the window brings the tab back, so no
+    /// session is left without a window.
+    fn session_windows_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
+        self.windows.retain(|window| self.sessions.get(window.tab).is_some());
+        for index in 0..self.windows.len() {
+            let (id, viewport) = (self.windows[index].tab, self.windows[index].viewport());
+            let name = self.sessions.get(id).map(|tab| tab.name.clone()).unwrap_or_default();
+            let builder = egui::ViewportBuilder::default()
+                .with_title(t!("session-window-title", name = name.as_str()))
+                .with_inner_size([1100.0, 720.0])
+                .with_min_inner_size([480.0, 320.0]);
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    *click = Some(TabClick::Attach(id));
+                }
+                std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
+                self.session_tab_ui(ui, id, click, false, true);
+                std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
+            });
         }
     }
 }
@@ -3556,6 +3659,7 @@ impl eframe::App for Trinect {
         self.grab.get_or_insert_with(|| KeyboardGrab::new(frame, &ctx));
         let numbers = self.tab_shortcuts(&ctx);
         self.help_keys(&ctx);
+        self.raise_away_tab(&ctx);
         self.follow_shown_tab(&ctx);
         self.host_key_ui(&ctx);
         self.key_changed_ui(&ctx);
@@ -3567,8 +3671,9 @@ impl eframe::App for Trinect {
         match self.sessions.active() {
             None if self.wall_shown && self.wall.is_some() => self.wall_ui(ui, &mut click, numbers),
             None => self.home_ui(ui, &mut click, numbers),
-            Some(id) => self.session_tab_ui(ui, id, &mut click, numbers),
+            Some(id) => self.session_tab_ui(ui, id, &mut click, numbers, false),
         }
+        self.session_windows_ui(&ctx, &mut click);
         self.dialogs_ui(&ctx);
         if let Some(click) = click {
             self.tab_click(&ctx, click);
@@ -3620,6 +3725,7 @@ fn tab_state(tab: &Tab) -> &'static str {
 fn tab_bar_panel(
     ui: &mut egui::Ui,
     sessions: &Tabs<Tab>,
+    away: &[TabId],
     wall: Option<WallTab>,
     numbers: bool,
     side: Option<bool>,
@@ -3629,7 +3735,27 @@ fn tab_bar_panel(
         .exact_size(style::TAB_BAR_HEIGHT)
         .resizable(false)
         .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
-        .show(ui, |ui| *click = tab_bar(ui, sessions, wall.as_ref(), numbers, side));
+        .show(ui, |ui| *click = tab_bar(ui, sessions, away, wall.as_ref(), numbers, side));
+}
+
+/// The bar of a session window: its way back to the main window.
+fn window_bar_panel(ui: &mut egui::Ui, id: TabId, click: &mut Option<TabClick>) {
+    egui::Panel::top(egui::Id::unique(("window-bar", id)))
+        .exact_size(style::TAB_BAR_HEIGHT)
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::current(ui.ctx()).panel.color32())
+                .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let back = components::button(t!("tab-menu-back")).icon(Icon::Home);
+                if ui.add(back).on_hover_text(t!("tab-menu-back-hint")).clicked() {
+                    *click = Some(TabClick::Attach(id));
+                }
+            });
+        });
 }
 
 struct WallTab {
@@ -3646,6 +3772,7 @@ struct WallTab {
 fn tab_bar(
     ui: &mut egui::Ui,
     sessions: &Tabs<Tab>,
+    away: &[TabId],
     wall: Option<&WallTab>,
     numbers: bool,
     side: Option<bool>,
@@ -3705,6 +3832,9 @@ fn tab_bar(
             }
             let close = t!("tabs-close");
             for (index, (id, tab)) in sessions.iter().enumerate() {
+                if away.contains(&id) {
+                    continue;
+                }
                 let state = tab_state(tab);
                 let mark = match state {
                     "connected" => components::TabMark::Dot(theme.ok.color32()),
@@ -3762,6 +3892,9 @@ fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
     }
     if quick && open && menu::item(ui, &t!("tab-menu-save"), menu::Item::new(Icon::Star)).clicked() {
         click = Some(TabClick::SaveQuick(id));
+    }
+    if menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked() {
+        click = Some(TabClick::Detach(id));
     }
     menu::separator(ui);
     if menu::item(ui, &t!("tabs-close"), menu::Item::new(Icon::X)).clicked() {
@@ -6143,6 +6276,42 @@ mod tests {
             ssh_failed: None,
             summary: None,
         }
+    }
+
+    #[test]
+    fn a_session_in_its_own_window_leaves_the_tab_bar_and_comes_back() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, false, true);
+        let other = open_session_tab(&mut app, false, true);
+        app.sessions.activate(tab);
+        app.tab_click(&ctx, TabClick::Detach(tab));
+        app.tab_click(&ctx, TabClick::Detach(tab));
+        assert_eq!(app.away(), [tab], "one window per session");
+        assert_eq!(app.sessions.active(), None, "the main window shows the catalog");
+
+        // Ctrl+number on it brings its window up before the main window
+        // draws, instead of drawing it twice.
+        app.sessions.activate(tab);
+        app.raise_away_tab(&ctx);
+        assert_eq!(app.sessions.active(), None);
+        let mut click = None;
+        let mut frame =
+            ctx.run_ui(egui::RawInput::default(), |ui| app.session_windows_ui(ui.ctx(), &mut click));
+        frame.textures_delta.clear();
+        assert!(app.grab.is_none(), "the main window's grab is put back");
+
+        app.tab_click(&ctx, TabClick::Attach(tab));
+        assert!(app.away().is_empty());
+        assert_eq!(app.sessions.active(), Some(tab));
+
+        // A session closed in its window takes the window with it.
+        app.tab_click(&ctx, TabClick::Detach(other));
+        app.close_tab(other);
+        let mut frame =
+            ctx.run_ui(egui::RawInput::default(), |ui| app.session_windows_ui(ui.ctx(), &mut click));
+        frame.textures_delta.clear();
+        assert!(app.away().is_empty());
     }
 
     #[test]

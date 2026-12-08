@@ -28,7 +28,8 @@ impl KeyboardGrab {
         Self { platform, active: false }
     }
 
-    #[cfg(test)]
+    /// No platform capture, as for a window the platform grab does not
+    /// belong to.
     pub fn unavailable() -> Self {
         Self { platform: None, active: false }
     }
