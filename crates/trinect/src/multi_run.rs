@@ -1,19 +1,28 @@
-//! Run one command on several machines: the danger check of the review and
-//! the result of each machine. Nothing is sent before the review.
+//! Run one command on several machines, or download the same file from
+//! each: the danger check of the review and the result of each machine.
+//! Nothing is sent before the review.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use trinect_ssh::ExecOutput;
+
+use crate::i18n::t;
 
 /// Machines that run at once in parallel; the others wait in line.
 pub const MAX_PARALLEL: usize = 8;
 /// A command that has not ended this long after the login fails, unless
 /// the review sets another time.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
+/// The files of one machine that have not arrived this long after the
+/// login fail: a day of logs over a slow link takes longer than a command.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Words that stop a service, erase data or restart the machine.
 const DANGER: &[&str] = &["sudo", "rm", "reboot", "shutdown", "halt", "poweroff", "dd"];
@@ -320,6 +329,94 @@ pub async fn login(
     })
 }
 
+/// Logs in to one machine and gives the download of the files `remote`
+/// names there into `folder`, which closes the connection when it ends.
+pub async fn fetch(
+    config: &trinect_ssh::Config,
+    prompt: trinect_ssh::HostKeyPrompt,
+    remote: String,
+    folder: PathBuf,
+) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
+    let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    Ok(async move {
+        let fetched = fetch_files(&link, &remote, &folder).await;
+        link.close().await;
+        // The login worked: a missing file or a full disk is a failure of
+        // this machine, told in its output.
+        let (code, lines) = match fetched {
+            Ok(lines) => (0, lines),
+            Err(reason) => (1, vec![reason]),
+        };
+        Ok(trinect_ssh::Exec { code: Some(code), output: lines.join("\n").into_bytes(), cut: 0 })
+    })
+}
+
+/// The command that lists the regular files `remote` names, one a line.
+/// The server's shell expands it, so `$(date +%F)` or a `*` reach the log
+/// of the day.
+fn list_command(remote: &str) -> String {
+    format!("for f in {remote}; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; true") // shell
+}
+
+/// The local folder of one machine: `<group>/<name>` in `base`, each part
+/// made safe for this disk.
+pub fn machine_folder(base: &Path, group: &str, name: &str) -> PathBuf {
+    let safe = |part: &str| crate::sftp::safe_local_name(part).unwrap_or_else(|| "_".into());
+    let mut folder = base.to_path_buf();
+    folder.extend(group.split(crate::catalog::FOLDER_SEPARATOR).filter(|part| !part.is_empty()).map(safe));
+    folder.push(safe(name));
+    folder
+}
+
+/// Copies each file and gives a line with its SHA-256, path and size.
+async fn fetch_files(
+    link: &trinect_ssh::Connection,
+    remote: &str,
+    folder: &Path,
+) -> Result<Vec<String>, String> {
+    let listed = link.exec(&list_command(remote), None).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    let paths: Vec<String> =
+        String::from_utf8_lossy(&listed.output).lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    if paths.is_empty() {
+        return Err(t!("multi-fetch-none", path = remote));
+    }
+    let sftp = link.sftp().await.map_err(|e| crate::failure::ssh_error(&e))?;
+    tokio::fs::create_dir_all(folder).await.map_err(|e| e.to_string())?;
+    let mut lines = Vec::new();
+    for path in paths {
+        let name =
+            crate::sftp::safe_local_name(trinect_ssh::sftp::file_name(&path)).unwrap_or_else(|| "_".into());
+        // An earlier download of the same day is kept, not replaced.
+        let local = crate::sftp::unique_local(folder, &name, &[]);
+        match copy_hashed(&sftp, &path, &local).await {
+            Ok((size, sum)) => lines.push(format!("{sum}  {}  ({size} B)", local.display())),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&local).await;
+                return Err(format!("{path}: {error}"));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+async fn copy_hashed(sftp: &trinect_ssh::Sftp, remote: &str, local: &Path) -> Result<(u64, String), String> {
+    let mut reader = sftp.open_read(remote, 0).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    let mut writer = tokio::fs::File::create(local).await.map_err(|e| e.to_string())?;
+    let (mut hasher, mut size, mut buffer) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
+    loop {
+        let read = reader.read(&mut buffer).await.map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read]).await.map_err(|e| e.to_string())?;
+        size += read as u64;
+    }
+    writer.flush().await.map_err(|e| e.to_string())?;
+    writer.sync_all().await.map_err(|e| e.to_string())?;
+    Ok((size, hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()))
+}
+
 fn lock(runs: &Runs) -> std::sync::MutexGuard<'_, Vec<MachineRun>> {
     runs.lock().expect("runs lock poisoned")
 }
@@ -340,6 +437,38 @@ pub fn seconds(elapsed: Duration, comma: bool) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn each_machine_downloads_to_its_group_and_name() {
+        let base = Path::new("baixados");
+        let expected: PathBuf = ["baixados", "Filiais", "Filial 117", "Estação 301"].iter().collect();
+        assert_eq!(machine_folder(base, "Filiais/Filial 117", "Estação 301"), expected);
+        assert_eq!(machine_folder(base, "", "PDV 2"), base.join("PDV 2"));
+        // A name never leaves the folder of its group.
+        assert_eq!(machine_folder(base, "", "../etc"), base.join(".._etc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_of_the_server_expands_the_path_of_the_files() {
+        let dir = std::env::temp_dir().join(format!("trinect-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["a.log", "b.log", "c.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let list = |remote: String| {
+            let output =
+                std::process::Command::new("sh").arg("-c").arg(list_command(&remote)).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let dir_text = dir.display().to_string();
+        assert_eq!(list(format!("{dir_text}/*.log")), format!("{dir_text}/a.log\n{dir_text}/b.log\n"));
+        assert_eq!(list(format!("{dir_text}/$(printf c).txt")), format!("{dir_text}/c.txt\n"));
+        // Folders and paths that match nothing are left out.
+        assert_eq!(list(format!("{dir_text}/sub {dir_text}/*.gz")), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn words(command: &str) -> Vec<String> {
         danger_words(command)

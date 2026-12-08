@@ -20,7 +20,7 @@ sftp-upload-to = Enviar arquivos para { $dir }
 sftp-more = Nova pasta, arquivos ocultos e seguir o terminal
 sftp-hidden-hint = Mostrar arquivos ocultos
 sftp-follow-hint = Seguir a pasta do terminal
-sftp-follow-unavailable = O shell do servidor não informa a pasta (OSC 7). No bash, acrescente ao ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
+sftp-follow-unavailable = O shell do servidor não informa a pasta (OSC 7) e não foi achado em /proc (servidor sem Linux ou sem AcceptEnv LC_*). No bash, acrescente ao ~/.bashrc: PROMPT_COMMAND='printf "\e]7;file://%s%s\e\\\\" "$HOSTNAME" "$PWD"'
 sftp-go-terminal-dir = Ir para a pasta do terminal
 sftp-go-terminal-dir-hint = Lê a pasta do shell do terminal em /proc do servidor (Linux), para um shell que não informa OSC 7.
 sftp-terminal-dir-unknown = A pasta do terminal não foi encontrada: o servidor não é Linux ou não aceitou a variável LC_TRINECT_TAB.
@@ -40,6 +40,9 @@ sftp-follow-no-terminal = Esta sessão não tem terminal SSH para acompanhar o l
 sftp-to-dir = Para { $dir }
 sftp-menu-upload-here = Enviar arquivos para esta pasta…
 sftp-menu-new-folder = Nova pasta…
+sftp-menu-start-here = Abrir esta pasta ao conectar
+sftp-menu-start-here-group = Abrir esta pasta ao conectar em { $group }
+sftp-start-saved = As próximas sessões abrem o SFTP em { $dir }, na ordem atual.
 sftp-menu-rename = Renomear
 sftp-menu-permissions = Permissões e dono…
 sftp-menu-copy-path = Copiar caminho
@@ -48,10 +51,11 @@ sftp-drop-to-upload = Solte para enviar para
     { $dir }
 sftp-transfers = Transferências
 sftp-clear = Limpar
-sftp-clear-hint = Tirar da lista as que terminaram
+sftp-clear-hint = Tirar da lista as que terminaram e apagar o .part das que pararam
 sftp-open-folder = Abrir pasta
 sftp-open-folder-hint = Abrir a pasta no gerenciador de arquivos
 sftp-transfers-empty = Arraste arquivos do computador para a árvore, ou use Baixar no menu de um item.
+sftp-transfers-empty-wayland = Numa sessão Wayland, arquivos soltos do gerenciador não chegam à janela: use Enviar arquivos no menu de uma pasta, ou abra o Trinect com WAYLAND_DISPLAY vazio para usar o XWayland. Para baixar, use Baixar no menu de um item.
 sftp-retry = Repetir
 sftp-cancel-job = Cancelar
 sftp-job-waiting = na fila
@@ -123,6 +127,9 @@ sftp-create = Criar
 sftp-rename-apply = Renomear
 sftp-busy-download = download de { $name }
 sftp-busy-upload = envio de { $name }
+sftp-busy-part-local = { $path } incompleto, que fica no computador
+sftp-busy-part-remote = { $path } incompleto, que fica no servidor
+sftp-busy-edit = edição de { $name } no editor local; o que não foi enviado fica em { $dir }
 sftp-selected = { $count ->
     [one] 1 selecionado
    *[other] { $count } selecionados
@@ -136,7 +143,7 @@ sftp-path-failed = { $path } não abriu: { $error }
 sftp-path-missing = { $path } não existe no servidor
 sftp-go-home = Ir para a pasta inicial
 sftp-edit-too-large = { $name } tem { $size }; o editor local abre até { $limit }. Baixe o arquivo para abrir.
-sftp-job-remove = Tirar da lista
+sftp-job-remove = Tirar da lista (apaga o .part de uma transferência parada)
 sftp-job-rate = { $progress } · { $speed }/s · faltam { $left }
 sftp-error-missing = não existe no servidor
 sftp-error-denied = sem permissão

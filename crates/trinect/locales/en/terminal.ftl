@@ -119,6 +119,21 @@ multi-stop-question = { $count ->
 multi-keep-running = Keep running
 multi-stop = Stop
 multi-no-ssh-login = The connection has no SSH login.
+multi-kind = What to do
+multi-kind-command = Run a command
+multi-kind-fetch = Download a file
+multi-fetch-note = The path goes through the shell of each machine: $(date +%F) or * reach the log of the day. Every file found is downloaded.
+multi-fetch-placeholder = E.g.: /var/log/pdv/$(date +%Y%m%d).log
+multi-fetch-to = Download to
+multi-fetch-pick = Pick folder…
+multi-fetch-layout = Each machine writes to <group>/<name>/ in the folder, with the SHA-256 of each file in the result; a file already there stays, and the new one gets a number.
+multi-fetch-run = { $count ->
+    [one] Download from 1 machine
+   *[other] Download from { $count } machines
+}
+multi-fetch-none = No file at { $path }.
+multi-review-fetch = Will download{" "}
+multi-review-fetch-to = To { $folder }, in a <group>/<name> folder per machine.
 terminal-commands = Commands
 terminal-commands-hint = Saved commands
 terminal-commands-all = All connections

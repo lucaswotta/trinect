@@ -7,9 +7,18 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 ### Adicionado
 
 - VNC: autenticação Apple Remote Desktop (tipo 30), com que o Compartilhamento de Tela do macOS recebe usuário e senha da conta.
+- SFTP: a árvore segue o `cd` de um shell sem OSC 7 (o bash do Debian e do Ubuntu) pela pasta do shell em `/proc` do servidor.
+- SFTP: datas no fuso local, com a hora UTC na dica da linha.
+- Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
+- SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
 
 ### Corrigido
 
+- SFTP: tirar da lista uma transferência que falhou ou foi cancelada apaga o `.part` que ela deixou, local ou no servidor; fechar a sessão avisa dos que ficam.
+- SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado.
+- SFTP: ampliar a coluna mantém a rolagem da árvore.
+- SFTP: o menu de um arquivo mostra o nome com a grafia original, sem maiúsculas.
+- SFTP: numa sessão Wayland, a fila vazia deixa de sugerir arrastar arquivos, que não chegam à janela, e explica como enviar.
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
 
 ### Planejado

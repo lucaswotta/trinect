@@ -454,3 +454,55 @@ async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
 
     std::fs::remove_dir_all(&work).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_failed_job_deletes_its_part() {
+    let dir = TempDir::new("fake-discard");
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-discard");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let disk = Disk::new(&[("/srv/app.log", b"conteudo", 0o644)]);
+    let port = start(&disk).await;
+    let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
+    let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
+
+    // A folder where the file goes: the copy is whole, the rename fails.
+    std::fs::create_dir_all(work.join("app.log")).unwrap();
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: "/srv/app.log".into(),
+    });
+    assert!(matches!(wait_done(&transfers, id).await.state, JobState::Failed(_)));
+    let part = work.join("app.log.part");
+    assert!(part.exists());
+
+    // The local file grows during the upload, which fails with its part
+    // left on the server, as in a web root.
+    let local = work.join("envio.log");
+    std::fs::write(&local, "linha 1\n").unwrap();
+    let grown = local.clone();
+    disk.lock().unwrap().on_open = Some((
+        "/srv/envio.log.part".into(),
+        Box::new(move |_: &mut Disk| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&grown).unwrap();
+            file.write_all(b"linha 2\n").unwrap();
+        }),
+    ));
+    let upload =
+        transfers.push(Request { direction: Direction::Upload, local, remote: "/srv/envio.log".into() });
+    assert!(matches!(wait_done(&transfers, upload).await.state, JobState::Failed(_)));
+    assert!(disk.lock().unwrap().files.contains_key("/srv/envio.log.part"));
+
+    transfers.remove(id);
+    transfers.clear_finished();
+    assert!(transfers.jobs().is_empty());
+    let started = Instant::now();
+    while part.exists() || disk.lock().unwrap().files.contains_key("/srv/envio.log.part") {
+        assert!(started.elapsed() < Duration::from_secs(10), "the parts stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}

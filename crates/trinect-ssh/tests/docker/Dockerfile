@@ -6,7 +6,7 @@ RUN apk add --no-cache openssh-server x11vnc xvfb xterm bash vim htop less ncurs
     && ssh-keygen -A \
     && adduser -D -s /bin/bash ops \
     && echo 'ops:secret' | chpasswd \
-    && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nAllowTcpForwarding yes\n' \
+    && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nAllowTcpForwarding yes\nAcceptEnv LANG LC_*\n' \
        > /etc/ssh/sshd_config.d/trinect.conf
 COPY --chown=ops:ops --chmod=600 authorized_keys /home/ops/.ssh/authorized_keys
 RUN chmod 700 /home/ops/.ssh && chown ops:ops /home/ops/.ssh

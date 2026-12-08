@@ -17,9 +17,10 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 # so SFTP shares the session's connection, and it pipelines reads and
 # writes, which a 1 GB transfer needs.
 russh-sftp = "4.0"
+# Already in the build through russh; the transfer queue logs the parts it
+# could not delete. The tests record what russh logs, to look for secrets.
+log = "0.4"
 
 [dev-dependencies]
-# Records what russh logs, to look for secrets in it.
-log = "0.4"
 trinect-rfb.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
