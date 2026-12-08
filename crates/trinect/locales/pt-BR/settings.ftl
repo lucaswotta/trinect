@@ -40,6 +40,9 @@ settings-server-default = a do servidor
 settings-compression-hint = 0 rápida, 9 menor
 settings-auto-reconnect = Reconexão automática
 settings-auto-reconnect-hint = tentar de novo a tela VNC quando a rede cair
+settings-open-many = Abrir todas
+settings-open-many-unit = conexões sem perguntar
+settings-open-many-hint = Acima disso, "Abrir todas" pede confirmação com a contagem. 0 nunca pergunta. As sessões abrem em lotes de { $batch }.
 
 settings-thumbnail-quality = Telas do mural
 settings-thumbnail-params = JPEG { $jpeg }, compressão { $compression }, até { $width } px de largura

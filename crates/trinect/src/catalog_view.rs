@@ -48,6 +48,8 @@ pub enum CatalogAction {
     DeleteFolder(String, String),
     Favorite(Vec<String>, bool),
     GroupColor(String, Option<[u8; 3]>),
+    /// "Abrir em Só ver" of this group, on or off.
+    GroupViewOnly(String, bool),
     /// "Credenciais padrão do grupo…" of this group.
     GroupCredential(String),
     /// "Usar credenciais do grupo" of the picked connections.
@@ -210,6 +212,9 @@ pub struct CatalogView {
     pub home: Home,
     /// The port check of this frame, set by the app before `show`.
     pub checks: CheckView,
+    /// Opening more connections at once asks first, from the preferences;
+    /// 0 never asks.
+    pub open_many_ask_above: usize,
     pub state_filter: StateFilter,
     /// Where each tile was drawn last frame, in the order the keys walk.
     tile_rects: Vec<(String, Rect)>,
@@ -1249,6 +1254,7 @@ impl CatalogView {
         if ui.add(menu_item(t!("group-credential-menu")).icon(Icon::Key)).clicked() {
             *action = Some(CatalogAction::GroupCredential(folder.to_string()));
         }
+        view_only_item(ui, catalog, folder, action);
         menu_separator(ui);
         if ui.add(menu_item(t!("catalog-new-subfolder")).icon(Icon::Plus)).clicked() {
             self.tree_closed.remove(folder);
@@ -2664,6 +2670,7 @@ fn team_group_menu(
         let ids = inside.iter().filter(|c| c.services.vnc).map(|c| c.id.clone()).collect();
         *action = Some(CatalogAction::Wall(ids));
     }
+    view_only_item(ui, catalog, folder, action);
     menu_separator(ui);
     let sync = menu_item(t!("team-sync-now", team = team.name.as_str())).icon(Icon::Refresh);
     if ui.add(sync).clicked() {
@@ -2677,6 +2684,23 @@ fn team_group_menu(
     egui::Frame::NONE.inner_margin(egui::Margin { left: 30, right: 8, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.label(egui::RichText::new(text).size(style::TEXT_CAPTION).weak()).on_hover_text(hint)
     });
+}
+
+/// "Abrir em Só ver" of a group. Marked on a parent group, it shows marked
+/// and fixed here, as the subgroups take it. On a team group it stays in
+/// this catalog alone: it protects this person's sessions, not the team's.
+fn view_only_item(ui: &mut egui::Ui, catalog: &Catalog, folder: &str, action: &mut Option<CatalogAction>) {
+    let own = catalog.view_only_folders.contains(folder);
+    let from_parent = !own && catalog.folder_view_only(folder);
+    let on = own || from_parent;
+    let item = menu_item(t!("catalog-group-view-only")).icon(if on { Icon::Check } else { Icon::Square });
+    let response = ui.add_enabled(!from_parent, item);
+    if response.clicked() {
+        *action = Some(CatalogAction::GroupViewOnly(folder.to_string(), !own));
+    }
+    if from_parent {
+        menu_hint(ui, &t!("catalog-group-view-only-parent"));
+    }
 }
 
 /// `batchMoveMenu`: the user's groups with their colors and, after a line,

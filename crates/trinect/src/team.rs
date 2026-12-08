@@ -228,6 +228,7 @@ pub fn merge(base: &Catalog, local: &Catalog, remote: &Catalog, mode: Mode) -> M
         folders: folders.into_iter().collect(),
         folder_colors,
         folder_credentials: Default::default(),
+        view_only_folders: Default::default(),
         connections,
         commands: remote.commands.clone(),
         teams: Vec::new(),
