@@ -1,0 +1,68 @@
+name: OpenSSH
+
+# The ignored tests: they talk to OpenSSH in Docker and to the Secret
+# Service, so a russh or russh-sftp update that breaks interoperability
+# fails here and not in use. Called by ci.yml and release.yml; the
+# containers are the ones each test file describes in its header.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  openssh:
+    name: ignored tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the tests
+        run: cargo test --workspace --locked --no-run
+      - name: Start the containers
+        run: |
+          docker build -t trinect-sshd crates/trinect-ssh/tests/docker
+          # tests/openssh.rs and tests/sftp.rs
+          docker run -d --name trinect-sshd -p 127.0.0.1:2222:22 trinect-sshd
+          # tests/jump.rs and port_check.rs: the target only on the internal network.
+          docker network create --internal trinect-f3
+          docker run -d --name trinect-f3-target --network trinect-f3 trinect-sshd
+          docker run -d --name trinect-f3-jump -p 127.0.0.1:2223:22 trinect-sshd
+          docker network connect trinect-f3 trinect-f3-jump
+          # multi_run.rs: three machines, the third down.
+          for n in 4 5 6; do docker run -d --name sv-multi-$n -p 127.0.0.1:222$n:22 trinect-sshd; done
+          docker stop sv-multi-6
+          # sshd starts after Xvfb and x11vnc in each container.
+          for port in 2222 2223 2224 2225; do
+            timeout 60 sh -c "until ssh-keyscan -T 2 -p $port 127.0.0.1 > /dev/null 2>&1; do sleep 1; done"
+          done
+      - name: trinect-ssh
+        env:
+          # A smaller file keeps the pause in the middle of the transfer.
+          TRINECT_SFTP_MB: 128
+        # One at a time: the SFTP drop test pauses the container the other
+        # SFTP tests use.
+        run: cargo test -p trinect-ssh --locked -- --ignored --test-threads=1
+      - name: trinect, through the containers
+        run: cargo test -p trinect --locked -- --ignored three_machines_one_down probe_goes_through_the_jump
+      - name: trinect, Secret Service
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring
+          # A keyring of its own, in a D-Bus session of its own.
+          export XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+          mkdir -p "$XDG_DATA_HOME"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- sh -c '
+            echo -n ci | gnome-keyring-daemon --unlock --components=secrets > /dev/null
+            cargo test -p trinect --locked -- --ignored vault'
+      - name: Container logs
+        if: failure()
+        run: for name in trinect-sshd trinect-f3-target trinect-f3-jump sv-multi-4 sv-multi-5; do docker logs "$name"; done
