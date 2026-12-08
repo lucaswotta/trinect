@@ -90,6 +90,11 @@ impl Tight {
                     palette.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 0xff]).collect();
                 let row_bytes = if colors == 2 { width.div_ceil(8) } else { width };
                 let data = self.read_data(reader, stream, row_bytes * height).await?;
+                // An empty rectangle carries no rows, and `chunks_exact(0)`
+                // panics.
+                if row_bytes == 0 {
+                    return Ok(Vec::new());
+                }
                 let mut rgba = Vec::with_capacity(width * height * 4);
                 for row in data.chunks_exact(row_bytes) {
                     for x in 0..width {
@@ -124,7 +129,7 @@ impl Tight {
         let length = compact_length(reader).await?;
         let mut compressed = vec![0u8; length];
         reader.read_exact(&mut compressed).await?;
-        inflate(&mut self.streams[stream], &compressed, &mut self.inflated)?;
+        inflate(&mut self.streams[stream], &compressed, &mut self.inflated, expected)?;
         if self.inflated.len() != expected {
             return Err(Error::Protocol(format!(
                 "Tight data inflated to {} bytes, expected {expected}",
@@ -159,6 +164,9 @@ fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
 fn undo_gradient(data: &[u8], width: usize) -> Vec<u8> {
     let row_bytes = width * 3;
     let mut out = vec![0u8; data.len()];
+    if row_bytes == 0 {
+        return out;
+    }
     for (y, row) in data.chunks_exact(row_bytes).enumerate() {
         for x in 0..width {
             for c in 0..3 {
@@ -175,7 +183,12 @@ fn undo_gradient(data: &[u8], width: usize) -> Vec<u8> {
 }
 
 fn decode_jpeg(jpeg: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Error> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    // The decoder allocates by the JPEG header; capping it at the rectangle
+    // stops a 16384x16384 header from costing 1 GiB before the size check.
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(width)
+        .set_max_height(height);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     let rgba = decoder.decode().map_err(|error| Error::Protocol(format!("Tight JPEG: {error:?}")))?;
     let info = decoder.info().ok_or_else(|| Error::Protocol("Tight JPEG without header".into()))?;
@@ -212,6 +225,16 @@ mod tests {
         let a = [1, 2, 3, 0xff];
         let b = [4, 5, 6, 0xff];
         assert_eq!(rgba, [a, b, b, a].concat());
+    }
+
+    #[test]
+    fn jpeg_larger_than_the_rectangle_is_refused_from_its_header() {
+        // SOI, then a baseline SOF0 of 16384x16384 with one component.
+        let jpeg = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x40, 0, 0x40, 0, 1, 1, 0x11, 0];
+        let Err(Error::Protocol(reason)) = decode_jpeg(&jpeg, 16, 16) else {
+            panic!("oversized JPEG accepted");
+        };
+        assert!(reason.contains("limit"), "{reason}");
     }
 
     #[test]

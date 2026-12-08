@@ -1202,7 +1202,7 @@ impl Trinect {
         let (Some(id), TabState::Open(session)) = (connection, state) else { return };
         let Some((vnc, _)) = &session.vnc else { return };
         let snapshot = {
-            let fb = vnc.framebuffer.lock().expect("framebuffer lock poisoned");
+            let fb = vnc.framebuffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
             snapshot::Snapshot::from_framebuffer(fb.rgba(), width, height, snapshot::now())
         };

@@ -19,6 +19,7 @@ const TLS_NONE: u32 = 257;
 const TLS_VNC: u32 = 258;
 const TLS_PLAIN: u32 = 259;
 const X509_VNC: u32 = 261;
+const X509_PLAIN: u32 = 262;
 
 fn acceptor() -> TlsAcceptor {
     let certs = CertificateDer::pem_slice_iter(SERVER_CERT).collect::<Result<Vec<_>, _>>().unwrap();
@@ -76,7 +77,7 @@ async fn serve(mut server: DuplexStream, subtypes: Vec<u32>) -> (u32, Vec<u8>) {
             tls.flush().await.unwrap();
             read_n(&mut tls, 16).await
         }
-        TLS_PLAIN => {
+        TLS_PLAIN | X509_PLAIN => {
             let lengths = read_n(&mut tls, 8).await;
             let user = u32::from_be_bytes(lengths[..4].try_into().unwrap()) as usize;
             let password = u32::from_be_bytes(lengths[4..].try_into().unwrap()) as usize;
@@ -88,10 +89,14 @@ async fn serve(mut server: DuplexStream, subtypes: Vec<u32>) -> (u32, Vec<u8>) {
     (chosen, inner)
 }
 
-async fn run(subtypes: Vec<u32>, config: Config) -> (Result<String, Error>, u32, Vec<u8>) {
+/// Connects and returns the security type and whether the session counts
+/// as encrypted, the subtype the server saw chosen and the inner
+/// authentication bytes.
+async fn run(subtypes: Vec<u32>, config: Config) -> (Result<(String, bool), Error>, u32, Vec<u8>) {
     let (client_io, server_io) = duplex(1 << 16);
     let server = tokio::spawn(serve(server_io, subtypes));
-    let result = connect(client_io, config, |_| {}).await.map(|session| session.security.clone());
+    let result =
+        connect(client_io, config, |_| {}).await.map(|session| (session.security.clone(), session.encrypted));
     let (chosen, inner) = server.await.unwrap();
     (result, chosen, inner)
 }
@@ -104,7 +109,7 @@ fn x509(server_name: &str) -> TlsConfig {
 async fn x509_vnc_verifies_certificate_and_runs_vnc_auth() {
     let config = Config { password: Some("teste123".into()), tls: x509("localhost"), ..Config::default() };
     let (result, chosen, inner) = run(vec![TLS_VNC, X509_VNC], config).await;
-    assert_eq!(result.unwrap(), "VeNCrypt X509Vnc");
+    assert_eq!(result.unwrap(), ("VeNCrypt X509Vnc".into(), true));
     assert_eq!(chosen, X509_VNC);
     assert_eq!(inner.len(), 16, "DES response sent inside TLS");
 }
@@ -116,20 +121,37 @@ async fn x509_rejects_certificate_for_another_name() {
     assert!(matches!(result, Err(Error::Tls(_))), "{result:?}");
 }
 
+/// Without a CA anyone in the path can answer TLSPlain with a certificate
+/// of their own and read the password; it is not used, and TLS that checks
+/// no certificate does not count as encrypted.
 #[tokio::test]
-async fn tls_plain_sends_user_and_password_inside_tls() {
+async fn tls_plain_is_not_used_without_ca() {
     let config =
         Config { username: Some("root".into()), password: Some("segredo".into()), ..Config::default() };
-    let (result, chosen, inner) = run(vec![TLS_NONE, TLS_PLAIN], config).await;
-    assert_eq!(result.unwrap(), "VeNCrypt TLSPlain");
-    assert_eq!(chosen, TLS_PLAIN);
+    let (result, chosen, inner) = run(vec![TLS_PLAIN, TLS_NONE], config).await;
+    assert_eq!(result.unwrap(), ("VeNCrypt TLSNone".into(), false));
+    assert_eq!(chosen, TLS_NONE);
+    assert!(inner.is_empty());
+}
+
+#[tokio::test]
+async fn x509_plain_sends_user_and_password_inside_verified_tls() {
+    let config = Config {
+        username: Some("root".into()),
+        password: Some("segredo".into()),
+        tls: x509("localhost"),
+        ..Config::default()
+    };
+    let (result, chosen, inner) = run(vec![TLS_PLAIN, X509_PLAIN], config).await;
+    assert_eq!(result.unwrap(), ("VeNCrypt X509Plain".into(), true));
+    assert_eq!(chosen, X509_PLAIN);
     assert_eq!(inner, b"rootsegredo");
 }
 
 #[tokio::test]
 async fn tls_none_without_credentials() {
     let (result, chosen, _) = run(vec![TLS_VNC, TLS_NONE], Config::default()).await;
-    assert_eq!(result.unwrap(), "VeNCrypt TLSNone");
+    assert_eq!(result.unwrap(), ("VeNCrypt TLSNone".into(), false));
     assert_eq!(chosen, TLS_NONE);
 }
 

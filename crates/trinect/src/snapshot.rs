@@ -16,6 +16,9 @@ use crate::i18n::t;
 
 /// Widest picture kept, in pixels: a grid tile on a 2x screen.
 pub const MAX_WIDTH: usize = 640;
+/// Tallest picture kept, in pixels: the smallest texture side wgpu
+/// guarantees, past which it panics when the gallery loads the picture.
+pub const MAX_HEIGHT: usize = 2048;
 const TAKEN_KEY: &str = "trinect-taken";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,11 +31,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Shrinks an RGBA framebuffer to at most [`MAX_WIDTH`], averaging the
-    /// pixels each output pixel covers.
+    /// Shrinks an RGBA framebuffer to at most [`MAX_WIDTH`] by
+    /// [`MAX_HEIGHT`], keeping its proportion and averaging the pixels each
+    /// output pixel covers.
     pub fn from_framebuffer(rgba: &[u8], width: usize, height: usize, taken: u64) -> Self {
-        let out_width = width.clamp(1, MAX_WIDTH);
-        let out_height = (height * out_width / width.max(1)).max(1);
+        let mut out_width = width.clamp(1, MAX_WIDTH);
+        let mut out_height = (height * out_width / width.max(1)).max(1);
+        if out_height > MAX_HEIGHT {
+            out_height = MAX_HEIGHT;
+            out_width = (width * MAX_HEIGHT / height).max(1);
+        }
         let mut out = Vec::with_capacity(out_width * out_height * 4);
         for y in 0..out_height {
             let (top, bottom) =
@@ -157,10 +165,14 @@ impl Gallery {
             .entry(id.to_string())
             .or_insert_with(|| {
                 let dir = dir?;
+                let max_side = ctx.input(|input| input.max_texture_side);
                 let snapshot = match load(dir, id) {
-                    Ok(snapshot) => snapshot?,
+                    Ok(Some(snapshot)) if snapshot.width.max(snapshot.height) <= max_side => snapshot,
+                    Ok(None) => return None,
                     // A broken file is dropped; the next session close writes it again.
-                    Err(_) => {
+                    // So is one past the GPU limit, which an older version
+                    // could write and wgpu panics on.
+                    _ => {
                         remove(dir, id).ok();
                         return None;
                     }
@@ -246,6 +258,20 @@ mod tests {
     }
 
     #[test]
+    fn gallery_drops_a_picture_past_the_texture_limit() {
+        let dir = temp_dir("tall");
+        let tall = Snapshot { width: 1, height: 4096, rgba: vec![200; 4096 * 4], taken: 1 };
+        save(&dir, "tall", &tall).unwrap();
+        let ctx = egui::Context::default();
+        let max_side = ctx.input(|input| input.max_texture_side);
+        assert!(max_side < 4096);
+        let mut gallery = Gallery::new(Some(dir.clone()));
+        assert!(gallery.get(&ctx, "tall").is_none());
+        assert!(!dir.join("tall.png").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn id_cannot_leave_the_folder() {
         let dir = temp_dir("escape");
         assert!(save(&dir, "../x", &picture()).is_err());
@@ -262,5 +288,17 @@ mod tests {
         assert_eq!(&snapshot.rgba[..4], &[200, 200, 200, 255]);
         let small = Snapshot::from_framebuffer(&picture().rgba, 4, 3, 0);
         assert_eq!(small.rgba, picture().rgba);
+    }
+
+    /// A narrow, tall desktop kept its height and gave the gallery a
+    /// texture past the GPU limit, where wgpu panics.
+    #[test]
+    fn tall_framebuffer_shrinks_to_the_tallest_kept() {
+        let (width, height) = (640, 16384);
+        let rgba = vec![200; width * height * 4];
+        let snapshot = Snapshot::from_framebuffer(&rgba, width, height, 0);
+        assert_eq!((snapshot.width, snapshot.height), (80, MAX_HEIGHT));
+        assert_eq!(snapshot.rgba.len(), 80 * MAX_HEIGHT * 4);
+        assert_eq!(&snapshot.rgba[..4], &[200, 200, 200, 255]);
     }
 }
