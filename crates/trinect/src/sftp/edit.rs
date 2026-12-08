@@ -59,15 +59,53 @@ pub fn local_copy(edit_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+/// Extensions whose default action on Windows or macOS is to run the file,
+/// even without an executable bit.
+const RUNS_WHEN_OPENED: &str = "\
+    app appinstaller application appref-ms appx bat chm cmd com command cpl diagcab exe gadget hta \
+    inf ins isp jar js jse library-ms lnk msc msi msix msp mst pif ps1 psd1 psm1 py pyw reg scf \
+    scpt scr sct search-ms settingcontent-ms shb shs terminal tool url vb vbe vbs website workflow \
+    ws wsc wsf wsh xbap";
+
+fn runs_when_opened(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
+        RUNS_WHEN_OPENED.split_whitespace().any(|listed| listed.eq_ignore_ascii_case(extension))
+    })
+}
+
 /// Opens a file or folder with the program the desktop associates with it.
 pub fn open_with_system(path: &Path) -> Result<(), String> {
-    let mut command = if cfg!(windows) {
-        std::process::Command::new("explorer")
+    let program = if cfg!(windows) {
+        "explorer"
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        "open"
     } else {
-        std::process::Command::new("xdg-open")
+        "xdg-open"
     };
+    spawn(std::process::Command::new(program), path)
+}
+
+/// Opens a local copy to be edited. A file the desktop would run, such as a
+/// `.bat` from the server, goes to the text editor instead. On Linux the
+/// copy has no executable bit, and `xdg-open` hands it to the program of
+/// its type.
+pub fn open_for_editing(path: &Path) -> Result<(), String> {
+    if !runs_when_opened(path) {
+        return open_with_system(path);
+    }
+    let command = if cfg!(windows) {
+        std::process::Command::new("notepad.exe")
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg("-t");
+        command
+    } else {
+        return open_with_system(path);
+    };
+    spawn(command, path)
+}
+
+fn spawn(mut command: std::process::Command, path: &Path) -> Result<(), String> {
     command.arg(path);
     command.spawn().map(drop).map_err(|error| {
         t!("sftp-open-local-failed", path = path.display().to_string(), error = error.to_string())
@@ -95,6 +133,16 @@ mod tests {
         edit.state = EditState::Watching;
         assert_eq!(edit.saved(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scripts_and_programs_are_not_run() {
+        for name in ["teste.bat", "TESTE.CMD", "a.vbs", "a.hta", "setup.exe", "atalho.lnk", "x.ps1"] {
+            assert!(runs_when_opened(Path::new(name)), "{name}");
+        }
+        for name in ["nginx.conf", "app.log", "README", "notas.txt", ".bashrc"] {
+            assert!(!runs_when_opened(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

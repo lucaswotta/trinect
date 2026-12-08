@@ -548,7 +548,7 @@ impl SftpColumn {
                 }
             }
             Reply::EditReady(edit) => {
-                self.error = edit::open_with_system(&edit.local).err();
+                self.error = edit::open_for_editing(&edit.local).err();
                 self.edits.push(edit);
             }
             Reply::EditSent { remote, stamp, local_modified, in_place } => {
@@ -1519,7 +1519,7 @@ impl SftpColumn {
             }
             Action::Edit(entry) => {
                 if let Some(edit) = self.edits.iter().position(|edit| edit.remote == entry.path) {
-                    self.error = edit::open_with_system(&self.edits[edit].local).err();
+                    self.error = edit::open_for_editing(&self.edits[edit].local).err();
                 } else {
                     self.open_in_editor(entry);
                 }
