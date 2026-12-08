@@ -190,6 +190,7 @@ settings-command-add = Comando
 settings-command-new = Novo comando
 settings-command-deleted = Comando { $name } excluído.
 team-file-missing = arquivo não encontrado
+team-file-busy = o arquivo da equipe mudou durante a sincronização várias vezes seguidas; sincronize de novo
 team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.
 team-local-not-synced = { $team } não foi sincronizada: { $path } não carregou, e sincronizar uma cópia vazia apagaria as conexões da equipe. Corrija o arquivo, ou remova-o para recriá-lo a partir da última sincronização, e abra o Trinect de novo.
 team-git-missing = O git não está instalado: o catálogo da equipe vindo de repositório usa o git do sistema.

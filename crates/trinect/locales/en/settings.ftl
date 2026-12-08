@@ -190,6 +190,7 @@ settings-command-add = Command
 settings-command-new = New command
 settings-command-deleted = Command { $name } deleted.
 team-file-missing = file not found
+team-file-busy = the team file changed during the sync several times in a row; sync again
 team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor synced until the file loads.
 team-local-not-synced = { $team } was not synced: { $path } did not load, and syncing an empty copy would delete the team connections. Fix the file, or remove it to rebuild it from the last sync, and reopen Trinect.
 team-git-missing = git is not installed: a team catalog from a repository uses the system git.
