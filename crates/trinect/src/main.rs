@@ -302,7 +302,7 @@ enum Message {
     Fonts(Vec<MonoFont>),
     /// A team sync ended: the team id, its part of the catalog when the
     /// sync started, and what came of it.
-    TeamSynced(String, Box<Catalog>, Result<team::Synced, String>),
+    TeamSynced(String, Box<Catalog>, Result<Box<team::Synced>, String>),
 }
 
 /// Conflicts of a team sync, answered one at a time.
@@ -1262,7 +1262,9 @@ impl Trinect {
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::TeamSynced(id, before, result) => self.team_synced(ctx, id, *before, result),
+                Message::TeamSynced(id, before, result) => {
+                    self.team_synced(ctx, id, *before, result.map(|synced| *synced))
+                }
                 Message::Connected(id, session) => {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
@@ -1861,7 +1863,7 @@ impl Trinect {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
             let result = team::sync(&source, &team_dir, &local);
-            let _ = tx.send(Message::TeamSynced(source.id, Box::new(local), result));
+            let _ = tx.send(Message::TeamSynced(source.id, Box::new(local), result.map(Box::new)));
             ctx.request_repaint();
         });
     }
