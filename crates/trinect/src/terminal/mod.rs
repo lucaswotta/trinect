@@ -131,6 +131,9 @@ struct Shared {
     /// The value of [`SHELL_TAG`] in the shell's environment, which finds
     /// its process on the server when the shell does not report OSC 7.
     tag: String,
+    /// The log that stopped on an error and why, until the column tells the
+    /// app and turns the tab's log off.
+    log_failed: Mutex<Option<(PathBuf, String)>>,
 }
 
 /// Under `LC_`, which OpenSSH servers accept from the client by default.
@@ -171,6 +174,7 @@ impl Tab {
             title,
             cwd: Mutex::new(None),
             tag: format!("{:016x}", RandomState::new().build_hasher().finish()),
+            log_failed: Mutex::new(None),
         });
         let pty = pty_size(size, pixels);
         runtime.spawn(run(link, Arc::clone(&shared), receiver, pty, ctx.clone()));
@@ -230,6 +234,16 @@ impl Tab {
         Ok(())
     }
 
+    /// Why the log of this tab stopped, once: the tab no longer records
+    /// unless a newer log took its place since.
+    fn take_log_failure(&mut self) -> Option<String> {
+        let (path, error) = lock(&self.shared.log_failed).take()?;
+        if self.log_path.as_ref() == Some(&path) {
+            self.log_path = None;
+        }
+        Some(t!("terminal-log-interrupted", path = path.display().to_string(), error = error))
+    }
+
     fn apply(&mut self, settings: &TerminalSettings) {
         let config = TermConfig { scrolling_history: settings.scrollback, ..TermConfig::default() };
         lock(&self.shared.term).set_options(config);
@@ -275,7 +289,6 @@ async fn run(
     let mut processor: Processor = Processor::new();
     let mut osc7 = osc7::Osc7Scanner::default();
     let mut log: Option<Box<SessionLog>> = None;
-    let mut log_error = None;
     let ended = loop {
         tokio::select! {
             output = reader.read() => {
@@ -287,7 +300,7 @@ async fn run(
                 if let Some(file) = &mut log
                     && let Err(error) = file.write(&bytes)
                 {
-                    log_error = Some(t!("terminal-log-interrupted", error = error.to_string()));
+                    log_failed(&shared, file.path(), &error);
                     log = None;
                 }
                 ctx.request_repaint();
@@ -305,7 +318,7 @@ async fn run(
                 }
                 Some(Command::Log(new)) => {
                     if let Some(old) = log.take() {
-                        let _ = old.finish();
+                        finish_log(&shared, *old);
                     }
                     log = new;
                 }
@@ -318,7 +331,7 @@ async fn run(
         }
     };
     if let Some(file) = log {
-        let _ = file.finish();
+        finish_log(&shared, *file);
     }
     let closed = connection.as_ref().is_ok_and(|connection| connection.is_closed());
     let lost = went_with_connection(ended.is_some(), reader.exit_status(), closed);
@@ -327,11 +340,21 @@ async fn run(
         (None, Some(code)) => t!("terminal-shell-exited-code", code = code),
         (None, None) => t!("terminal-shell-exited"),
     };
-    let reason = match log_error {
-        Some(error) => t!("terminal-reason-and-error", reason = reason, error = error),
-        None => reason,
-    };
     set_status(if lost { TabStatus::Lost(reason) } else { TabStatus::Closed(reason) });
+}
+
+/// Leaves why the log at `path` stopped for the column, which tells the
+/// app at once rather than when the tab closes.
+fn log_failed(shared: &Shared, path: &std::path::Path, error: &std::io::Error) {
+    *lock(&shared.log_failed) = Some((path.to_path_buf(), error.to_string()));
+}
+
+/// The last line of a log may not reach the file either.
+fn finish_log(shared: &Shared, log: SessionLog) {
+    let path = log.path().to_path_buf();
+    if let Err(error) = log.finish() {
+        log_failed(shared, &path, &error);
+    }
 }
 
 /// Whether a shell that ended went with the connection, and so opens again
@@ -692,7 +715,10 @@ impl TerminalColumn {
             }
             self.settings = Some(settings.clone());
         }
-        let request = self.request.take();
+        let mut request = self.request.take();
+        if request.is_none() {
+            request = self.tabs.iter_mut().find_map(Tab::take_log_failure).map(Action::LogFailed);
+        }
         let new_tab = std::mem::take(&mut self.new_tab) || (self.tabs.is_empty() && self.next_number == 1);
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
@@ -910,6 +936,39 @@ mod tests {
         drop(commands);
         assert_eq!(receiver.try_recv().err(), Some(tokio::sync::mpsc::error::TryRecvError::Disconnected));
         proxy.send_event(TermEvent::PtyWrite("ignored".into()));
+    }
+
+    fn tab_recording(path: &str) -> Tab {
+        let (commands, _) = unbounded_channel();
+        let proxy = Proxy { commands: commands.downgrade(), title: Arc::default() };
+        let size = GridSize { cols: 10, rows: 2 };
+        let shared = Arc::new(Shared {
+            term: Mutex::new(Term::new(TermConfig::default(), &size, proxy)),
+            status: Mutex::new(TabStatus::Open),
+            title: Arc::default(),
+            cwd: Mutex::new(None),
+            tag: String::new(),
+            log_failed: Mutex::new(None),
+        });
+        let log_path = Some(PathBuf::from(path));
+        Tab { number: 1, shared, commands, size, log_path, view: TabView::default() }
+    }
+
+    #[test]
+    fn a_log_that_fails_is_reported_once_and_turns_the_tab_log_off() {
+        let mut tab = tab_recording("a.log");
+        assert_eq!(tab.take_log_failure(), None);
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        log_failed(&tab.shared, std::path::Path::new("a.log"), &full);
+        let text = tab.take_log_failure().expect("reported");
+        assert!(text.contains("a.log"), "{text}");
+        assert_eq!(tab.log_path, None);
+        assert_eq!(tab.take_log_failure(), None);
+        // A log started since keeps recording when the old one reports.
+        let mut tab = tab_recording("b.log");
+        log_failed(&tab.shared, std::path::Path::new("a.log"), &full);
+        assert!(tab.take_log_failure().is_some());
+        assert_eq!(tab.log_path, Some(PathBuf::from("b.log")));
     }
 
     #[test]

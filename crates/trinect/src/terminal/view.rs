@@ -49,6 +49,9 @@ pub enum Action {
     EditCommands,
     /// The log of a tab stopped and is complete in this file.
     LogSaved(std::path::PathBuf),
+    /// The log of a tab stopped on a write error; the text says which and
+    /// why.
+    LogFailed(String),
 }
 
 pub struct TermFont {

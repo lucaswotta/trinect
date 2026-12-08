@@ -3338,6 +3338,7 @@ impl Trinect {
                     Instant::now(),
                 );
             }
+            Some(terminal::Action::LogFailed(error)) => self.notices.error(error, Instant::now()),
             Some(terminal::Action::EditCommands) | None => {}
         }
         if head.close {
