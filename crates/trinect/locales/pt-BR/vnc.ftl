@@ -6,6 +6,7 @@ vnc-proprietary-security = o servidor só aceita a autenticação própria da Re
 vnc-server-key-rejected = chave RSA do servidor VNC { $host } recusada
 vnc-server-key-changed = a chave RSA do servidor VNC { $host } mudou desde a última conexão; conexão recusada
 vnc-server-key-untrusted = a chave RSA do servidor VNC mudou durante a sessão; conexão encerrada
+vnc-cut-text-too-long = A máquina remota copiou { $size } MB de texto, mais que o 1 MB que a área de transferência aceita do VNC. A área de transferência local ficou como estava.
 # wall
 wall-batch = Abrir no mural
 wall-batch-hint = Acompanhar as telas ao vivo, até { $max }

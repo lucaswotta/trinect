@@ -1311,6 +1311,10 @@ impl Trinect {
         let Some((_, view)) = &mut session.vnc else { return };
         match event {
             Event::CutText(text) => view.remote_clipboard(ctx, text),
+            Event::CutTextTooLong { length } => {
+                let text = t!("vnc-cut-text-too-long", size = length.div_ceil(1 << 20));
+                self.notices.push(NoticeKind::Warn, text, None, Instant::now());
+            }
             Event::CursorChanged => view.cursor_changed(),
             Event::Reconnecting { attempt, error, delay } => {
                 view.status = Some(lost_reason(&failure::vnc_error(&error)));

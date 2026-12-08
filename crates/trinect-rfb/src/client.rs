@@ -33,6 +33,11 @@ const SECURITY_VENCRYPT: u8 = 19;
 const MAX_SCREEN_SIDE: u16 = 16384;
 const MAX_SCREEN_PIXELS: u32 = 1 << 26;
 
+/// Longest clipboard text taken from the server. A larger one is read and
+/// thrown away: putting part of it on the local clipboard would paste
+/// something other than what was copied.
+const MAX_CUT_TEXT: u32 = 1 << 20;
+
 /// 32 bpp, depth 24, little endian, true colour, max 255, shifts 16/8/0.
 const PIXEL_FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
 
@@ -188,6 +193,11 @@ pub enum Event {
     CursorChanged,
     Bell,
     CutText(String),
+    /// The server copied a text longer than the client takes; it was
+    /// skipped and the local clipboard kept what it had.
+    CutTextTooLong {
+        length: u32,
+    },
     /// The link dropped and attempt number `attempt` is about to start.
     Reconnecting {
         attempt: u32,
@@ -913,7 +923,20 @@ async fn read_loop<R: AsyncRead + Unpin>(
             3 => {
                 let mut padding = [0u8; 3];
                 reader.read_exact(&mut padding).await?;
-                on_event(Event::CutText(read_string(reader).await?));
+                let length = reader.read_u32().await?;
+                if length > MAX_CUT_TEXT {
+                    let skipped =
+                        tokio::io::copy(&mut (&mut *reader).take(u64::from(length)), &mut tokio::io::sink())
+                            .await?;
+                    if skipped < u64::from(length) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
+                    on_event(Event::CutTextTooLong { length });
+                } else {
+                    let mut bytes = vec![0u8; length as usize];
+                    reader.read_exact(&mut bytes).await?;
+                    on_event(Event::CutText(latin1_to_string(&bytes)));
+                }
             }
             other => return Err(Error::Protocol(format!("unknown server message {other}"))),
         }

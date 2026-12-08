@@ -6,6 +6,7 @@ vnc-proprietary-security = the server only accepts RealVNC's own authentication 
 vnc-server-key-rejected = RSA key of VNC server { $host } turned down
 vnc-server-key-changed = the RSA key of VNC server { $host } changed since the last connection; connection refused
 vnc-server-key-untrusted = the RSA key of the VNC server changed during the session; connection closed
+vnc-cut-text-too-long = The remote machine copied { $size } MB of text, more than the 1 MB the clipboard takes from VNC. The local clipboard kept what it had.
 # wall
 wall-batch = Open in the wall
 wall-batch-hint = Watch the screens live, up to { $max }

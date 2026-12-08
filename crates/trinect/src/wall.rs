@@ -860,7 +860,7 @@ async fn open_tile(
         }
         // Without `reconnect` the session never tries again by itself.
         Event::Reconnecting { .. } | Event::Reconnected | Event::GaveUp { .. } => {}
-        Event::CursorChanged | Event::Bell | Event::CutText(_) => {}
+        Event::CursorChanged | Event::Bell | Event::CutText(_) | Event::CutTextTooLong { .. } => {}
     };
     // A changed key fails the tile with its reason; the dialog to remove
     // the old key belongs to a session tab.
