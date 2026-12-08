@@ -20,8 +20,10 @@ pub const USER: &str = "ops";
 pub const PASSWORD: &str = "secret";
 pub const PASSPHRASE: &str = "frase de teste";
 
+/// Through the crate folder's parent, so the tests of `trinect`, which
+/// include this module, find the keys too.
 pub fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../trinect-ssh/tests/fixtures/keys").join(name)
 }
 
 pub fn public_key(name: &str) -> PublicKey {

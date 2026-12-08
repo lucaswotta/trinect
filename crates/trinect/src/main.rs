@@ -1399,6 +1399,19 @@ impl Trinect {
         }
     }
 
+    /// A tunnel to a database stays in use while another tab is shown: the
+    /// forwards of every session start again when their connection is
+    /// replaced, not only those of the shown one.
+    fn poll_ports(&mut self, ctx: &egui::Context) {
+        for (_, tab) in self.sessions.iter_mut() {
+            if let TabState::Open(session) = &mut tab.state
+                && let Some(ports) = &mut session.ports
+            {
+                ports.poll(ctx);
+            }
+        }
+    }
+
     /// Releases the keyboard and names the window after the shown tab when
     /// it changed since the last frame.
     fn follow_shown_tab(&mut self, ctx: &egui::Context) {
@@ -3441,6 +3454,7 @@ impl eframe::App for Trinect {
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
         self.pump_open_queue(&ctx);
+        self.poll_ports(&ctx);
         // The catalog and the sidebar beside a session both open groups.
         self.catalog_view.open_many_ask_above = self.prefs.open_many_ask_above;
         self.sync_language();
@@ -5899,6 +5913,53 @@ mod tests {
         let terminal = session.terminal.as_ref().unwrap();
         assert!(terminal.reopening(), "the tabs that lost their shell open again");
         assert!(session.sftp.as_ref().unwrap().error().is_none(), "SFTP starts again");
+    }
+
+    #[test]
+    fn the_forwards_of_a_background_session_start_again() {
+        use ports::ssh_server::*;
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let runtime = app.runtime.handle().clone();
+        let (port, echo) = runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let dir = TempDir::new("ports-background");
+        let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+        let link = Arc::new(Link::new(config, accept_all()));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let forward = catalog::Forward {
+            remote: false,
+            listen,
+            host: "127.0.0.1".into(),
+            port: echo,
+            auto: true,
+            note: String::new(),
+        };
+        let ports = runtime.block_on(ports::Ports::connect(Arc::clone(&link), &[forward]));
+        let tunnel = open_session_tab(&mut app, false, false);
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tunnel) else { unreachable!() };
+        session.ports = Some(ports);
+        // Work goes on in another tab.
+        open_session_tab(&mut app, false, true);
+
+        runtime.block_on(async {
+            let first = link.connection().await.unwrap();
+            first.close().await;
+            while !first.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let ctx = egui::Context::default();
+        let active = |app: &Trinect| match &app.sessions.get(tunnel).unwrap().state {
+            TabState::Open(session) => session.ports.as_ref().unwrap().active(),
+            _ => unreachable!(),
+        };
+        app.poll_ports(&ctx);
+        assert_eq!(active(&app), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while active(&app) == 0 {
+            assert!(Instant::now() < deadline, "the forward of the background tab did not start again");
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_ports(&ctx);
+        }
     }
 
     /// A configuration folder with an editable team `n2` whose shared file,

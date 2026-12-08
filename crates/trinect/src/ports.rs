@@ -136,7 +136,8 @@ impl Ports {
 
     /// Picks up the forwards that finished starting, and starts again on
     /// the new connection those whose connection was replaced, which carry
-    /// nothing any more. Runs every frame, also with the dialog closed.
+    /// nothing any more. Runs every frame for every open session, in the
+    /// background tabs and with the dialog closed too.
     pub fn poll(&mut self, ctx: &egui::Context) {
         for running in &mut self.forwards {
             if let State::Active(handle) = &running.state
@@ -197,7 +198,6 @@ impl Ports {
         jump: Option<&str>,
         editable: bool,
     ) -> Option<PortsClick> {
-        self.poll(ctx);
         if !self.open {
             return None;
         }
@@ -457,4 +457,59 @@ fn badge(ui: &mut egui::Ui, text: &str) {
     let stroke = egui::Stroke::new(style::STROKE_THIN, theme.border_strong.color32());
     ui.painter().rect_stroke(rect, style::RADIUS_S, stroke, egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, theme.text.color32());
+}
+
+#[cfg(test)]
+#[path = "../../trinect-ssh/tests/common/mod.rs"]
+pub(crate) mod ssh_server;
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::ssh_server::*;
+    use super::*;
+
+    #[test]
+    fn a_forward_whose_connection_dropped_starts_again_on_the_new_one() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (port, echo) = runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let dir = TempDir::new("ports-restart");
+        let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+        let link = Arc::new(Link::new(config, accept_all()));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let forward =
+            Forward { remote: false, listen, host: "127.0.0.1".into(), port: echo, auto: true, note: String::new() };
+        let mut ports = runtime.block_on(Ports::connect(Arc::clone(&link), &[forward]));
+        assert_eq!(ports.active(), 1);
+
+        runtime.block_on(async {
+            let first = link.connection().await.unwrap();
+            first.close().await;
+            while !first.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let ctx = egui::Context::default();
+        ports.poll(&ctx);
+        assert_eq!(ports.active(), 0, "a forward that carries nothing is not counted as active");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ports.active() == 0 {
+            assert!(Instant::now() < deadline, "the forward did not start again");
+            std::thread::sleep(Duration::from_millis(10));
+            ports.poll(&ctx);
+        }
+
+        runtime.block_on(async {
+            let mut socket = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+            socket.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            socket.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ping");
+        });
+    }
 }
