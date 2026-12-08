@@ -309,14 +309,17 @@ impl MultiWizard {
                 crate::terminal::vars::expand(&command, &crate::terminal::vars::Vars::of(&connection));
             let (prefs, prompt, sudo) = (prefs.clone(), prompt.clone(), sudo.clone());
             async move {
-                let target = tokio::task::spawn_blocking(move || {
-                    let secrets = Secrets::load(&connection.id, &connection.inherited_vaults).0;
+                let (target, vault_error) = tokio::task::spawn_blocking(move || {
+                    let (secrets, vault_error) = Secrets::load(&connection.id, &connection.inherited_vaults);
                     Target::from_connection(&connection, &prefs, secrets, jump)
+                        .map(|target| (target, vault_error))
                 })
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                multi_run::login(&config, prompt, command, sudo).await
+                multi_run::login(&config, prompt, command, sudo)
+                    .await
+                    .map_err(|error| with_vault_error(error, vault_error.as_deref()))
             }
         };
         let plan = Plan {
@@ -708,6 +711,15 @@ impl MultiWizard {
     }
 }
 
+/// A login refused may come from a password the vault did not give: the
+/// vault error goes with it, as when a session opens.
+fn with_vault_error(error: String, vault_error: Option<&str>) -> String {
+    match vault_error {
+        Some(vault) => t!("multi-error-with-vault", error = error, vault = vault),
+        None => error,
+    }
+}
+
 /// `prompt`, answered "no" once `abandoned` is set. The question's own
 /// answer is then dropped, which takes it off the queue of the window.
 fn withdrawn_on(prompt: HostKeyPrompt, abandoned: watch::Receiver<bool>) -> HostKeyPrompt {
@@ -1034,6 +1046,13 @@ pub fn steps(ui: &mut egui::Ui, labels: &[String], current: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_login_says_the_vault_did_not_answer() {
+        assert_eq!(with_vault_error("recusado".into(), None), "recusado");
+        let text = with_vault_error("recusado".into(), Some("cofre bloqueado"));
+        assert!(text.contains("recusado") && text.contains("cofre bloqueado"), "{text}");
+    }
 
     #[tokio::test]
     async fn stopping_withdraws_the_host_key_question() {

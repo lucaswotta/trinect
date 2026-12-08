@@ -120,6 +120,7 @@ multi-stop-question = { $count ->
 multi-keep-running = Continuar
 multi-stop = Parar
 multi-no-ssh-login = A conexão não tem login SSH.
+multi-error-with-vault = { $error } ({ $vault })
 terminal-commands = Comandos
 terminal-commands-hint = Comandos salvos
 terminal-commands-all = Todas as conexões
