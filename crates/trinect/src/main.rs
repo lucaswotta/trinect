@@ -21,6 +21,7 @@ mod icons;
 mod import;
 mod import_view;
 mod keyboard;
+mod logging;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -124,8 +125,9 @@ fn main() -> eframe::Result {
     };
     // Before anything reads the folders: preferences, known_hosts, logs.
     let migration = migrate::run();
+    logging::init();
     for failed in &migration.failed {
-        eprintln!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
+        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
     }
     // Without the copy the new folder would start empty and the next start
     // would no longer copy the old one, so nothing is saved this time.
