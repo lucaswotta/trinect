@@ -851,6 +851,7 @@ impl SettingsView {
         if self.command_open.is_some_and(|index| index >= catalog.commands.len()) {
             self.command_open = None;
         }
+        self.command_open = drop_blank_commands(&mut catalog.commands, self.command_open);
         let mut delete = None;
         let mut changed = false;
         if !catalog.commands.is_empty() {
@@ -896,6 +897,7 @@ impl SettingsView {
                     ui.horizontal(|ui| {
                         let room = ui.available_width() - SCOPE_WIDTH - style::CONTROL_HEIGHT_SMALL - 12.0;
                         let name = egui::TextEdit::singleline(&mut command.name)
+                            .hint_text(t!("settings-command-name-hint"))
                             .font(egui::FontId::proportional(style::TEXT_CAPTION))
                             .desired_width(room);
                         changed |= components::field(ui, name, None).changed();
@@ -917,6 +919,7 @@ impl SettingsView {
                         }
                     });
                     let line = egui::TextEdit::singleline(&mut command.command)
+                        .hint_text(t!("settings-command-line-hint"))
                         .font(style::monospace(style::TEXT_CAPTION))
                         .desired_width(f32::INFINITY);
                     changed |= components::field(ui, line, None).changed();
@@ -973,6 +976,20 @@ impl SettingsView {
 /// Height of the list of saved commands: about eight rows.
 const COMMANDS_HEIGHT: f32 = 8.0 * COMMAND_ROW;
 const COMMAND_ROW: f32 = 30.0;
+
+/// Leaves only the command being edited without a line to send, so a
+/// command added and left empty does not stay as a blank row; the new index
+/// of the open one.
+fn drop_blank_commands(commands: &mut Vec<SavedCommand>, open: Option<usize>) -> Option<usize> {
+    let open = open.map(|open| open - commands[..open].iter().filter(|command| command.is_blank()).count());
+    let mut index = 0;
+    commands.retain(|command| {
+        let keep = !command.is_blank() || open == Some(index);
+        index += usize::from(keep);
+        keep
+    });
+    open
+}
 
 /// The commands `filter` finds by name or text, those for every connection
 /// first and then group by group, each group in the order saved.
@@ -2218,8 +2235,8 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::{
-        SettingsView, THIRD_PARTY_LICENSES, command_rows, host_key_matches, short_fingerprint,
-        third_party_licenses,
+        SettingsView, THIRD_PARTY_LICENSES, command_rows, drop_blank_commands, host_key_matches,
+        short_fingerprint, third_party_licenses,
     };
     use crate::catalog::{Catalog, SavedCommand};
     use crate::prefs::Preferences;
@@ -2241,6 +2258,16 @@ mod tests {
         assert_eq!(command_rows(&commands, " SYSTEMCTL "), [2]);
         assert_eq!(command_rows(&commands, "disco"), [1]);
         assert!(command_rows(&commands, "nada").is_empty());
+    }
+
+    #[test]
+    fn empty_commands_leave_the_list_except_the_one_being_edited() {
+        let mut commands =
+            vec![saved("", "", ""), saved("Disco", "df -h", ""), saved("Novo", " ", ""), saved("", "", "")];
+        assert_eq!(drop_blank_commands(&mut commands, Some(2)), Some(1));
+        assert_eq!(commands, [saved("Disco", "df -h", ""), saved("Novo", " ", "")]);
+        assert_eq!(drop_blank_commands(&mut commands, None), None);
+        assert_eq!(commands, [saved("Disco", "df -h", "")]);
     }
 
     /// Each command was a card in a column with no scroll of its own, so

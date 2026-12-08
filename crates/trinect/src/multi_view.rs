@@ -493,8 +493,11 @@ impl MultiWizard {
             }
         });
         let folders: Vec<String> = self.targets(catalog).iter().map(|c| c.folder.clone()).collect();
-        let saved: Vec<_> =
-            catalog.commands.iter().filter(|x| folders.iter().all(|f| x.applies_to(f))).collect();
+        let saved: Vec<_> = catalog
+            .commands
+            .iter()
+            .filter(|x| !x.is_blank() && folders.iter().all(|f| x.applies_to(f)))
+            .collect();
         if !saved.is_empty() {
             ui.label(RichText::new(t!("multi-saved")).size(style::TEXT_CAPTION).weak());
             ui.horizontal_wrapped(|ui| {

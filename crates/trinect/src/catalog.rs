@@ -37,7 +37,12 @@ pub struct Catalog {
     #[serde(default, rename = "connection")]
     pub connections: Vec<Connection>,
     /// Saved commands, offered in the terminal and in "run on several".
-    #[serde(default, rename = "command", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "command",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "without_blank_commands"
+    )]
     pub commands: Vec<SavedCommand>,
     /// Team catalogs; their connections are kept apart (`team`) and shown
     /// under groups prefixed with `@<id>/`.
@@ -69,10 +74,24 @@ impl SavedCommand {
             || folder.strip_prefix(&self.scope).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    /// Nothing to send: not offered nor saved.
+    pub fn is_blank(&self) -> bool {
+        self.command.trim().is_empty()
+    }
+
     /// Dangerous by its words or marked by the user.
     pub fn needs_confirm(&self) -> bool {
         self.confirm || !crate::multi_run::danger_words(&self.command).is_empty()
     }
+}
+
+/// A command added in the settings starts empty and is saved with each
+/// keystroke; until it has a line to send it stays out of the file.
+fn without_blank_commands<S: serde::Serializer>(
+    commands: &[SavedCommand],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(commands.iter().filter(|command| !command.is_blank()))
 }
 
 /// "Credenciais padrão do grupo": the SSH login a connection that inherits
@@ -1376,6 +1395,14 @@ mod tests {
         assert!(scoped.applies_to("Filiais") && scoped.applies_to("Filiais/Filial 117"));
         assert!(!scoped.applies_to("Filiais2") && !scoped.applies_to(""));
         assert!(!all.needs_confirm() && scoped.needs_confirm());
+    }
+
+    #[test]
+    fn a_command_without_a_line_is_not_saved() {
+        let blank = SavedCommand { name: "Novo comando".into(), ..Default::default() };
+        let disk = SavedCommand { name: "Disco".into(), command: "df -h".into(), ..Default::default() };
+        let catalog = Catalog { commands: vec![blank, disk.clone()], ..Catalog::default() };
+        assert_eq!(Catalog::from_toml(&catalog.to_toml()).unwrap().commands, [disk]);
     }
 
     #[test]

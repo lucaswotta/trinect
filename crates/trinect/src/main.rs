@@ -3248,8 +3248,9 @@ impl Trinect {
         let terminal = self.prefs.terminal();
         let folder = tab.connection.as_ref().and_then(|id| self.catalog.get(id)).map(|c| c.folder.as_str());
         if let Some(column) = &mut session.terminal {
-            let applies =
-                |x: &&SavedCommand| folder.map_or(x.scope.is_empty(), |folder| x.applies_to(folder));
+            let applies = |x: &&SavedCommand| {
+                !x.is_blank() && folder.map_or(x.scope.is_empty(), |folder| x.applies_to(folder))
+            };
             column.saved = self.catalog.commands.iter().filter(applies).cloned().collect();
         }
         let SessionClick { head, action, stop, saved } =
