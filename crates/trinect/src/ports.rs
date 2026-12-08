@@ -9,6 +9,7 @@ use trinect_ssh::{Direction, Forwarding, Link};
 
 use crate::catalog::Forward;
 use crate::components;
+use crate::failure::ssh_error;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::style;
@@ -53,11 +54,11 @@ pub enum PortsClick {
 
 async fn forward_through(link: &Link, forward: &Forward) -> Result<Forwarding, String> {
     let direction = if forward.remote { Direction::Remote } else { Direction::Local };
-    let connection = link.connection().await.map_err(|error| error.to_string())?;
+    let connection = link.connection().await.map_err(|error| ssh_error(&error))?;
     connection
         .forward(direction, forward.listen, &forward.host, forward.port)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| ssh_error(&error))
 }
 
 /// `-L 8080 → host:80`, as `fwText` of the mockup.

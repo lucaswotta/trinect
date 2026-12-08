@@ -128,15 +128,38 @@ impl Dialog {
     }
 }
 
-/// The error in the user's language when the server says why it refused.
+/// The error in the user's language, with the server's reason when it
+/// refused.
 fn readable(error: &trinect_ssh::Error) -> String {
-    use trinect_ssh::SftpRefusal;
     match error.sftp_refusal() {
-        Some(SftpRefusal::Missing) => t!("sftp-error-missing"),
-        Some(SftpRefusal::Denied) => t!("sftp-error-denied"),
-        Some(SftpRefusal::Unsupported) => t!("sftp-error-unsupported"),
-        Some(SftpRefusal::Failure) => t!("sftp-error-failure"),
-        None => error.to_string(),
+        Some(refusal) => refused(refusal),
+        None => crate::failure::ssh_error(error),
+    }
+}
+
+fn refused(refusal: trinect_ssh::SftpRefusal) -> String {
+    use trinect_ssh::SftpRefusal;
+    match refusal {
+        SftpRefusal::Missing => t!("sftp-error-missing"),
+        SftpRefusal::Denied => t!("sftp-error-denied"),
+        SftpRefusal::Unsupported => t!("sftp-error-unsupported"),
+        SftpRefusal::Failure => t!("sftp-error-failure"),
+    }
+}
+
+/// Why a transfer attempt failed, in the user's language.
+fn problem(problem: &transfer::Problem) -> String {
+    use transfer::Problem;
+    match problem {
+        Problem::Missing(path) => t!("sftp-job-missing", path = path.as_str()),
+        Problem::Incomplete { done, total } => {
+            t!("sftp-job-incomplete", done = done.to_string(), total = total.to_string())
+        }
+        Problem::LocalChanged { done, total } => {
+            t!("sftp-job-local-changed", done = done.to_string(), total = total.to_string())
+        }
+        Problem::Refused(refusal) => refused(*refusal),
+        Problem::Other(error) => error.clone(),
     }
 }
 
@@ -2008,10 +2031,10 @@ impl SftpColumn {
                     }
                 }
                 JobState::Retrying { attempt, error } => {
-                    t!("sftp-job-retrying", error = error.as_str(), attempt = *attempt)
+                    t!("sftp-job-retrying", error = problem(error), attempt = *attempt)
                 }
                 JobState::Done => t!("sftp-job-done", size = human_size(job.done), dir = target),
-                JobState::Failed(error) => t!("sftp-job-failed", error = error.as_str()),
+                JobState::Failed(error) => t!("sftp-job-failed", error = problem(error)),
                 JobState::Cancelled => t!("sftp-job-cancelled"),
             };
             let color = if failed { theme.danger } else { theme.text_weak };
@@ -2660,6 +2683,19 @@ mod tests {
         }
         let rename = |name: &str| Dialog::Rename { path: "/home/ops/a.txt".into(), name: name.into() };
         assert!(rename("b.txt").ready() && !rename("a.txt").ready() && !rename("x/y").ready());
+    }
+
+    #[test]
+    fn transfer_problems_follow_the_language() {
+        use transfer::Problem;
+        let missing = Problem::Missing("/srv/app.log".into());
+        assert_eq!(problem(&missing), "/srv/app.log não existe no servidor");
+        let changed = Problem::LocalChanged { done: 16, total: 8 };
+        assert!(problem(&changed).contains("arquivo local mudou"), "{}", problem(&changed));
+        let short = Problem::Incomplete { done: 3, total: 8 };
+        assert_eq!(problem(&short), "3 de 8 bytes recebidos");
+        let denied = Problem::Refused(trinect_ssh::SftpRefusal::Denied);
+        assert_ne!(problem(&denied), denied.to_string());
     }
 
     #[test]

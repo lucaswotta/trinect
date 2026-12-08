@@ -12,7 +12,7 @@ use russh::MethodKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use trinect_ssh::{Config, Connection, Direction, Error, Link};
+use trinect_ssh::{Attempt, Config, Connection, Direction, Error, Link};
 
 #[tokio::test]
 async fn password_auth_and_tunnel() {
@@ -41,7 +41,7 @@ async fn wrong_password_lists_what_was_tried() {
     let config = Config { password: Some("errada".into()), ..config(port, &dir) };
     let error = Connection::open(&config, accept_all()).await.err().unwrap();
     let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
-    assert_eq!(tried, &["senha recusada", "keyboard-interactive recusado"]);
+    assert_eq!(tried, &[Attempt::PasswordRefused, Attempt::KeyboardInteractiveRefused]);
 }
 
 #[tokio::test]
@@ -87,8 +87,10 @@ async fn a_missing_key_file_falls_back_to_the_password() {
     let key_only = Config { key_file: Some(missing), ..config(port, &dir) };
     let error = Connection::open(&key_only, accept_all()).await.err().unwrap();
     let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
-    assert_eq!(tried.len(), 1, "{tried:?}");
-    assert!(tried[0].contains("id_de_outra_maquina"), "{tried:?}");
+    assert!(
+        matches!(&tried[..], [Attempt::KeyUnreadable { path, .. }] if path.ends_with("id_de_outra_maquina")),
+        "{tried:?}"
+    );
 }
 
 #[tokio::test]

@@ -36,6 +36,9 @@ pub use transfer::Transfers;
 /// listening socket.
 pub type Tunnel = ChannelStream<Msg>;
 
+/// The variants carry their data, so the app words each message in the
+/// language of its interface; `Display` is the English text, for logs and
+/// tests.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
@@ -44,31 +47,57 @@ pub enum Error {
     Ssh(#[from] russh::Error),
     #[error("SFTP: {0}")]
     Sftp(#[from] russh_sftp::client::error::Error),
-    #[error("chave: {0}")]
+    #[error("key: {0}")]
     Key(#[from] russh::keys::Error),
-    #[error("a chave privada pede frase-senha")]
+    #[error("the private key needs a passphrase")]
     KeyNeedsPassphrase,
-    #[error("tempo esgotado ao conectar em {0}")]
+    #[error("timed out connecting to {0}")]
     Timeout(String),
     #[error(
-        "a chave do host {host} mudou: oferecida {offered}, registrada {}; conexão recusada",
+        "the host key of {host} changed: offered {offered}, recorded {}; connection refused",
         recorded.join(", ")
     )]
     HostKeyChanged { host: String, algorithm: String, offered: String, recorded: Vec<String> },
-    #[error("chave do host {0} recusada")]
+    #[error("host key of {0} refused")]
     HostKeyRejected(String),
-    #[error("certificado de host não suportado")]
+    #[error("host certificates are not supported")]
     HostCertificate,
-    #[error("sem arquivo known_hosts: defina HOME ou APPDATA")]
+    #[error("no known_hosts file: set HOME or APPDATA")]
     NoKnownHostsPath,
-    #[error("o servidor recusou abrir {0}")]
+    #[error("the server refused to open {0}")]
     Refused(String),
-    #[error("salto {via}: {source}")]
+    #[error("jump {via}: {source}")]
     Jump { via: String, source: Box<Error> },
-    #[error("porta {0} já em uso")]
+    #[error("port {0} already in use")]
     PortInUse(u16),
-    #[error("autenticação recusada para {user}; tentado: {}", tried.join("; "))]
-    AuthFailed { user: String, tried: Vec<String> },
+    #[error(
+        "authentication refused for {user}; tried: {}",
+        tried.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+    )]
+    AuthFailed { user: String, tried: Vec<Attempt> },
+}
+
+/// One step of the login that did not get in, in the order tried.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Attempt {
+    #[error("SSH_AUTH_SOCK not set")]
+    AgentNotSet,
+    #[error("agent unavailable ({0})")]
+    AgentUnavailable(String),
+    #[error("key {} not read: {reason}", path.display())]
+    KeyUnreadable { path: PathBuf, reason: String },
+    #[error("key {} refused", .0.display())]
+    KeyRefused(PathBuf),
+    #[error("password refused")]
+    PasswordRefused,
+    #[error("keyboard-interactive refused")]
+    KeyboardInteractiveRefused,
+    #[error("no agent key accepted")]
+    AgentKeysRefused,
+    #[error("the server closed the connection: too many attempts (MaxAuthTries)")]
+    EndedByServer,
+    #[error("no credentials given")]
+    NoCredentials,
 }
 
 /// Why the server refused an SFTP request, for a message in the user's
@@ -384,7 +413,7 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
     if config.use_agent {
         match agent::identities().await {
             Ok(found) => agent = Some(found),
-            Err(reason) => tried.push(format!("agent indisponível ({reason})")),
+            Err(attempt) => tried.push(attempt),
         }
     }
     if let Some((client, keys)) = &mut agent {
@@ -412,7 +441,7 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
             Ok(key) => Some((path, key)),
             Err(russh::keys::Error::KeyIsEncrypted) => return Err(Error::KeyNeedsPassphrase),
             Err(error) => {
-                tried.push(format!("chave {} não lida: {error}", path.display()));
+                tried.push(Attempt::KeyUnreadable { path: path.clone(), reason: error.to_string() });
                 None
             }
         },
@@ -425,7 +454,7 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
         if accepted(result, &mut methods) {
             return Ok(());
         }
-        tried.push(format!("chave {} recusada", path.display()));
+        tried.push(Attempt::KeyRefused(path.clone()));
         ended_by_server(handle, user, &mut tried)?;
     }
 
@@ -434,14 +463,14 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
             if accepted(handle.authenticate_password(user, password).await?, &mut methods) {
                 return Ok(());
             }
-            tried.push("senha recusada".to_string());
+            tried.push(Attempt::PasswordRefused);
             ended_by_server(handle, user, &mut tried)?;
         }
         if methods.contains(&MethodKind::KeyboardInteractive) {
             if keyboard_interactive(handle, user, password).await? {
                 return Ok(());
             }
-            tried.push("keyboard-interactive recusado".to_string());
+            tried.push(Attempt::KeyboardInteractiveRefused);
             ended_by_server(handle, user, &mut tried)?;
         }
     }
@@ -450,23 +479,27 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
         if agent_auth(handle, user, &mut client, keys, &mut methods).await {
             return Ok(());
         }
-        tried.push("agent sem chave aceita".to_string());
+        tried.push(Attempt::AgentKeysRefused);
         ended_by_server(handle, user, &mut tried)?;
     }
 
     if tried.is_empty() {
-        tried.push("nenhuma credencial informada".to_string());
+        tried.push(Attempt::NoCredentials);
     }
     Err(Error::AuthFailed { user: user.to_string(), tried })
 }
 
 /// A server that drops the connection after too many refused attempts
 /// leaves nothing to try; saying so beats the send error that would follow.
-fn ended_by_server(handle: &Handle<ClientHandler>, user: &str, tried: &mut Vec<String>) -> Result<(), Error> {
+fn ended_by_server(
+    handle: &Handle<ClientHandler>,
+    user: &str,
+    tried: &mut Vec<Attempt>,
+) -> Result<(), Error> {
     if !handle.is_closed() {
         return Ok(());
     }
-    tried.push("o servidor encerrou a conexão: tentativas demais (MaxAuthTries)".to_string());
+    tried.push(Attempt::EndedByServer);
     Err(Error::AuthFailed { user: user.to_string(), tried: std::mem::take(tried) })
 }
 

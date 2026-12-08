@@ -12,7 +12,7 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode};
 use tokio::net::TcpListener;
-use trinect_ssh::transfer::{Direction, Job, JobState, Request};
+use trinect_ssh::transfer::{Direction, Job, JobState, Problem, Request};
 use trinect_ssh::{Config, Connection, Link, Transfers};
 
 type Change = Box<dyn FnOnce(&mut Disk) + Send>;
@@ -434,7 +434,7 @@ async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
     ));
     let id = transfers.push(Request { direction: Direction::Upload, local, remote: "/srv/envio.log".into() });
     let job = wait_done(&transfers, id).await;
-    assert!(matches!(&job.state, JobState::Failed(error) if error.contains("mudou")), "{job:?}");
+    assert!(matches!(&job.state, JobState::Failed(Problem::LocalChanged { total: 8, .. })), "{job:?}");
     assert!(!disk.lock().unwrap().files.contains_key("/srv/envio.log"));
 
     std::fs::remove_dir_all(&work).unwrap();

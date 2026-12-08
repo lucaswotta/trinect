@@ -308,10 +308,13 @@ pub async fn login(
     sudo_password: Option<String>,
     output: ExecOutput,
 ) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
-    let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| e.to_string())?;
+    let link =
+        trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
     Ok(async move {
-        let result =
-            link.exec_into(&command, sudo_password.as_deref(), &output).await.map_err(|e| e.to_string());
+        let result = link
+            .exec_into(&command, sudo_password.as_deref(), &output)
+            .await
+            .map_err(|e| crate::failure::ssh_error(&e));
         link.close().await;
         result
     })

@@ -907,7 +907,7 @@ async fn open_tile(
         Some(config) => {
             let link = Arc::new(Link::new(config.clone(), prompt.clone()));
             if let Err(error) = link.connection().await {
-                let message = t!("wall-ssh-error", error = error.to_string());
+                let message = t!("wall-ssh-error", error = crate::failure::ssh_error(&error));
                 return Err(Failed::new(Reason::of_ssh(&error), with_vault(message, &vault_error)));
             }
             Some(link)

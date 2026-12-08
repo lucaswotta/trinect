@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::sftp::{self, Sftp, Stamp};
-use crate::{Error, Link};
+use crate::{Error, Link, SftpRefusal};
 
 pub const PART_SUFFIX: &str = ".part";
 const CHUNK: usize = 256 * 1024;
@@ -53,11 +53,28 @@ pub enum JobState {
     /// Waiting to try again after a network failure.
     Retrying {
         attempt: u32,
-        error: String,
+        error: Problem,
     },
     Done,
-    Failed(String),
+    Failed(Problem),
     Cancelled,
+}
+
+/// Why an attempt failed, with its data, so the app words it in the
+/// language of its interface; `Display` is the English text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Problem {
+    #[error("{0} does not exist on the server")]
+    Missing(String),
+    #[error("{done} of {total} bytes received")]
+    Incomplete { done: u64, total: u64 },
+    #[error("the local file changed while it was sent ({done} of {total} bytes)")]
+    LocalChanged { done: u64, total: u64 },
+    #[error("SFTP: the server refused ({0:?})")]
+    Refused(SftpRefusal),
+    /// An error of SSH, SFTP or the local disk, as its library words it.
+    #[error("{0}")]
+    Other(String),
 }
 
 impl JobState {
@@ -228,35 +245,35 @@ pub async fn copy(
 enum Failure {
     Cancelled,
     /// Network trouble: another attempt may work.
-    Retry(String),
-    Fatal(String),
+    Retry(Problem),
+    Fatal(Problem),
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
-        if error.is_retryable() {
-            Failure::Retry(error.to_string())
-        } else {
-            Failure::Fatal(error.to_string())
-        }
+        let problem = match error.sftp_refusal() {
+            Some(refusal) => Problem::Refused(refusal),
+            None => Problem::Other(error.to_string()),
+        };
+        if error.is_retryable() { Failure::Retry(problem) } else { Failure::Fatal(problem) }
     }
 }
 
 /// A local file error is the user's to fix; a remote one usually means the
 /// channel is gone.
 fn local(error: std::io::Error) -> Failure {
-    Failure::Fatal(error.to_string())
+    Failure::Fatal(Problem::Other(error.to_string()))
 }
 
 fn remote(error: std::io::Error) -> Failure {
-    Failure::Retry(error.to_string())
+    Failure::Retry(Problem::Other(error.to_string()))
 }
 
 impl From<CopyError> for Failure {
     fn from(error: CopyError) -> Self {
         match error {
             CopyError::Cancelled => Failure::Cancelled,
-            CopyError::Read(error) | CopyError::Write(error) => Failure::Retry(error.to_string()),
+            CopyError::Read(error) | CopyError::Write(error) => remote(error),
         }
     }
 }
@@ -438,7 +455,7 @@ async fn download(
     let source = sftp
         .stamp(&request.remote)
         .await?
-        .ok_or_else(|| Failure::Fatal(format!("{} não existe no servidor", request.remote)))?;
+        .ok_or_else(|| Failure::Fatal(Problem::Missing(request.remote.clone())))?;
     if let Some(parent) = request.local.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(local)?;
     }
@@ -471,7 +488,7 @@ async fn download(
     drop(writer);
     let done = copied?;
     if done != source.size {
-        return Err(Failure::Retry(format!("{done} de {} bytes recebidos", source.size)));
+        return Err(Failure::Retry(Problem::Incomplete { done, total: source.size }));
     }
     // Windows refuses to rename over an existing file.
     if cfg!(windows) && tokio::fs::metadata(&request.local).await.is_ok() {
@@ -509,10 +526,7 @@ async fn upload(
     // Waits for the server to confirm every write.
     writer.shutdown().await.map_err(remote)?;
     if done != source.size {
-        return Err(Failure::Fatal(format!(
-            "o arquivo local mudou durante o envio ({done} de {} bytes)",
-            source.size
-        )));
+        return Err(Failure::Fatal(Problem::LocalChanged { done, total: source.size }));
     }
     sftp.replace(&part, &request.remote).await?;
     Ok(())
@@ -537,7 +551,7 @@ mod tests {
         let second = queue.push(request("b"));
         assert_eq!(queue.start_next().unwrap().id, first);
         // One job at a time: the second waits until the first ends.
-        queue.set_state(first, JobState::Failed("rede".into()));
+        queue.set_state(first, JobState::Failed(Problem::Other("rede".into())));
         assert_eq!(queue.start_next().unwrap().id, second);
         assert!(queue.start_next().is_none());
 

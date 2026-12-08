@@ -5475,8 +5475,11 @@ async fn open_session(
             error,
             trinect_ssh::Error::HostKeyChanged { .. } | trinect_ssh::Error::HostKeyRejected(_)
         );
-        let failed =
-            SshFailed { reason: format!("SSH: {error}"), refused, password_tried: config.password.is_some() };
+        let failed = SshFailed {
+            reason: format!("SSH: {}", failure::ssh_error(&error)),
+            refused,
+            password_tried: config.password.is_some(),
+        };
         if !target.services.vnc || distrusted {
             if refused {
                 let _ = tx.send(Message::LoginRefused(tab, failed.password_tried));
@@ -5604,7 +5607,8 @@ impl VncTrust {
         let Some(path) = self.known_hosts else {
             return Err(t!("vnc-server-key-rejected", host = host));
         };
-        let file_error = |error: trinect_ssh::Error| format!("{}: {error}", path.display());
+        let file_error =
+            |error: trinect_ssh::Error| format!("{}: {}", path.display(), failure::ssh_error(&error));
         let key = known_hosts::rsa_key(&offered.modulus, &offered.exponent).map_err(file_error)?;
         let fingerprint = known_hosts::fingerprint(&key);
         match known_hosts::check(&path, host, port, &key).map_err(file_error)? {
