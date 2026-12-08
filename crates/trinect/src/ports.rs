@@ -477,13 +477,20 @@ mod tests {
     fn a_forward_whose_connection_dropped_starts_again_on_the_new_one() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
-        let (port, echo) = runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let (port, echo) =
+            runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
         let dir = TempDir::new("ports-restart");
         let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
         let link = Arc::new(Link::new(config, accept_all()));
         let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let forward =
-            Forward { remote: false, listen, host: "127.0.0.1".into(), port: echo, auto: true, note: String::new() };
+        let forward = Forward {
+            remote: false,
+            listen,
+            host: "127.0.0.1".into(),
+            port: echo,
+            auto: true,
+            note: String::new(),
+        };
         let mut ports = runtime.block_on(Ports::connect(Arc::clone(&link), &[forward]));
         assert_eq!(ports.active(), 1);
 

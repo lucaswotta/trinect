@@ -5899,7 +5899,9 @@ mod tests {
         let config = trinect_ssh::Config { port, ..trinect_ssh::Config::new("127.0.0.1", "ops").unwrap() };
         let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
         let sftp = SftpColumn::new(link, app.runtime.handle().clone(), &ctx);
-        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else { unreachable!() };
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
         let sftp = session.sftp.insert(sftp);
         let deadline = Instant::now() + Duration::from_secs(10);
         while sftp.error().is_none() {
@@ -5920,7 +5922,8 @@ mod tests {
         use ports::ssh_server::*;
         let mut app = Trinect::new(Runtime::new().unwrap(), None);
         let runtime = app.runtime.handle().clone();
-        let (port, echo) = runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let (port, echo) =
+            runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
         let dir = TempDir::new("ports-background");
         let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
         let link = Arc::new(Link::new(config, accept_all()));
@@ -5935,7 +5938,9 @@ mod tests {
         };
         let ports = runtime.block_on(ports::Ports::connect(Arc::clone(&link), &[forward]));
         let tunnel = open_session_tab(&mut app, false, false);
-        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tunnel) else { unreachable!() };
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tunnel) else {
+            unreachable!()
+        };
         session.ports = Some(ports);
         // Work goes on in another tab.
         open_session_tab(&mut app, false, true);
