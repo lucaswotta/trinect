@@ -26,6 +26,9 @@ pub struct Preferences {
     /// Tight and ZRLE compression 0..=9; `None` leaves it to the server.
     pub compress_level: Option<u8>,
     pub auto_reconnect: bool,
+    /// Host name, uptime and disk read once after the SSH login, for the
+    /// session header.
+    pub machine_summary: bool,
     /// "Abrir todas" with more connections than this asks first; 0 never
     /// asks.
     pub open_many_ask_above: usize,
@@ -59,6 +62,11 @@ pub struct Preferences {
     /// connection id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_layouts: BTreeMap<String, PinnedLayout>,
+    /// The widths and heights a session of each connection had when it
+    /// closed, by connection id, after a divider was moved; the next
+    /// session of it opens with them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_layouts: BTreeMap<String, Layout>,
 }
 
 /// The columns a connection opens with when its layout is pinned.
@@ -131,6 +139,7 @@ impl Default for Preferences {
             jpeg_quality: None,
             compress_level: None,
             auto_reconnect: true,
+            machine_summary: true,
             open_many_ask_above: 10,
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
@@ -146,6 +155,7 @@ impl Default for Preferences {
             layout: Layout::default(),
             ui_scale: 100,
             pinned_layouts: BTreeMap::new(),
+            column_layouts: BTreeMap::new(),
         }
     }
 }
@@ -460,6 +470,7 @@ mod tests {
             jpeg_quality: Some(6),
             compress_level: Some(2),
             auto_reconnect: false,
+            machine_summary: false,
             open_many_ask_above: 25,
             verbose_log: true,
             thumbnail_quality: ThumbnailQuality::High,
@@ -480,6 +491,10 @@ mod tests {
             pinned_layouts: BTreeMap::from([(
                 "web301".into(),
                 PinnedLayout { minimized: [true, false, false], layout: Layout::default() },
+            )]),
+            column_layouts: BTreeMap::from([(
+                "db117".into(),
+                Layout { ssh_width: 900.0, ..Layout::default() },
             )]),
         };
         let text = toml::to_string_pretty(&prefs).unwrap();

@@ -23,6 +23,7 @@ mod import_view;
 mod keyboard;
 mod local_vault;
 mod logging;
+mod machine_summary;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -52,7 +53,7 @@ mod vault;
 mod vnc_view;
 mod wall;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -74,6 +75,7 @@ use crate::form::ConnectForm;
 use crate::grab::KeyboardGrab;
 use crate::i18n::t;
 use crate::icons::Icon;
+use crate::machine_summary::MachineSummary;
 use crate::notices::{Kind as NoticeKind, Notices};
 use crate::prefs::{Language, Preferences};
 use crate::settings_view::SettingsView;
@@ -222,6 +224,8 @@ struct OpenSession {
     /// Why the terminal and SFTP of the connection are not in this
     /// session: the screen opened and the SSH login did not.
     ssh_failed: Option<SshFailed>,
+    /// Read once after the SSH login, when the preferences ask for it.
+    summary: Option<machine_summary::MachineSummary>,
 }
 
 impl OpenSession {
@@ -266,6 +270,12 @@ struct Columns {
     maximized: Option<(usize, [bool; 3])>,
 }
 
+/// The release key matters only while the screen is shown and may take
+/// the keyboard: in view-only nothing is captured.
+fn takes_keyboard(view: Option<&VncView>, minimized: bool) -> bool {
+    view.is_some_and(|view| !view.view_only) && !minimized
+}
+
 /// Applies a maximize asked in a column bar; showing or minimizing a
 /// column by hand ends the maximized layout, as `toggleCol` of the mockup.
 fn settle_maximized(columns: &mut Columns, before: [bool; 3], request: Option<usize>) {
@@ -299,6 +309,8 @@ enum Message {
     /// was tried. The tab fails too.
     LoginRefused(TabId, bool),
     Session(TabId, Event),
+    /// The machine the SSH login of the tab reaches.
+    Summary(TabId, machine_summary::MachineSummary),
     /// A vault operation in the background ended.
     Vault(Result<(), String>),
     Fonts(Vec<MonoFont>),
@@ -370,6 +382,9 @@ enum TabClick {
     Duplicate(TabId),
     CloseOthers(TabId),
     SaveQuick(TabId),
+    /// Into a window of its own, or back into the tab bar.
+    Detach(TabId),
+    Attach(TabId),
 }
 
 /// The action of a notice of the status bar.
@@ -413,6 +428,21 @@ struct KeyChanged {
     forget: Option<String>,
 }
 
+/// A session in a window of its own: a viewport of this process, so its
+/// connections, transfers and terminal history stay as they are.
+struct SessionWindow {
+    tab: TabId,
+    /// No system shortcut capture: the platform grab belongs to the main
+    /// window, and the keys reach the remote screen through egui.
+    grab: Option<KeyboardGrab>,
+}
+
+impl SessionWindow {
+    fn viewport(&self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("session-window", self.tab))
+    }
+}
+
 struct Trinect {
     runtime: Runtime,
     /// The TCP test of each machine, on request.
@@ -421,6 +451,8 @@ struct Trinect {
     /// focus.
     deferred_input: Vec<egui::Event>,
     sessions: Tabs<Tab>,
+    /// Sessions moved to a window of their own, out of the tab bar.
+    windows: Vec<SessionWindow>,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
     shown: Option<Option<TabId>>,
@@ -565,6 +597,7 @@ impl Trinect {
             checker: port_check::Checker::default(),
             deferred_input: Vec::new(),
             sessions: Tabs::default(),
+            windows: Vec::new(),
             shown: None,
             ctrl: CtrlHold::default(),
             config_dir,
@@ -1003,7 +1036,8 @@ impl Trinect {
         };
         let spawn = self.connect_task(ctx, target);
         if let Some(tab) = self.sessions.get_mut(id) {
-            tab.state = TabState::Connecting(spawn(id));
+            let state = std::mem::replace(&mut tab.state, TabState::Connecting(spawn(id)));
+            remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &state);
         }
     }
 
@@ -1015,6 +1049,8 @@ impl Trinect {
         if let TabState::Connecting(task) = &state {
             task.abort();
         }
+        // A session that drops before its tab closes keeps its columns too.
+        remember_layout(&mut self.prefs.column_layouts, connection.as_deref(), &state);
         self.keep_snapshot(&name, connection.as_deref(), &state);
     }
 
@@ -1254,7 +1290,8 @@ impl Trinect {
 
     fn wall_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool) {
         let ctx = ui.ctx().clone();
-        tab_bar_panel(ui, &self.sessions, self.wall_tab(), numbers, None, click);
+        let away = self.away();
+        tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, None, click);
         let others: Vec<_> = self
             .catalog
             .connections
@@ -1308,7 +1345,12 @@ impl Trinect {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
                     let mut session = session;
-                    session.columns.defaults = self.prefs.layout;
+                    session.columns.defaults = tab
+                        .connection
+                        .as_ref()
+                        .and_then(|id| self.prefs.column_layouts.get(id))
+                        .copied()
+                        .unwrap_or(self.prefs.layout);
                     let saved = tab.connection.as_ref().and_then(|id| self.catalog.get(id));
                     if let (Some(connection), Some((_, view))) = (saved, session.vnc.as_mut()) {
                         view.view_only = self.catalog.opens_view_only(connection);
@@ -1344,6 +1386,11 @@ impl Trinect {
                     let failed = session.ports.as_ref().map(ports::Ports::errors).unwrap_or_default();
                     if !failed.is_empty() {
                         self.notices.error(failed.join(" "), Instant::now());
+                    }
+                    if self.prefs.machine_summary
+                        && let Some(ssh) = &session.ssh
+                    {
+                        read_summary(&self.runtime, &self.tx, ctx, id, Arc::clone(&ssh.link));
                     }
                     tab.state = TabState::Open(session);
                     let connection = tab.connection.clone();
@@ -1390,6 +1437,11 @@ impl Trinect {
                     }
                 }
                 Message::Session(id, event) => self.session_event(ctx, id, event),
+                Message::Summary(id, summary) => {
+                    if let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) {
+                        session.summary = Some(summary);
+                    }
+                }
                 Message::Fonts(fonts) => self.fonts = Some(fonts),
             }
         }
@@ -1455,6 +1507,7 @@ impl Trinect {
     fn close_tab(&mut self, id: TabId) {
         let Some(tab) = self.sessions.close(id) else { return };
         self.keep_snapshot(&tab.name, tab.connection.as_deref(), &tab.state);
+        remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &tab.state);
         match tab.state {
             TabState::Connecting(task) => task.abort(),
             TabState::Failed(_) => {}
@@ -3062,9 +3115,11 @@ impl Trinect {
         let ctx = ui.ctx().clone();
         let dialog_open = self.dialog_open();
         let wall_tab = self.wall_tab();
+        let away = self.away();
         let sessions = &self.sessions;
         let side = Some(!self.catalog_view.rail);
-        let tabs = |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, wall_tab.as_ref(), numbers, side);
+        let tabs =
+            |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, &away, wall_tab.as_ref(), numbers, side);
         let state = |id: &str| {
             sessions
                 .iter()
@@ -3138,9 +3193,10 @@ impl Trinect {
         info.push((t!("session-info-tags"), tags.join(" ")));
         info.retain(|(_, value)| !value.is_empty());
         let pinned = self.prefs.pinned_layouts.contains_key(&connection.id);
-        let custom = columns.is_some_and(|columns| {
-            columns.widths != [0.0; 3] || columns.heights != [0.0; 3] || columns.maximized.is_some()
-        });
+        let custom = self.prefs.column_layouts.contains_key(&connection.id)
+            || columns.is_some_and(|columns| {
+                columns.widths != [0.0; 3] || columns.heights != [0.0; 3] || columns.maximized.is_some()
+            });
         HeadMeta { group: Some(group), info, notes: connection.notes.clone(), pinned, custom }
     }
 
@@ -3152,16 +3208,10 @@ impl Trinect {
         let now = Instant::now();
         match ask {
             LayoutAsk::UseAsDefault => {
-                let widths = stored_or(columns.widths, columns.defaults.widths());
-                let heights = stored_or(columns.heights, columns.defaults.heights());
-                self.prefs.layout = prefs::Layout {
-                    sftp_width: widths[0],
-                    ssh_width: widths[2],
-                    sftp_height: heights[0],
-                    ssh_height: heights[2],
-                };
-                let text =
-                    t!("session-layout-default-done", sftp = widths[0].round(), ssh = widths[2].round());
+                let layout = column_layout(columns);
+                self.prefs.layout = layout;
+                let (sftp, ssh) = (layout.sftp_width.round(), layout.ssh_width.round());
+                let text = t!("session-layout-default-done", sftp = sftp, ssh = ssh);
                 self.notices.push(NoticeKind::Ok, text, None, now);
             }
             LayoutAsk::Pin => {
@@ -3186,6 +3236,7 @@ impl Trinect {
             LayoutAsk::Reset => {
                 if let Some(connection) = &tab.connection {
                     self.prefs.pinned_layouts.remove(connection);
+                    self.prefs.column_layouts.remove(connection);
                 }
                 let services = session.services;
                 let columns = &mut session.columns;
@@ -3198,7 +3249,16 @@ impl Trinect {
         }
     }
 
-    fn session_tab_ui(&mut self, ui: &mut egui::Ui, id: TabId, click: &mut Option<TabClick>, numbers: bool) {
+    /// One session under the tab bar, or alone in its own `window`, with
+    /// the way back to the main window in place of the bar.
+    fn session_tab_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: TabId,
+        click: &mut Option<TabClick>,
+        numbers: bool,
+        window: bool,
+    ) {
         let ctx = ui.ctx().clone();
         // Ctrl+B stays with a terminal or remote screen that holds the keys,
         // where it means something to the remote side (tmux, for one).
@@ -3206,10 +3266,12 @@ impl Trinect {
             && self.settings.is_none()
             && !self.grab.as_ref().is_some_and(KeyboardGrab::is_active);
         let keys = shortcuts::current(&ctx);
-        if keys_free && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Sidebar)) {
+        if !window && keys_free && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Sidebar)) {
             self.session_side = !self.session_side;
         }
-        if self.session_side {
+        if window {
+            window_bar_panel(ui, id, click);
+        } else if self.session_side {
             let (action, picked) = self.catalog_view.session_sidebar(ui, &self.catalog);
             if picked {
                 *click = Some(TabClick::Catalog);
@@ -3218,7 +3280,11 @@ impl Trinect {
                 self.catalog_action(&ctx, action);
             }
         }
-        tab_bar_panel(ui, &self.sessions, self.wall_tab(), numbers, Some(self.session_side), click);
+        if !window {
+            let away = self.away();
+            let side = Some(self.session_side);
+            tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, side, click);
+        }
         let meta = self.sessions.get(id).map(|tab| {
             let columns = match &tab.state {
                 TabState::Open(session) => Some(&session.columns),
@@ -3244,6 +3310,7 @@ impl Trinect {
                     jump: jump.as_ref(),
                     vnc: connection.and_then(vnc_route),
                     ports: None,
+                    summary: None,
                     meta: &meta,
                 };
                 let head = session_head(ui, head);
@@ -3268,6 +3335,7 @@ impl Trinect {
                     jump: jump.as_ref(),
                     vnc: connection.and_then(vnc_route),
                     ports: None,
+                    summary: None,
                     meta: &meta,
                 };
                 let head = session_head(ui, head);
@@ -3457,9 +3525,8 @@ impl Trinect {
         let keys = shortcuts::current(ui.ctx());
         let (sidebar, cycle) = (keys.text(shortcuts::Action::Sidebar), keys.text(shortcuts::Action::Cycle));
         let hint = match self.sessions.active_mut() {
-            // The release key matters only while the screen is shown.
             Some((_, Tab { state: TabState::Open(session), .. }))
-                if session.vnc.is_some() && !session.columns.vnc =>
+                if takes_keyboard(session.vnc.as_ref().map(|(_, view)| &**view), session.columns.vnc) =>
             {
                 Some(t!("status-session-hint-vnc", key = release_key, sidebar = sidebar, cycle = cycle))
             }
@@ -3572,6 +3639,70 @@ impl Trinect {
                     self.editor = Some(ConnectionForm::new(connection, true, &self.catalog.connections));
                 }
             }
+            TabClick::Detach(id) => self.detach(id),
+            TabClick::Attach(id) => self.attach(id),
+        }
+    }
+
+    /// The tabs in windows of their own.
+    fn away(&self) -> Vec<TabId> {
+        self.windows.iter().map(|window| window.tab).collect()
+    }
+
+    fn detach(&mut self, id: TabId) {
+        if self.sessions.get(id).is_none() || self.away().contains(&id) {
+            return;
+        }
+        // Moving releases the keyboard, as switching tabs does.
+        if let Some(grab) = &mut self.grab {
+            grab.set_active(false);
+        }
+        if self.sessions.active() == Some(id) {
+            self.sessions.show_catalog();
+        }
+        self.windows.push(SessionWindow { tab: id, grab: Some(KeyboardGrab::unavailable()) });
+    }
+
+    /// Back into the tab bar of the main window, shown.
+    fn attach(&mut self, id: TabId) {
+        self.windows.retain(|window| window.tab != id);
+        if self.sessions.get(id).is_some() {
+            self.sessions.activate(id);
+            self.wall_shown = false;
+        }
+    }
+
+    /// A tab shown in the main window (Ctrl+number, a notice) that lives in
+    /// a window of its own brings that window to the front instead. Runs
+    /// before the main window draws, so no session is drawn in two windows.
+    fn raise_away_tab(&mut self, ctx: &egui::Context) {
+        let active = self.sessions.active();
+        if let Some(window) = self.windows.iter().find(|window| Some(window.tab) == active) {
+            ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::Focus);
+            self.sessions.show_catalog();
+        }
+    }
+
+    /// Each session in a window of its own, drawn as in the main window
+    /// without the tab bar. Closing the window brings the tab back, so no
+    /// session is left without a window.
+    fn session_windows_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
+        self.windows.retain(|window| self.sessions.get(window.tab).is_some());
+        for index in 0..self.windows.len() {
+            let (id, viewport) = (self.windows[index].tab, self.windows[index].viewport());
+            let name = self.sessions.get(id).map(|tab| tab.name.clone()).unwrap_or_default();
+            let builder = egui::ViewportBuilder::default()
+                .with_title(t!("session-window-title", name = name.as_str()))
+                .with_inner_size([1100.0, 720.0])
+                .with_min_inner_size([480.0, 320.0]);
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    *click = Some(TabClick::Attach(id));
+                }
+                std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
+                self.session_tab_ui(ui, id, click, false, true);
+                std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
+            });
         }
     }
 }
@@ -3601,6 +3732,11 @@ impl eframe::App for Trinect {
                 eprintln!("{error}");
             }
         }
+        // Quitting closes the sessions too.
+        for (_, tab) in self.sessions.iter() {
+            remember_layout(&mut self.prefs.column_layouts, tab.connection.as_deref(), &tab.state);
+        }
+        self.save_prefs_if_changed();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -3622,6 +3758,7 @@ impl eframe::App for Trinect {
         self.grab.get_or_insert_with(|| KeyboardGrab::new(frame, &ctx));
         let numbers = self.tab_shortcuts(&ctx);
         self.help_keys(&ctx);
+        self.raise_away_tab(&ctx);
         self.follow_shown_tab(&ctx);
         self.host_key_ui(&ctx);
         self.key_changed_ui(&ctx);
@@ -3633,17 +3770,39 @@ impl eframe::App for Trinect {
         match self.sessions.active() {
             None if self.wall_shown && self.wall.is_some() => self.wall_ui(ui, &mut click, numbers),
             None => self.home_ui(ui, &mut click, numbers),
-            Some(id) => {
-                self.session_tab_ui(ui, id, &mut click, numbers);
-                self.save_sftp_pin();
-            }
+            Some(id) => self.session_tab_ui(ui, id, &mut click, numbers, false),
         }
+        self.session_windows_ui(&ctx, &mut click);
+        // After the windows too: a tab moved out keeps its SFTP column.
+        self.save_sftp_pin();
         self.dialogs_ui(&ctx);
         if let Some(click) = click {
             self.tab_click(&ctx, click);
         }
         self.return_focus(&ctx, focused);
     }
+}
+
+/// Reads the summary of the machine on a channel of its own, apart from
+/// the terminal; a server that cannot answer leaves the header as is.
+fn read_summary(
+    runtime: &Runtime,
+    tx: &mpsc::Sender<Message>,
+    ctx: &egui::Context,
+    tab: TabId,
+    link: Arc<Link>,
+) {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    runtime.spawn(async move {
+        let ran = async { link.connection().await?.exec(machine_summary::COMMAND, None).await }.await;
+        let summary = ran.ok().and_then(|ran| {
+            MachineSummary::parse(&String::from_utf8_lossy(&ran.output)).filter(|_| ran.code == Some(0))
+        });
+        if let Some(summary) = summary {
+            let _ = tx.send(Message::Summary(tab, summary));
+            ctx.request_repaint();
+        }
+    });
 }
 
 /// The action that opens the catalog connection again, when there is one.
@@ -3667,6 +3826,7 @@ fn tab_state(tab: &Tab) -> &'static str {
 fn tab_bar_panel(
     ui: &mut egui::Ui,
     sessions: &Tabs<Tab>,
+    away: &[TabId],
     wall: Option<WallTab>,
     numbers: bool,
     side: Option<bool>,
@@ -3676,7 +3836,27 @@ fn tab_bar_panel(
         .exact_size(style::TAB_BAR_HEIGHT)
         .resizable(false)
         .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
-        .show(ui, |ui| *click = tab_bar(ui, sessions, wall.as_ref(), numbers, side));
+        .show(ui, |ui| *click = tab_bar(ui, sessions, away, wall.as_ref(), numbers, side));
+}
+
+/// The bar of a session window: its way back to the main window.
+fn window_bar_panel(ui: &mut egui::Ui, id: TabId, click: &mut Option<TabClick>) {
+    egui::Panel::top(egui::Id::unique(("window-bar", id)))
+        .exact_size(style::TAB_BAR_HEIGHT)
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::current(ui.ctx()).panel.color32())
+                .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let back = components::button(t!("tab-menu-back")).icon(Icon::Home);
+                if ui.add(back).on_hover_text(t!("tab-menu-back-hint")).clicked() {
+                    *click = Some(TabClick::Attach(id));
+                }
+            });
+        });
 }
 
 struct WallTab {
@@ -3693,6 +3873,7 @@ struct WallTab {
 fn tab_bar(
     ui: &mut egui::Ui,
     sessions: &Tabs<Tab>,
+    away: &[TabId],
     wall: Option<&WallTab>,
     numbers: bool,
     side: Option<bool>,
@@ -3752,6 +3933,9 @@ fn tab_bar(
             }
             let close = t!("tabs-close");
             for (index, (id, tab)) in sessions.iter().enumerate() {
+                if away.contains(&id) {
+                    continue;
+                }
                 let state = tab_state(tab);
                 let mark = match state {
                     "connected" => components::TabMark::Dot(theme.ok.color32()),
@@ -3809,6 +3993,9 @@ fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
     }
     if quick && open && menu::item(ui, &t!("tab-menu-save"), menu::Item::new(Icon::Star)).clicked() {
         click = Some(TabClick::SaveQuick(id));
+    }
+    if menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked() {
+        click = Some(TabClick::Detach(id));
     }
     menu::separator(ui);
     if menu::item(ui, &t!("tabs-close"), menu::Item::new(Icon::X)).clicked() {
@@ -3892,16 +4079,37 @@ fn quick_connection(session: &OpenSession) -> Connection {
 
 /// The columns of a session as a connection keeps them when pinned.
 fn pinned_layout(columns: &Columns) -> prefs::PinnedLayout {
-    let widths = stored_or(columns.widths, columns.defaults.widths());
-    let heights = stored_or(columns.heights, columns.defaults.heights());
     prefs::PinnedLayout {
         minimized: [columns.sftp, columns.vnc, columns.ssh],
-        layout: prefs::Layout {
-            sftp_width: widths[0],
-            ssh_width: widths[2],
-            sftp_height: heights[0],
-            ssh_height: heights[2],
-        },
+        layout: column_layout(columns),
+    }
+}
+
+/// The widths and heights the columns have, a divider not moved at its
+/// default.
+fn column_layout(columns: &Columns) -> prefs::Layout {
+    let widths = stored_or(columns.widths, columns.defaults.widths());
+    let heights = stored_or(columns.heights, columns.defaults.heights());
+    prefs::Layout {
+        sftp_width: widths[0],
+        ssh_width: widths[2],
+        sftp_height: heights[0],
+        ssh_height: heights[2],
+    }
+}
+
+/// Keeps the columns of a closing session for the next one of its
+/// connection, once a divider was moved: a terminal-only server and a
+/// screen that matters each keep their own widths.
+fn remember_layout(
+    layouts: &mut BTreeMap<String, prefs::Layout>,
+    connection: Option<&str>,
+    state: &TabState,
+) {
+    let (Some(id), TabState::Open(session)) = (connection, state) else { return };
+    let columns = &session.columns;
+    if columns.widths != [0.0; 3] || columns.heights != [0.0; 3] {
+        layouts.insert(id.to_owned(), column_layout(columns));
     }
 }
 
@@ -3964,6 +4172,7 @@ fn session_ui(
             (*tunnel, *vnc, *ssh, session.host.as_str(), encrypted.map(|(rfb, _)| rfb.security.as_str()))
         }),
         ports: session.ports.as_ref().map(|ports| (ports.active(), ports.forwards.len())),
+        summary: session.summary.as_ref(),
         meta,
     };
     let head = session_head(ui, head);
@@ -4882,6 +5091,7 @@ struct Head<'a> {
     vnc: Option<(bool, u16, u16, &'a str, Option<&'a str>)>,
     /// Active forwards, when the session has SSH.
     ports: Option<(usize, usize)>,
+    summary: Option<&'a MachineSummary>,
     meta: &'a HeadMeta,
 }
 
@@ -4931,8 +5141,9 @@ enum LayoutAsk {
 }
 
 /// The pieces of the header that leave for its "…" menu when the window
-/// is narrow, in the order of `data-ov`: ports, jump, VNC route, group.
-const HEAD_OVERFLOW: [u8; 4] = [2, 3, 4, 5];
+/// is narrow, in the order of `data-ov`: ports, jump, VNC route, group,
+/// and first the machine summary.
+const HEAD_OVERFLOW: [u8; 5] = [2, 3, 4, 5, 6];
 
 /// The 40 point header of a session (`.session-head` of the mockup):
 /// state, name, address, the (i) box, group and routes, the columns
@@ -4941,7 +5152,7 @@ const HEAD_OVERFLOW: [u8; 4] = [2, 3, 4, 5];
 fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
     let theme = theme::current(ui.ctx());
     let mut click = HeadClick::default();
-    let Head { tab, state, failed, mut columns, ended, jump, vnc, ports, meta } = head;
+    let Head { tab, state, failed, mut columns, ended, jump, vnc, ports, summary, meta } = head;
     let caption = egui::FontId::proportional(style::TEXT_CAPTION);
     let measure = |ui: &egui::Ui, text: &str, font: egui::FontId| {
         ui.painter().layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER).size().x
@@ -4984,6 +5195,16 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
     let group_label = meta.group.as_ref().map(|group| {
         let label = if group.label.is_empty() { t!("catalog-ungrouped") } else { group.label.clone() };
         if group.read_only { format!("{label} · {}", t!("session-read-only")) } else { label }
+    });
+    let summary = summary.map(|summary| {
+        let text = t!(
+            "session-summary",
+            host = summary.host.as_str(),
+            uptime = summary.uptime_text(),
+            used = summary.disk_used.as_str(),
+            size = summary.disk_size.as_str()
+        );
+        (text, format!("{}\n{}", t!("session-summary-hint"), summary.output))
     });
     egui::Panel::top(egui::Id::unique(("session-head", tab)))
         .exact_size(style::SESSION_HEAD_HEIGHT)
@@ -5029,11 +5250,21 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                         group_label.as_ref().map_or(0.0, |label| meta_width(true, label)),
                         HEAD_OVERFLOW[3],
                     ),
+                    bar::Slot::overflow(
+                        summary.as_ref().map_or(0.0, |(text, _)| meta_width(true, text)),
+                        HEAD_OVERFLOW[4],
+                    ),
                 ];
                 let room = ui.available_width();
                 let mut fit = bar::fit_more(&slots, fixed, room, gap, style::CONTROL_HEIGHT);
                 // Pieces this header does not have never go to the menu.
-                let present = [ports_label.is_some(), via.is_some(), route.is_some(), group_label.is_some()];
+                let present = [
+                    ports_label.is_some(),
+                    via.is_some(),
+                    route.is_some(),
+                    group_label.is_some(),
+                    summary.is_some(),
+                ];
                 for (hidden, present) in fit.hidden.iter_mut().zip(present) {
                     *hidden &= present;
                 }
@@ -5088,6 +5319,11 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                     click.ports |=
                         meta_button(ui, Icon::Plug, label).on_hover_text(t!("session-ports-hint")).clicked();
                 }
+                if let Some((text, hint)) = &summary
+                    && !fit.hidden[4]
+                {
+                    meta_item(ui, Icon::Activity, text).on_hover_text(hint);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let way_out = if ended {
                         components::button(t!("session-close-tab")).icon(Icon::X)
@@ -5110,6 +5346,11 @@ fn session_head(ui: &mut egui::Ui, head: Head<'_>) -> HeadClick {
                             }
                             if fit.hidden[2]
                                 && let Some((_, text, _)) = &route
+                            {
+                                menu::note(ui, text);
+                            }
+                            if fit.hidden[4]
+                                && let Some((text, _)) = &summary
                             {
                                 menu::note(ui, text);
                             }
@@ -5635,7 +5876,17 @@ async fn open_session(
     let vnc = if target.services.vnc {
         let events_tx = tx.clone();
         let repaint = ctx.clone();
+        let shown = vnc_view::Shown::default();
+        let view_shown = shown.clone();
         let on_event = move |event| {
+            // A new frame changes nothing but the screen, which the view
+            // reads from the framebuffer when it is drawn again.
+            if matches!(event, Event::FramebufferUpdated) {
+                if let Some(viewport) = shown.viewport(&repaint) {
+                    repaint.request_repaint_of(viewport);
+                }
+                return;
+            }
             let _ = events_tx.send(Message::Session(tab, event));
             repaint.request_repaint();
         };
@@ -5649,7 +5900,11 @@ async fn open_session(
             }),
         };
         match open_vnc(&target, link, options, on_event, trust).await {
-            Ok(session) => Some((session, Box::new(VncView::new(release_key)))),
+            Ok(session) => {
+                let mut view = Box::new(VncView::new(release_key));
+                view.shown = view_shown;
+                Some((session, view))
+            }
             // The login worked: the terminal and SFTP open without the
             // screen, which a server without VNC never had.
             Err(error) if ssh.is_some() && services.uses_ssh_login() => {
@@ -5691,6 +5946,7 @@ async fn open_session(
         }),
         vnc_failed,
         ssh_failed,
+        summary: None,
         name: target.name,
         address,
         services,
@@ -6151,12 +6407,23 @@ mod tests {
     /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
     /// the screen; nothing is connected.
     fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+        let session = test_session(app, vnc, terminal);
+        app.sessions.open_with(|_| Tab {
+            name: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            connection: None,
+            form: None,
+            state: TabState::Open(Box::new(session)),
+        })
+    }
+
+    fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
         let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
         let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
         let terminal = terminal.then(|| {
             TerminalColumn::new(Arc::clone(&link), app.runtime.handle().clone(), "127.0.0.1".into())
         });
-        let session = OpenSession {
+        OpenSession {
             name: "127.0.0.1".into(),
             address: "ops@127.0.0.1:22".into(),
             services: Services { sftp: false, vnc, ssh: terminal.is_some() },
@@ -6171,14 +6438,119 @@ mod tests {
             vnc_route: vnc.then_some((true, 5900, 22)),
             vnc_failed: None,
             ssh_failed: None,
+            summary: None,
+        }
+    }
+
+    #[test]
+    fn a_session_in_its_own_window_leaves_the_tab_bar_and_comes_back() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, false, true);
+        let other = open_session_tab(&mut app, false, true);
+        app.sessions.activate(tab);
+        app.tab_click(&ctx, TabClick::Detach(tab));
+        app.tab_click(&ctx, TabClick::Detach(tab));
+        assert_eq!(app.away(), [tab], "one window per session");
+        assert_eq!(app.sessions.active(), None, "the main window shows the catalog");
+
+        // Ctrl+number on it brings its window up before the main window
+        // draws, instead of drawing it twice.
+        app.sessions.activate(tab);
+        app.raise_away_tab(&ctx);
+        assert_eq!(app.sessions.active(), None);
+        let mut click = None;
+        let mut frame =
+            ctx.run_ui(egui::RawInput::default(), |ui| app.session_windows_ui(ui.ctx(), &mut click));
+        frame.textures_delta.clear();
+        assert!(app.grab.is_none(), "the main window's grab is put back");
+
+        app.tab_click(&ctx, TabClick::Attach(tab));
+        assert!(app.away().is_empty());
+        assert_eq!(app.sessions.active(), Some(tab));
+
+        // A session closed in its window takes the window with it.
+        app.tab_click(&ctx, TabClick::Detach(other));
+        app.close_tab(other);
+        let mut frame =
+            ctx.run_ui(egui::RawInput::default(), |ui| app.session_windows_ui(ui.ctx(), &mut click));
+        frame.textures_delta.clear();
+        assert!(app.away().is_empty());
+    }
+
+    #[test]
+    fn the_machine_summary_reaches_its_session() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let tab = open_session_tab(&mut app, false, true);
+        let output = "web117\n 10:00:00 up 5 min,  1 user\nFilesystem Size Used Avail Use% Mounted\n/dev/sda1 20G 8G 11G 43% /\n";
+        let summary = MachineSummary::parse(output).unwrap();
+        app.tx.send(Message::Summary(tab, summary.clone())).unwrap();
+        app.handle_messages(&egui::Context::default());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
         };
-        app.sessions.open_with(|_| Tab {
-            name: "127.0.0.1".into(),
+        assert_eq!(session.summary, Some(summary));
+    }
+
+    #[test]
+    fn a_connection_opens_with_the_columns_its_last_session_closed_with() {
+        let runtime = Runtime::new().unwrap();
+        let task = runtime.spawn(async {});
+        let mut app = Trinect::new(runtime, None);
+        let tab = open_session_tab(&mut app, false, true);
+        let untouched = open_session_tab(&mut app, false, true);
+        for id in [tab, untouched] {
+            app.sessions.get_mut(id).unwrap().connection = Some(format!("db{}", id == tab));
+        }
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
+        session.columns.widths[2] = 900.0;
+        app.close_tab(tab);
+        app.close_tab(untouched);
+        let kept = app.prefs.column_layouts.get("dbtrue").copied().unwrap();
+        assert_eq!(kept, prefs::Layout { ssh_width: 900.0, ..app.prefs.layout });
+        assert!(!app.prefs.column_layouts.contains_key("dbfalse"), "no divider moved");
+
+        let again = app.sessions.open_with(|_| Tab {
+            name: "db".into(),
             host: "127.0.0.1".into(),
-            connection: None,
+            connection: Some("dbtrue".into()),
             form: None,
-            state: TabState::Open(Box::new(session)),
-        })
+            state: TabState::Connecting(task),
+        });
+        let session = test_session(&app, false, true);
+        app.tx.send(Message::Connected(again, Box::new(session))).unwrap();
+        app.handle_messages(&egui::Context::default());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(again) else {
+            panic!("the session opened")
+        };
+        assert_eq!(session.columns.defaults, kept);
+    }
+
+    #[test]
+    fn a_session_that_drops_before_its_tab_closes_keeps_its_columns() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let tab = open_session_tab(&mut app, false, true);
+        app.sessions.get_mut(tab).unwrap().connection = Some("db117".into());
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
+        session.columns.widths[2] = 700.0;
+        app.fail(tab, failure::Stage::Lost, "closed".into());
+        app.close_tab(tab);
+        let kept = app.prefs.column_layouts.get("db117").map(|layout| layout.ssh_width);
+        assert_eq!(kept, Some(700.0));
+    }
+
+    #[test]
+    fn the_release_key_hint_needs_a_screen_that_takes_the_keyboard() {
+        let mut view = VncView::new(egui::Key::F12);
+        assert!(takes_keyboard(Some(&view), false));
+        assert!(!takes_keyboard(Some(&view), true), "minimized screen");
+        assert!(!takes_keyboard(None, false), "no screen");
+        view.view_only = true;
+        assert!(!takes_keyboard(Some(&view), false), "view-only captures nothing");
     }
 
     #[test]

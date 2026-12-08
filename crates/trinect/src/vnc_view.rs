@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-use std::sync::PoisonError;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
-    TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand, ViewportId,
 };
 use trinect_rfb::{Changes, Framebuffer, Input, Screen, Session, keysym};
 
@@ -22,6 +22,27 @@ struct RemoteCursor {
 /// transparent.
 fn shows_anything(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0)
+}
+
+/// The pass and window that last drew a screen, shared with the session
+/// task: a new frame repaints only a screen someone sees, so tabs in the
+/// background and minimized columns cost no repaint. The texture catches
+/// up from the framebuffer's accumulated changes when it is drawn again.
+#[derive(Clone, Default)]
+pub struct Shown(Arc<Mutex<Option<(ViewportId, u64)>>>);
+
+impl Shown {
+    fn mark(&self, ctx: &egui::Context) {
+        let drawn = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(drawn);
+    }
+
+    /// The window that drew the screen in its last finished pass, or in
+    /// the one running now.
+    pub fn viewport(&self, ctx: &egui::Context) -> Option<ViewportId> {
+        let (viewport, pass) = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+        (pass + 1 >= ctx.cumulative_pass_nr_for(viewport)).then_some(viewport)
+    }
 }
 
 /// Remote screen widget: keeps the texture in sync with the framebuffer,
@@ -68,6 +89,9 @@ pub struct VncView {
     clipboard_probe: u8,
     was_focused: bool,
     window_was_focused: bool,
+    /// Shared with the session task, which repaints on a new frame only
+    /// while this view is drawn.
+    pub shown: Shown,
 }
 
 impl VncView {
@@ -95,6 +119,7 @@ impl VncView {
             clipboard_probe: 0,
             was_focused: false,
             window_was_focused: false,
+            shown: Shown::default(),
         }
     }
 
@@ -123,6 +148,7 @@ impl VncView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, session: &Session, grab: &mut KeyboardGrab) {
+        self.shown.mark(ui.ctx());
         self.sync_texture(ui.ctx(), session);
         self.sync_cursor(ui.ctx(), session);
         // Black in every theme around the remote screen, as `.viewport` of the mockup.
@@ -922,6 +948,20 @@ mod tests {
         assert_eq!((origin, image.size), ([1, 0], [1, 1]));
         let (origin, image) = texture_patch(&fb, rect, 1);
         assert_eq!((origin, image.size), ([5, 1], [3, 2]));
+    }
+
+    #[test]
+    fn only_a_screen_drawn_in_the_last_pass_asks_for_repaint() {
+        let ctx = egui::Context::default();
+        let shown = Shown::default();
+        assert_eq!(shown.viewport(&ctx), None, "never drawn");
+        ctx.run_ui(RawInput::default(), |ui| shown.mark(ui.ctx())).textures_delta.clear();
+        assert_eq!(shown.viewport(&ctx), Some(ViewportId::ROOT));
+        // Idle: no pass ran since, the screen is still the one in sight.
+        assert_eq!(shown.viewport(&ctx), Some(ViewportId::ROOT));
+        // Another tab drawn in its place.
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        assert_eq!(shown.viewport(&ctx), None);
     }
 
     #[test]
