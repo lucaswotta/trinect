@@ -9,6 +9,7 @@ sftp-read-failed = { $path } não foi lido: { $error }
 sftp-open-local-failed = { $path } não abriu: { $error }
 sftp-edit-in-place = { $remote } foi regravado no lugar: o servidor não permitiu trocá-lo de uma vez, e uma queda durante o envio deixa o arquivo incompleto.
 sftp-invalid-file-name = nome de arquivo inválido
+sftp-no-text-editor = nenhum editor de texto padrão (text/plain) foi encontrado
 sftp-unsafe-names = Nomes recebidos do servidor que não servem como nome de arquivo local foram trocados ou ignorados: { $names }
 sftp-opening = Abrindo o SFTP…
 sftp-up-hint = Pasta acima

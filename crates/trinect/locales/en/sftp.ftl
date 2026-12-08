@@ -9,6 +9,7 @@ sftp-read-failed = Could not read { $path }: { $error }
 sftp-open-local-failed = Could not open { $path }: { $error }
 sftp-edit-in-place = { $remote } was rewritten in place: the server did not allow replacing it at once, and a dropped link during the upload leaves the file incomplete.
 sftp-invalid-file-name = invalid file name
+sftp-no-text-editor = no default text editor (text/plain) was found
 sftp-unsafe-names = Names from the server that are not valid local file names were changed or skipped: { $names }
 sftp-opening = Opening SFTP…
 sftp-up-hint = Parent folder
