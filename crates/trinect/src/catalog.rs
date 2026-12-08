@@ -771,13 +771,23 @@ impl<T: Stored> Store<T> {
     /// Reads the file; when it does not load, the value is the default and
     /// the error says why.
     pub fn open(path: PathBuf) -> (Self, T, Option<String>) {
+        match Self::read(path.clone(), T::load) {
+            Ok((store, value)) => (store, value, None),
+            Err(error) => {
+                let store = Self { stamp: stamp(&path), path, base: T::default(), unreadable: true };
+                (store, T::default(), Some(error))
+            }
+        }
+    }
+
+    /// Reads the file with `load`, which may fill in a missing file; no
+    /// store when it does not load.
+    pub fn read(path: PathBuf, load: impl FnOnce(&Path) -> Result<T, String>) -> Result<(Self, T), String> {
+        // Taken first: a write by another window during the read shows up
+        // as a change at the next save instead of being missed.
         let stamp = stamp(&path);
-        let (value, error) = match T::load(&path) {
-            Ok(value) => (value, None),
-            Err(error) => (T::default(), Some(error)),
-        };
-        let store = Self { path, base: value.clone(), stamp, unreadable: error.is_some() };
-        (store, value, error)
+        let value = load(&path)?;
+        Ok((Self { path, base: value.clone(), stamp, unreadable: false }, value))
     }
 
     pub fn save(&mut self, mine: &T) -> Result<Saved<T>, String> {

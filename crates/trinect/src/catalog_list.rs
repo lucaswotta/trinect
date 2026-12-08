@@ -460,6 +460,7 @@ mod tests {
             source: String::new(),
             mode: crate::team::Mode::Ro,
             synced: None,
+            unloaded: false,
         }];
         let team = Catalog {
             connections: vec![connection("Sensor 01", "198.51.100.111", "Filial Norte/Docas")],
@@ -484,6 +485,7 @@ mod tests {
                 source: String::new(),
                 mode: if id == "n2" { crate::team::Mode::Ro } else { crate::team::Mode::Rw },
                 synced: None,
+                unloaded: false,
             })
             .to_vec();
         let team = |folder: &str| Catalog {
