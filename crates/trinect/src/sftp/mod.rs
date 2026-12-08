@@ -63,6 +63,8 @@ pub fn shell_quote(path: &str) -> String {
 enum Reply {
     Home(String),
     Owners(Owners),
+    /// The end of a file for "Ver".
+    Viewed(Viewer),
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -187,6 +189,18 @@ enum Action {
     Upload(String, Pick),
     Dialog(Dialog),
     CopyPath(String),
+    View(Entry),
+    /// "Acompanhar log": a terminal tab runs the command.
+    Follow(Entry),
+}
+
+/// A file shown read-only, as "Ver" reads it.
+pub struct Viewer {
+    path: String,
+    text: String,
+    /// The file was longer than [`VIEW_MAX_BYTES`]: only its end is shown.
+    cut: bool,
+    search: String,
 }
 
 type Cache = Arc<tokio::sync::Mutex<Option<Arc<Sftp>>>>;
@@ -206,6 +220,9 @@ pub struct SftpColumn {
     /// Keeps the items of the open folder whose names match.
     filter: String,
     owners: Owners,
+    viewer: Option<Viewer>,
+    /// For the terminal column to run in a new tab.
+    terminal_command: Option<String>,
     sort: (Sort, bool),
     /// Size, modified, permissions and owner shown.
     columns: [bool; 4],
@@ -271,6 +288,8 @@ impl SftpColumn {
             path_input: String::new(),
             filter: String::new(),
             owners: Owners::default(),
+            viewer: None,
+            terminal_command: None,
             sort: (Sort::Name, true),
             columns: [true, false, false, false],
             dirs: HashMap::new(),
@@ -540,6 +559,7 @@ impl SftpColumn {
         self.rows = None;
         match reply {
             Reply::Owners(owners) => self.owners = owners,
+            Reply::Viewed(viewer) => self.viewer = Some(viewer),
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
@@ -795,6 +815,99 @@ impl SftpColumn {
         );
     }
 
+    /// The command "Acompanhar log" asked for, taken once.
+    pub fn take_terminal_command(&mut self) -> Option<String> {
+        self.terminal_command.take()
+    }
+
+    /// The session was opened without the SSH terminal to run it in.
+    pub fn no_terminal(&mut self) {
+        self.error = Some(t!("sftp-follow-no-terminal"));
+    }
+
+    /// Reads the end of `entry` for "Ver"; a `.gz` is unpacked on the
+    /// server, which has `gzip` where it rotates logs.
+    fn view(&self, entry: Entry) {
+        let failed = entry.path.clone();
+        if is_gzip(&entry.path) {
+            let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+            let quoted = shell_quote(&entry.path);
+            let command = format!("gzip -dc -- {quoted} | tail -c {VIEW_MAX_BYTES}"); // shell
+            self.runtime.spawn(async move {
+                let result = async { link.connection().await?.exec(&command, None).await }.await;
+                let reply = match result {
+                    Ok(exec) => {
+                        let cut = exec.output.len() as u64 >= VIEW_MAX_BYTES;
+                        Reply::Viewed(Viewer::new(entry.path, &exec.output, cut))
+                    }
+                    Err(error) => Reply::Failed(t!(
+                        "sftp-read-failed",
+                        path = failed.as_str(),
+                        error = readable(&error)
+                    )),
+                };
+                let _ = tx.send(reply);
+                ctx.request_repaint();
+            });
+            return;
+        }
+        self.task(
+            move |error| Reply::Failed(t!("sftp-read-failed", path = failed.as_str(), error = error)),
+            move |sftp| {
+                let path = entry.path.clone();
+                async move {
+                    use tokio::io::AsyncReadExt;
+                    let size = sftp.stamp(&path).await?.map_or(0, |stamp| stamp.size);
+                    let start = size.saturating_sub(VIEW_MAX_BYTES);
+                    let mut bytes = Vec::new();
+                    // A log still being written stops at the size read here.
+                    sftp.open_read(&path, start)
+                        .await?
+                        .take(size - start)
+                        .read_to_end(&mut bytes)
+                        .await
+                        .map_err(trinect_ssh::Error::from)?;
+                    Ok(Reply::Viewed(Viewer::new(path, &bytes, start > 0)))
+                }
+            },
+        );
+    }
+
+    /// The window of "Ver": the text, read-only, and a field that keeps
+    /// the lines with what is typed.
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = &mut self.viewer else { return };
+        let mut close = false;
+        let size = egui::vec2(style::DIALOG_L, ctx.content_rect().height());
+        components::dialog_fixed(ctx, egui::Id::unique("sftp-viewer"), size, |ui| {
+            close |= components::dialog_header(ui, Icon::Eye, sftp::file_name(&viewer.path), Some(&viewer.path), true);
+            components::dialog_body(ui, |ui| {
+                if viewer.cut {
+                    components::note(ui, &t!("sftp-view-cut", size = human_size(VIEW_MAX_BYTES)));
+                }
+                components::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut viewer.search)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(t!("sftp-view-search")),
+                    None,
+                );
+                ui.add_space(style::SPACE_2);
+                let shown = viewer.matching();
+                egui::ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut shown.as_str())
+                            .font(style::monospace(style::TEXT_MONO))
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            });
+        });
+        if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.viewer = None;
+        }
+    }
+
     /// Queues local files and folders to be sent into the remote `dir`.
     fn upload(&mut self, dir: &str, paths: &[PathBuf]) {
         let mut failures = Vec::new();
@@ -956,6 +1069,7 @@ impl SftpColumn {
         }
         self.files_from_system(ui, column);
         self.dialog_ui(ui.ctx());
+        self.viewer_ui(ui.ctx());
     }
 
     /// `.root-bar`: the tree starts elsewhere than `/`, with the way back.
@@ -1507,6 +1621,12 @@ impl SftpColumn {
         if !dir && menu::item(ui, &t!("sftp-menu-open-in-editor"), menu::Item::new(Icon::Edit)).clicked() {
             actions.push(Action::Edit(entry.clone()));
         }
+        if !dir && menu::item(ui, &t!("sftp-menu-view"), menu::Item::new(Icon::Eye)).clicked() {
+            actions.push(Action::View(entry.clone()));
+        }
+        if !dir && menu::item(ui, &t!("sftp-menu-follow-log"), menu::Item::new(Icon::Terminal)).clicked() {
+            actions.push(Action::Follow(entry.clone()));
+        }
         if dir {
             if menu::item(ui, &t!("sftp-menu-upload-here"), menu::Item::new(Icon::Upload)).clicked() {
                 actions.push(Action::Upload(entry.path.clone(), Pick::Files));
@@ -1599,6 +1719,8 @@ impl SftpColumn {
             Action::Upload(dir, pick) => self.pick_upload(dir, pick),
             Action::Dialog(dialog) => self.dialog = Some(dialog),
             Action::CopyPath(path) => ctx.copy_text(path),
+            Action::View(entry) => self.view(entry),
+            Action::Follow(entry) => self.terminal_command = Some(follow_command(&entry.path)),
         }
     }
 
@@ -2316,6 +2438,47 @@ fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
         .unwrap_or(first)
 }
 
+/// How much of the end of a file "Ver" shows.
+const VIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_gzip(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gz")
+}
+
+/// The command of "Acompanhar log": `tail -F` keeps reading across a
+/// rotation; a `.gz` no longer grows and is paged instead.
+fn follow_command(path: &str) -> String {
+    let quoted = shell_quote(path);
+    if is_gzip(path) {
+        format!("gzip -dc -- {quoted} | less") // shell
+    } else {
+        format!("tail -F -n 200 -- {quoted}")
+    }
+}
+
+impl Viewer {
+    /// The text of `bytes`; when `cut`, the first line, likely cut in
+    /// half, is dropped.
+    fn new(path: String, bytes: &[u8], cut: bool) -> Self {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        if cut && let Some(end) = text.find('\n') {
+            text.drain(..=end);
+        }
+        Self { path, text, cut, search: String::new() }
+    }
+
+    /// The lines that contain the search, ignoring case; all without one.
+    fn matching(&self) -> String {
+        let search = self.search.trim().to_lowercase();
+        if search.is_empty() {
+            return self.text.clone();
+        }
+        let lines: Vec<&str> =
+            self.text.lines().filter(|line| line.to_lowercase().contains(&search)).collect();
+        lines.join("\n")
+    }
+}
+
 /// The largest file "Abrir no editor local" reads: it goes whole through
 /// memory, and a bigger one is better downloaded.
 const EDIT_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -2476,6 +2639,21 @@ mod tests {
         assert_eq!(local_name("COM1", true).as_deref(), Some("_COM1"));
         assert_eq!(local_name("console.txt", true).as_deref(), Some("console.txt"));
         assert_eq!(local_name("con.txt", false).as_deref(), Some("con.txt"));
+    }
+
+    #[test]
+    fn a_log_is_followed_and_a_packed_one_paged() {
+        assert_eq!(follow_command("/var/log/syslog"), "tail -F -n 200 -- /var/log/syslog");
+        assert_eq!(follow_command("/var/log/a b.1.GZ"), "gzip -dc -- '/var/log/a b.1.GZ' | less");
+    }
+
+    #[test]
+    fn the_viewer_drops_a_cut_line_and_keeps_matches() {
+        let mut viewer = Viewer::new("/a.log".into(), b"meia linha\nERRO um\nok\nerro dois", true);
+        assert_eq!(viewer.text, "ERRO um\nok\nerro dois");
+        viewer.search = "erro".into();
+        assert_eq!(viewer.matching(), "ERRO um\nerro dois");
+        assert_eq!(Viewer::new("/a".into(), b"inteiro\n", false).text, "inteiro\n");
     }
 
     #[test]

@@ -329,7 +329,8 @@ mod tests {
                 continue;
             }
             for (number, line) in without_tests(&source).lines().enumerate() {
-                if DEVELOPER_ONLY.iter().any(|call| line.contains(call)) {
+                // Commands run on a server, marked `// shell` at the end.
+                if DEVELOPER_ONLY.iter().any(|call| line.contains(call)) || line.trim_end().ends_with("// shell") {
                     continue;
                 }
                 let keys = keys_used(line);

@@ -325,6 +325,8 @@ pub struct TerminalColumn {
     error: Option<String>,
     /// "+" was clicked in the bar; the tab opens with the size of the body.
     new_tab: bool,
+    /// Typed with Enter in the tab `new_tab` opens.
+    new_tab_command: Option<String>,
     /// Saved commands for this connection, set by the app every frame.
     pub saved: Vec<SavedCommand>,
     /// What the bar asked this frame, returned by `show`.
@@ -449,6 +451,7 @@ impl TerminalColumn {
             settings: None,
             error: None,
             new_tab: false,
+            new_tab_command: None,
             saved: Vec::new(),
             request: None,
         }
@@ -609,6 +612,13 @@ impl TerminalColumn {
         }
     }
 
+    /// Opens a tab that runs `command`, as "Acompanhar log" of the SFTP
+    /// column asks.
+    pub fn run_in_new_tab(&mut self, command: String) {
+        self.new_tab = true;
+        self.new_tab_command = Some(command);
+    }
+
     /// Writes `command` at the prompt of the active tab; `run` adds Enter.
     pub fn type_command(&mut self, command: &str, run: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -672,6 +682,10 @@ impl TerminalColumn {
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
             self.tabs[self.active].view.focus_next_frame();
+            // Queued until the shell starts, which then reads it.
+            if let Some(command) = self.new_tab_command.take() {
+                self.type_command(&command, true);
+            }
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             empty_state(ui, body);
