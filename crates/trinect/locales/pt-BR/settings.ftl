@@ -208,6 +208,21 @@ settings-commands-imported = { $count ->
    *[other] { $count } comandos importados de { $path }
 }
 settings-commands-import-failed = importação falhou: { $error }
+settings-vault-title = Cofre local de senhas
+settings-vault-state = Situação
+settings-vault-absent = As senhas ficam no cofre do sistema. Sem Secret Service (sessões mínimas, X remoto), crie aqui um cofre local: um arquivo cifrado com uma senha mestra, pedida de novo a cada abertura do app. Depois de criado, o cofre do sistema deixa de ser usado e as senhas dele não são copiadas.
+settings-vault-locked = O cofre local está bloqueado: as conexões abrem sem as senhas guardadas até você digitar a senha mestra.
+settings-vault-unlocked = Senhas guardadas em { $path }, cifradas com a senha mestra. Bloquear tira a chave da memória até a próxima senha.
+settings-vault-password = Senha mestra
+settings-vault-confirm = Repita a senha
+settings-vault-create = Criar cofre local
+settings-vault-unlock = Desbloquear
+settings-vault-lock = Bloquear
+settings-vault-short = A senha mestra precisa de { $min } caracteres ou mais.
+settings-vault-mismatch = As duas senhas não são iguais.
+settings-vault-created = Cofre local criado e desbloqueado.
+settings-vault-opened = Cofre local desbloqueado.
+settings-vault-closed = Cofre local bloqueado.
 team-file-missing = arquivo não encontrado
 team-file-busy = o arquivo da equipe mudou durante a sincronização várias vezes seguidas; sincronize de novo
 team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.

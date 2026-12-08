@@ -21,6 +21,7 @@ mod icons;
 mod import;
 mod import_view;
 mod keyboard;
+mod local_vault;
 mod logging;
 mod menu;
 mod migrate;
@@ -141,6 +142,7 @@ fn main() -> eframe::Result {
     // language of the preferences.
     if let Some(dir) = &config_dir {
         i18n::set_locale(i18n::Locale::of(Preferences::load(&dir.join(PREFERENCES_FILE)).0.language));
+        local_vault::init(dir);
     }
     let quick = if args.is_empty() {
         None

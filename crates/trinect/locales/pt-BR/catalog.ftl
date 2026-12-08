@@ -141,6 +141,14 @@ address-invalid = endereço inválido: { $input }
 
 ## Cofre (vault.rs)
 vault-error = cofre do sistema: { $error }
+vault-error-unavailable = cofre do sistema indisponível ({ $error }); sem Secret Service, crie o cofre local em Configurações › Conexão
+local-vault-locked = cofre local bloqueado: digite a senha mestra em Configurações › Conexão
+local-vault-wrong-password = senha mestra incorreta, ou o arquivo do cofre local foi alterado
+local-vault-damaged = o arquivo do cofre local não pôde ser lido
+local-vault-replaced = o cofre local foi recriado em outra janela: bloqueie e desbloqueie com a nova senha mestra
+local-vault-exists = já existe um cofre local em { $path }
+local-vault-random = o sistema não deu números aleatórios para cifrar o cofre local
+local-vault-no-folder = sem pasta de configuração para o cofre local
 
 ## Editor de conexão em seções
 editor-pane-general = Geral

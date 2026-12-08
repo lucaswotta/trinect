@@ -1,6 +1,7 @@
 //! Secrets of the catalog connections in the system vault: Secret Service
 //! on Linux, Credential Manager on Windows. Calls may block (an unlock
-//! prompt, D-Bus), so the app makes them off the UI thread.
+//! prompt, D-Bus), so the app makes them off the UI thread. Once a local
+//! vault was created (`local_vault`), the secrets go there instead.
 
 use keyring::Entry;
 
@@ -72,7 +73,14 @@ fn account(connection_id: &str, secret: Secret) -> String {
 }
 
 fn describe(error: keyring::Error) -> String {
-    t!("vault-error", error = error.to_string())
+    match error {
+        // No Secret Service, or one that refused: the local vault is the
+        // way out, so the message points to it.
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+            t!("vault-error-unavailable", error = error.to_string())
+        }
+        error => t!("vault-error", error = error.to_string()),
+    }
 }
 
 fn remove_if_there(store: &impl Store, service: &str, account: &str) -> Result<(), String> {
@@ -83,6 +91,9 @@ fn remove_if_there(store: &impl Store, service: &str, account: &str) -> Result<(
 }
 
 pub fn get(connection_id: &str, secret: Secret) -> Result<Option<String>, String> {
+    if crate::local_vault::in_use() {
+        return crate::local_vault::with(|vault| vault.get(&account(connection_id, secret)));
+    }
     get_in(&System, connection_id, secret)
 }
 
@@ -107,6 +118,14 @@ fn get_in(store: &impl Store, connection_id: &str, secret: Secret) -> Result<Opt
 }
 
 pub fn apply(connection_id: &str, secret: Secret, change: &Change) -> Result<(), String> {
+    if crate::local_vault::in_use() {
+        let account = account(connection_id, secret);
+        return match change {
+            Change::Keep => Ok(()),
+            Change::Set(password) => crate::local_vault::with(|vault| vault.set(&account, Some(password))),
+            Change::Delete => crate::local_vault::with(|vault| vault.set(&account, None)),
+        };
+    }
     apply_in(&System, connection_id, secret, change)
 }
 

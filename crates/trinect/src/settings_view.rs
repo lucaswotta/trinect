@@ -85,6 +85,11 @@ pub struct SettingsView {
     command_file: Option<CommandFile>,
     /// How the last import or export went, under its buttons.
     command_message: Option<(bool, String)>,
+    /// Master password of the local vault being typed, cleared once used.
+    vault_password: String,
+    vault_confirm: String,
+    /// How the last create, unlock or lock of the local vault went.
+    vault_message: Option<(bool, String)>,
     /// The team being synced, set by the app before `show`.
     pub team_syncing: Option<String>,
     /// The last sync that failed: team id and the reason, shown in its row.
@@ -353,6 +358,7 @@ impl SettingsView {
             Pane::Commands => self.commands_ui(ui, catalog),
             Pane::Connection => {
                 self.connection_ui(ui, prefs, catalog);
+                self.local_vault_ui(ui);
                 self.host_keys_ui(ui, prefs);
             }
             Pane::Catalog => {
@@ -492,6 +498,82 @@ impl SettingsView {
             });
         });
         self.ssh_ui(ui, prefs);
+    }
+
+    /// "Cofre local de senhas": created, unlocked or locked here, for
+    /// sessions where the system vault does not answer.
+    fn local_vault_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::local_vault::{self, Status};
+        let status = local_vault::status();
+        let mut run = false;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            components::section_title(ui, &t!("settings-vault-title"));
+            components::form_grid(ui, "local-vault", |ui| {
+                components::form_label(ui, &t!("settings-vault-state"));
+                let path = local_vault::path().map(|path| path.display().to_string()).unwrap_or_default();
+                let text = match status {
+                    Status::Absent => t!("settings-vault-absent"),
+                    Status::Locked => t!("settings-vault-locked"),
+                    Status::Unlocked => t!("settings-vault-unlocked", path = path),
+                };
+                note_box(ui, &text);
+                ui.end_row();
+                if status != Status::Unlocked {
+                    components::form_label(ui, &t!("settings-vault-password"));
+                    let field = egui::TextEdit::singleline(&mut self.vault_password)
+                        .password(true)
+                        .desired_width(TEAM_FIELD);
+                    let field = components::field(ui, field, None);
+                    run |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                }
+                if status == Status::Absent {
+                    components::form_label(ui, &t!("settings-vault-confirm"));
+                    let field = egui::TextEdit::singleline(&mut self.vault_confirm)
+                        .password(true)
+                        .desired_width(TEAM_FIELD);
+                    let field = components::field(ui, field, None);
+                    run |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                }
+                ui.label("");
+                let label = match status {
+                    Status::Absent => t!("settings-vault-create"),
+                    Status::Locked => t!("settings-vault-unlock"),
+                    Status::Unlocked => t!("settings-vault-lock"),
+                };
+                run |= ui.add(components::button(label)).clicked();
+                ui.end_row();
+            });
+            if let Some((ok, message)) = &self.vault_message {
+                let theme = theme::current(ui.ctx());
+                let color = if *ok { theme.ok } else { theme.danger };
+                let text = egui::RichText::new(message).size(style::TEXT_CAPTION).color(color.color32());
+                ui.add(egui::Label::new(text).wrap());
+            }
+        });
+        if !run {
+            return;
+        }
+        let done = match status {
+            Status::Absent => vault_password_error(&self.vault_password, &self.vault_confirm)
+                .map_or_else(|| local_vault::create_here(&self.vault_password), Err)
+                .map(|()| t!("settings-vault-created")),
+            Status::Locked => {
+                local_vault::unlock_here(&self.vault_password).map(|()| t!("settings-vault-opened"))
+            }
+            Status::Unlocked => {
+                local_vault::lock();
+                Ok(t!("settings-vault-closed"))
+            }
+        };
+        self.vault_message = Some(match done {
+            Ok(text) => (true, text),
+            Err(error) => (false, error),
+        });
+        self.vault_password.clear();
+        self.vault_confirm.clear();
     }
 
     fn ssh_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
@@ -1036,6 +1118,17 @@ impl SettingsView {
             ui.add(egui::Label::new(text).wrap());
         }
         added
+    }
+}
+
+/// Why a new master password is refused, if it is.
+fn vault_password_error(password: &str, confirm: &str) -> Option<String> {
+    if password.chars().count() < crate::local_vault::MIN_PASSWORD {
+        Some(t!("settings-vault-short", min = crate::local_vault::MIN_PASSWORD))
+    } else if password != confirm {
+        Some(t!("settings-vault-mismatch"))
+    } else {
+        None
     }
 }
 
@@ -2359,6 +2452,13 @@ mod tests {
         assert_eq!(command_rows(&commands, " SYSTEMCTL "), [2]);
         assert_eq!(command_rows(&commands, "disco"), [1]);
         assert!(command_rows(&commands, "nada").is_empty());
+    }
+
+    #[test]
+    fn a_short_or_mistyped_master_password_is_refused() {
+        assert!(super::vault_password_error("curta", "curta").is_some());
+        assert!(super::vault_password_error("senha mestra", "senha mestre").is_some());
+        assert_eq!(super::vault_password_error("senha mestra", "senha mestra"), None);
     }
 
     #[test]
