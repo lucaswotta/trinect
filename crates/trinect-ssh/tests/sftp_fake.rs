@@ -31,6 +31,8 @@ struct Disk {
     /// Appended to this path each time it is opened, like a log being
     /// written while it is read.
     grows: Option<(String, Vec<u8>)>,
+    /// The server answers the `sftp` subsystem with a failure.
+    refuse_sftp: bool,
 }
 
 impl Disk {
@@ -266,7 +268,8 @@ impl server::Handler for SftpServer {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(stream) = self.channels.remove(&channel).filter(|_| name == "sftp") else {
+        let refused = self.disk.lock().unwrap().refuse_sftp;
+        let Some(stream) = self.channels.remove(&channel).filter(|_| name == "sftp" && !refused) else {
             return session.channel_failure(channel);
         };
         session.channel_success(channel)?;
@@ -320,6 +323,18 @@ async fn wait_done(transfers: &Transfers, id: u64) -> Job {
         assert!(started.elapsed() < Duration::from_secs(30), "sem conclusão: {job:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_refused_subsystem_is_named_without_words() {
+    let dir = TempDir::new("fake-refuse");
+    let disk = Disk::new(&[]);
+    disk.lock().unwrap().refuse_sftp = true;
+    let port = start(&disk).await;
+    let connection = Connection::open(&sftp_config(port, &dir), accept_all()).await.unwrap();
+    let error = connection.sftp().await.err().expect("the subsystem was refused");
+    // The app words the sentence; the crate only names the protocol.
+    assert!(matches!(&error, trinect_ssh::Error::Refused(what) if what == "SFTP"), "{error}");
 }
 
 #[tokio::test]
