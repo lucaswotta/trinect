@@ -2309,6 +2309,7 @@ impl Trinect {
                     self.catalog.upsert(connection);
                 }
                 self.save_catalog();
+                self.catalog_view.imported();
                 self.sessions.show_catalog();
                 self.wall_shown = false;
                 let label = self.catalog.folder_label(&group);
@@ -2482,11 +2483,28 @@ impl Trinect {
         self.remember(ctx, Vec::new());
         let imported = self.catalog.import(imported);
         self.save_catalog();
+        self.catalog_view.imported();
         let mut text = t!("app-imported", count = imported.count, path = path);
         if imported.replaced > 0 {
             text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
         }
         Ok(text)
+    }
+
+    /// Adds the rows the wizard picked as one step to undo.
+    fn apply_import(&mut self, ctx: &egui::Context, wizard: &mut import_view::ImportWizard) {
+        self.remember(ctx, Vec::new());
+        let from = wizard.source_from();
+        let copy_name = |name: &str| t!("import-copy-name", name = name);
+        let notes = t!("import-notes", from = from.clone());
+        let labels = import::Labels { copy_name: &copy_name, notes: &notes };
+        let outcome =
+            import::apply(&mut self.catalog, &wizard.rows, &wizard.choices, &wizard.destination, &labels);
+        self.save_catalog();
+        // The summary's main button only closes the wizard.
+        self.catalog_view.imported();
+        self.notify_undo(t!("import-applied", added = outcome.added, updated = outcome.updated, from = from));
+        wizard.applied(outcome);
     }
 
     fn import_ui(&mut self, ctx: &egui::Context) {
@@ -2496,26 +2514,7 @@ impl Trinect {
             Some(import_view::WizardAction::Close) => self.import = None,
             Some(import_view::WizardAction::Apply) => {
                 let mut wizard = self.import.take().expect("wizard is open");
-                self.remember(ctx, Vec::new());
-                let from = wizard.source_from();
-                let copy_name = |name: &str| t!("import-copy-name", name = name);
-                let notes = t!("import-notes", from = from.clone());
-                let labels = import::Labels { copy_name: &copy_name, notes: &notes };
-                let outcome = import::apply(
-                    &mut self.catalog,
-                    &wizard.rows,
-                    &wizard.choices,
-                    &wizard.destination,
-                    &labels,
-                );
-                self.save_catalog();
-                self.notify_undo(t!(
-                    "import-applied",
-                    added = outcome.added,
-                    updated = outcome.updated,
-                    from = from
-                ));
-                wizard.applied(outcome);
+                self.apply_import(ctx, &mut wizard);
                 self.import = Some(wizard);
             }
             Some(import_view::WizardAction::Undo) => {
@@ -6214,12 +6213,27 @@ mod tests {
         let mut theirs = Connection { name: "Nova".into(), ..mine };
         theirs.host = "192.0.2.40".into();
         Catalog { connections: vec![theirs], ..Catalog::default() }.save(&file).unwrap();
+        app.catalog_view.select("p".into());
         let text = app.import_catalog_file(&egui::Context::default(), &file.to_string_lossy()).unwrap();
+        assert!(app.catalog_view.picked().is_empty(), "the rows picked before are dropped");
         assert!(text.contains(&t!("app-imported-replaced", count = 1)), "{text}");
         assert_eq!(Catalog::load(&dir.join(CATALOG_FILE)).unwrap().get("p").unwrap().name, "Nova");
         let restored = app.undo.undo(&app.catalog).expect("the import is a step");
         assert_eq!(restored.get("p").unwrap().name, "Antiga");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn applying_a_wizard_import_drops_the_rows_picked_before() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let mut picked = Connection::new();
+        picked.id = "p".into();
+        app.catalog.upsert(picked);
+        app.catalog_view.select("p".into());
+        assert!(!app.catalog_view.picked().is_empty());
+        let mut wizard = import_view::ImportWizard::new(import::Source::Csv);
+        app.apply_import(&egui::Context::default(), &mut wizard);
+        assert!(app.catalog_view.picked().is_empty(), "closing the summary leaves no stale picks");
     }
 
     #[test]

@@ -2406,13 +2406,22 @@ impl CatalogView {
         self.picked.iter().filter_map(|id| catalog.get(id)).any(|connection| connection.services.vnc)
     }
 
-    /// Shows the group an import went to, `""` for the whole catalog. The
-    /// rows picked before the import would keep the batch bar offering
-    /// actions on connections that have nothing to do with it.
+    /// Shows the group an import went to, `""` for the whole catalog.
     pub fn show_imported(&mut self, folder: String) {
         self.filter = if folder.is_empty() { Filter::All } else { Filter::Group(folder) };
+        self.imported();
+    }
+
+    /// Drops the rows picked before an import: they would keep the batch
+    /// bar offering actions on connections that have nothing to do with it.
+    pub fn imported(&mut self) {
         self.clear_selection();
         self.anchor = None;
+    }
+
+    #[cfg(test)]
+    pub fn picked(&self) -> &BTreeSet<String> {
+        &self.picked
     }
 
     /// Drops the picked set after a batch action that leaves the catalog.
