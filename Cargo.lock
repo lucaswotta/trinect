@@ -5173,6 +5173,8 @@ dependencies = [
  "des 0.8.1",
  "eax",
  "flate2",
+ "md5",
+ "num-bigint 0.5.1",
  "rand",
  "rsa",
  "rustls",

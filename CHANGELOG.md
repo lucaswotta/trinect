@@ -4,6 +4,10 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Adicionado
+
+- VNC: autenticação Apple Remote Desktop (tipo 30), com que o Compartilhamento de Tela do macOS recebe usuário e senha da conta.
+
 ### Corrigido
 
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
