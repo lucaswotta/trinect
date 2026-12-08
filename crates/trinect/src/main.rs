@@ -263,6 +263,12 @@ fn settle_maximized(columns: &mut Columns, before: [bool; 3], request: Option<us
     }
 }
 
+/// Drops the host key questions no login waits for any more: a stopped
+/// batch or a closed tab ended it, and its answer would go nowhere.
+fn drop_abandoned(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool>)>) {
+    questions.retain(|(_, reply)| !reply.is_closed());
+}
+
 /// The stored size of each position, or its default where none is stored.
 fn stored_or(stored: [f32; 3], defaults: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|position| if stored[position] > 0.0 { stored[position] } else { defaults[position] })
@@ -2554,6 +2560,7 @@ impl Trinect {
     }
 
     fn host_key_ui(&mut self, ctx: &egui::Context) {
+        drop_abandoned(&mut self.host_key_questions);
         let Some((question, _)) = self.host_key_questions.front() else {
             return;
         };
@@ -5605,6 +5612,23 @@ pub(crate) async fn open_vnc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_key_questions_of_ended_logins_are_dropped() {
+        let question = |host: &str| UnknownHostKey {
+            protocol: "SSH",
+            host: host.into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:x".into(),
+        };
+        let (ended, ended_answer) = oneshot::channel();
+        let (waiting, _waiting_answer) = oneshot::channel();
+        let mut questions = VecDeque::from([(question("a"), ended), (question("b"), waiting)]);
+        drop(ended_answer);
+        drop_abandoned(&mut questions);
+        assert_eq!(questions.iter().map(|(q, _)| q.host.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
 
     fn vnc_key(fill: u8) -> trinect_rfb::ServerKey {
         let mut modulus = vec![fill; 256];

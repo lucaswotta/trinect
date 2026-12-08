@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use trinect_ssh::HostKeyPrompt;
 
@@ -58,6 +58,10 @@ pub struct MultiWizard {
     task: Option<JoinHandle<()>>,
     /// Ends the running batch, leaving the result of each machine.
     stop: Arc<Notify>,
+    /// Set when the batch ends early. A host key question waits in a task of
+    /// russh that outlives the aborted login, so the question is withdrawn
+    /// here; it would otherwise stay on screen for a machine already ended.
+    abandoned: watch::Sender<bool>,
     /// Closing while machines run asks first whether to stop them.
     confirm_stop: bool,
 }
@@ -88,6 +92,7 @@ impl MultiWizard {
             ran: Vec::new(),
             task: None,
             stop: Arc::default(),
+            abandoned: watch::Sender::new(false),
             confirm_stop: false,
         };
         let ids = ids.unwrap_or_else(|| wizard.source_ids(catalog, sessions, false));
@@ -234,6 +239,7 @@ impl MultiWizard {
             if stop {
                 self.confirm_stop = false;
                 self.stop.notify_one();
+                self.abandoned.send_replace(true);
             }
             match go {
                 Some(4) => {
@@ -263,6 +269,7 @@ impl MultiWizard {
             && let Some(task) = self.task.take()
         {
             task.abort();
+            self.abandoned.send_replace(true);
         }
         action
     }
@@ -292,7 +299,9 @@ impl MultiWizard {
         let machines: Vec<(Connection, Option<Jump>)> =
             self.ran.iter().map(|c| (c.clone(), Jump::resolve(&c.ssh.jump, &catalog.connections))).collect();
         let machines = Arc::new(machines);
-        let (command, prefs, prompt) = (self.command.trim().to_string(), prefs.clone(), prompt.clone());
+        self.abandoned = watch::Sender::new(false);
+        let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
+        let (command, prefs) = (self.command.trim().to_string(), prefs.clone());
         let login = move |index: usize| {
             let (connection, jump) = machines[index].clone();
             let (command, prefs, prompt, sudo) =
@@ -694,6 +703,20 @@ impl MultiWizard {
     }
 }
 
+/// `prompt`, answered "no" once `abandoned` is set. The question's own
+/// answer is then dropped, which takes it off the queue of the window.
+fn withdrawn_on(prompt: HostKeyPrompt, abandoned: watch::Receiver<bool>) -> HostKeyPrompt {
+    Arc::new(move |question| {
+        let (answer, mut abandoned) = (prompt(question), abandoned.clone());
+        Box::pin(async move {
+            tokio::select! {
+                trust = answer => trust,
+                _ = abandoned.wait_for(|set| *set) => false,
+            }
+        })
+    })
+}
+
 fn ended<'a>(sessions: &'a [OpenSession], id: &str) -> Option<&'a str> {
     let mut of_id = sessions.iter().filter(|s| s.id == id).peekable();
     of_id.peek()?;
@@ -1006,6 +1029,36 @@ pub fn steps(ui: &mut egui::Ui, labels: &[String], current: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopping_withdraws_the_host_key_question() {
+        // As the window's prompt: the question waits on the user's answer.
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let prompt: HostKeyPrompt = Arc::new(move |_| {
+            let (reply, answer) = tokio::sync::oneshot::channel::<bool>();
+            asked_tx.send(reply).unwrap();
+            Box::pin(async move { answer.await.unwrap_or(false) })
+        });
+        let abandoned = watch::Sender::new(false);
+        let wrapped = withdrawn_on(prompt, abandoned.subscribe());
+        let question = trinect_ssh::UnknownHostKey {
+            protocol: "SSH",
+            host: "h".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:x".into(),
+        };
+        let trust = tokio::spawn(wrapped(question.clone()));
+        let reply = asked.recv().await.unwrap();
+        assert!(!reply.is_closed());
+        abandoned.send_replace(true);
+        assert!(!trust.await.unwrap());
+        assert!(reply.is_closed());
+        // A login that reaches the question after the stop has it withdrawn
+        // at once.
+        assert!(!wrapped(question).await);
+        assert!(asked.recv().await.unwrap().is_closed());
+    }
 
     fn session(id: &str, ended: Option<&str>) -> OpenSession {
         OpenSession { id: id.to_string(), ended: ended.map(str::to_string) }
