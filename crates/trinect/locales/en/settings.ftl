@@ -325,6 +325,7 @@ settings-catalog-file = Catalog file
 settings-team-title = Team catalogs
 settings-about-files = Settings
 settings-about-releases = Releases on GitHub
+settings-about-third-party = Third-party licenses
 settings-about-copy = Copy version and system
 settings-about-copied = Copied
 settings-diagnostics-title = Diagnostics

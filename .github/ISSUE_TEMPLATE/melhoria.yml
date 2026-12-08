@@ -1,0 +1,25 @@
+name: Melhoria
+description: Recurso novo ou mudança em algo que já existe
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema
+      description: O que você tenta fazer hoje e onde o Trinect atrapalha ou não ajuda.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposta
+      description: Como deveria funcionar. Se outro programa já faz assim, diga qual.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Critérios de aceite
+      description: Como conferir que a melhoria está pronta.
+      placeholder: |
+        - [ ] ...
