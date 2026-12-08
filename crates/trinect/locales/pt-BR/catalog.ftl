@@ -387,7 +387,14 @@ catalog-connect-before = Conectar a{" "}
 catalog-connect-after = {" "}sem salvar
 catalog-connect-key = Enter
 catalog-empty-filter = Nenhuma conexão neste estado. Troque o filtro de estado para ver as outras.
-catalog-see-all = Ver todas as conexões
+catalog-found-elsewhere = { $count ->
+    [one] 1 conexão com esse texto está fora deste filtro, em outro grupo ou estado.
+   *[other] { $count } conexões com esse texto estão fora deste filtro, em outros grupos ou estados.
+}
+catalog-see-elsewhere = { $count ->
+    [one] Ver 1 no catálogo todo
+   *[other] Ver { $count } no catálogo todo
+}
 catalog-services-hint = O que as três barras querem dizer
 catalog-services-legend = Três barras, sempre na ordem SFTP · VNC · SSH. Cheia: a conexão tem o serviço. Vazada: não tem.
 catalog-services-all = SFTP, VNC e SSH

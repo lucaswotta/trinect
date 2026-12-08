@@ -366,7 +366,14 @@ catalog-connect-before = Connect to{" "}
 catalog-connect-after = {" "}without saving
 catalog-connect-key = Enter
 catalog-empty-filter = No connection in this state. Change the state filter to see the others.
-catalog-see-all = See all connections
+catalog-found-elsewhere = { $count ->
+    [one] 1 connection with this text is outside this filter, in another group or state.
+   *[other] { $count } connections with this text are outside this filter, in other groups or states.
+}
+catalog-see-elsewhere = { $count ->
+    [one] See 1 in the whole catalog
+   *[other] See { $count } in the whole catalog
+}
 catalog-services-hint = What the three bars mean
 catalog-services-legend = Three bars, always in the order SFTP · VNC · SSH. Full: the connection has the service. Outline: it has not.
 catalog-services-all = SFTP, VNC and SSH

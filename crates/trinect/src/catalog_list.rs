@@ -153,6 +153,11 @@ pub fn visible<'a>(
     found
 }
 
+/// Connections the query finds in the whole catalog, whatever the filters.
+pub fn count_matching(catalog: &Catalog, query: &str) -> usize {
+    catalog.connections.iter().filter(|connection| connection.matches(query)).count()
+}
+
 /// Where "Connect to …" goes, read from `user@host`, `host` or `host:port`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickTarget {

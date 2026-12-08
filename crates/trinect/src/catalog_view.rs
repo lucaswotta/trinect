@@ -1458,6 +1458,13 @@ impl CatalogView {
         }
     }
 
+    /// Keeps the search and drops the group and state filters, so what
+    /// it found in other groups is listed.
+    fn see_whole_catalog(&mut self) {
+        self.filter = Filter::All;
+        self.state_filter = StateFilter::All;
+    }
+
     /// `.empty`: a title, a line of text wrapped at 440 points and, where
     /// they help, the two ways to bring connections in.
     fn empty_ui(
@@ -1474,7 +1481,17 @@ impl CatalogView {
             && self.filter == Filter::All
             && self.state_filter == StateFilter::All
             && catalog.connections.is_empty();
-        let (title, text) = if quick {
+        // The search covers only the group picked on the side, so a
+        // connection kept in another one would look missing.
+        let narrowed = self.filter != Filter::All || self.state_filter != StateFilter::All;
+        let elsewhere =
+            if !query.is_empty() && narrowed { catalog_list::count_matching(catalog, &query) } else { 0 };
+        let (title, text) = if elsewhere > 0 {
+            (
+                Some(t!("catalog-nothing-found", query = query.as_str())),
+                t!("catalog-found-elsewhere", count = elsewhere),
+            )
+        } else if quick {
             (None, t!("catalog-quick-no-match", query = query.as_str()))
         } else if !query.is_empty() {
             (Some(t!("catalog-nothing-found", query = query.as_str())), t!("catalog-nothing-found-hint"))
@@ -1522,15 +1539,12 @@ impl CatalogView {
             job.append(&t!("catalog-empty-first-end"), 0.0, body);
         }
         ui.add(centered(job));
-        if quick {
-            return;
-        }
-        let buttons: Vec<(controls::Btn, u8)> = if !query.is_empty() {
-            let mut buttons = vec![(btn(t!("catalog-clear-search")), 0)];
-            if self.filter != Filter::All {
-                buttons.push((btn(t!("catalog-see-all")), 1));
-            }
-            buttons
+        let buttons: Vec<(controls::Btn, u8)> = if elsewhere > 0 {
+            vec![(btn(t!("catalog-see-elsewhere", count = elsewhere)).primary(), 1)]
+        } else if quick {
+            Vec::new()
+        } else if !query.is_empty() {
+            vec![(btn(t!("catalog-clear-search")), 0)]
         } else if matches!(self.filter, Filter::Favorites | Filter::Recent) {
             Vec::new()
         } else {
@@ -1553,11 +1567,7 @@ impl CatalogView {
                 }
                 match what {
                     0 => self.query.clear(),
-                    1 => {
-                        self.query.clear();
-                        self.filter = Filter::All;
-                        self.state_filter = StateFilter::All;
-                    }
+                    1 => self.see_whole_catalog(),
                     2 => *action = Some(CatalogAction::New),
                     _ => *action = Some(CatalogAction::ImportSsh),
                 }
@@ -3684,5 +3694,88 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(view.selected, Some(first));
+    }
+
+    /// Runs one frame of the catalog at `width` and returns the buttons as
+    /// the screen reader sees them: label and place.
+    fn buttons_in_frame(
+        ctx: &egui::Context,
+        view: &mut CatalogView,
+        catalog: &Catalog,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, Rect)> {
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            view.show(ui, catalog, &mut Gallery::new(None), &|_| RowState::Closed, true, |_| {});
+        });
+        output.textures_delta.clear();
+        let update = output.platform_output.accesskit_update.expect("accesskit is on");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+            .filter_map(|(_, node)| {
+                let bounds = node.bounds()?;
+                let rect = Rect::from_min_max(
+                    Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+                    Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
+                );
+                Some((node.label()?.to_string(), rect))
+            })
+            .collect()
+    }
+
+    fn click_at(point: Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(point), button(true), button(false)]
+    }
+
+    /// A search inside a group that only finds connections of another
+    /// group says how many and lists them on a click, search kept.
+    #[test]
+    fn search_points_to_matches_in_other_groups() {
+        let in_group = |name: &str, folder: &str| Connection {
+            name: name.into(),
+            folder: folder.into(),
+            host: "192.0.2.31".into(),
+            ..Connection::new()
+        };
+        let mut catalog = Catalog {
+            connections: vec![in_group("Estação 301", "Filiais"), in_group("Servidor web", "Servidores")],
+            ..Catalog::default()
+        };
+        catalog.normalize();
+        let web = catalog.connections.iter().find(|c| c.name == "Servidor web").unwrap().id.clone();
+        let mut view = CatalogView {
+            filter: Filter::Group("Filiais".into()),
+            query: "web".into(),
+            ..CatalogView::default()
+        };
+        let ctx = egui::Context::default();
+        let label = t!("catalog-see-elsewhere", count = 1);
+        let mut target = None;
+        for _ in 0..3 {
+            target = buttons_in_frame(&ctx, &mut view, &catalog, 1440.0, vec![])
+                .into_iter()
+                .find(|(text, _)| *text == label)
+                .map(|(_, rect)| rect.center());
+        }
+        let target = target.expect("the empty state offers the other groups");
+        buttons_in_frame(&ctx, &mut view, &catalog, 1440.0, click_at(target));
+        buttons_in_frame(&ctx, &mut view, &catalog, 1440.0, vec![]);
+        assert_eq!(view.filter, Filter::All);
+        assert_eq!(view.query, "web");
+        assert_eq!(view.selected, Some(web));
     }
 }
