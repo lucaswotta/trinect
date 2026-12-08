@@ -5,13 +5,15 @@ mod common;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::*;
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode};
 use tokio::net::TcpListener;
-use trinect_ssh::{Config, Connection};
+use trinect_ssh::transfer::{Direction, Job, JobState, Request};
+use trinect_ssh::{Config, Connection, Link, Transfers};
 
 #[derive(Default)]
 struct Disk {
@@ -292,6 +294,18 @@ fn sftp_config(port: u16, dir: &TempDir) -> Config {
     Config { password: Some(PASSWORD.into()), ..config(port, dir) }
 }
 
+async fn wait_done(transfers: &Transfers, id: u64) -> Job {
+    let started = Instant::now();
+    loop {
+        let job = transfers.jobs().into_iter().find(|job| job.id == id).unwrap();
+        if job.state.is_finished() {
+            return job;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "sem conclusão: {job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn write_file_keeps_the_original_when_the_link_drops() {
     let dir = TempDir::new("fake-write");
@@ -325,4 +339,43 @@ async fn write_file_gives_the_temporary_file_the_original_mode() {
     let disk = disk.lock().unwrap();
     assert_eq!(disk.files["/srv/app.conf"], (b"novo".to_vec(), 0o640));
     assert!(!disk.files.contains_key("/srv/app.conf.trinect-tmp"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_does_not_resume_a_part_it_never_truncated() {
+    let dir = TempDir::new("fake-part");
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-part");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("envio.log"), "novo-conteudo").unwrap();
+    // Left by another file of the same name, on each side.
+    std::fs::write(work.join("app.log.part"), "ANTIGO").unwrap();
+    let disk =
+        Disk::new(&[("/srv/app.log", b"novo-conteudo", 0o644), ("/srv/envio.log.part", b"ANTIGO", 0o644)]);
+    let port = start(&disk).await;
+    let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
+    let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
+
+    // The first attempt drops before the part is truncated.
+    disk.lock().unwrap().drop_on = Some(("open", "/srv/app.log".into()));
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: "/srv/app.log".into(),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
+    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"novo-conteudo");
+
+    disk.lock().unwrap().drop_on = Some(("open", "/srv/envio.log.part".into()));
+    let id = transfers.push(Request {
+        direction: Direction::Upload,
+        local: work.join("envio.log"),
+        remote: "/srv/envio.log".into(),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
+    assert_eq!(disk.lock().unwrap().files["/srv/envio.log"].0, b"novo-conteudo");
+
+    std::fs::remove_dir_all(&work).unwrap();
 }

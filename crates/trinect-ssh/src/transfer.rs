@@ -445,7 +445,6 @@ async fn download(
     let part = local_part(&request.local);
     let existing = tokio::fs::metadata(&part).await.ok().map(|metadata| metadata.len());
     let offset = resume_offset(existing, source, first_seen);
-    shared.update(|queue| queue.started(job.id, offset, source));
 
     let mut reader = sftp.open_read(&request.remote, offset).await?;
     let mut writer = tokio::fs::OpenOptions::new()
@@ -458,6 +457,9 @@ async fn download(
     // Drops whatever lies past the offset; at 0, a part left by another job.
     writer.set_len(offset).await.map_err(local)?;
     writer.seek(std::io::SeekFrom::Start(offset)).await.map_err(local)?;
+    // Recorded only now that the part holds nothing but this job's bytes:
+    // a retry trusts the part of an attempt that got this far.
+    shared.update(|queue| queue.started(job.id, offset, source));
     let copied =
         copy(&mut reader, &mut writer, offset, &job.cancel, |done| progress(done, source.size)).await;
     // What reached the file is kept for the next attempt.
@@ -489,11 +491,12 @@ async fn upload(
     let part = format!("{}{PART_SUFFIX}", request.remote);
     let existing = sftp.stamp(&part).await?.map(|stamp| stamp.size);
     let offset = resume_offset(existing, source, first_seen);
-    shared.update(|queue| queue.started(job.id, offset, source));
 
     let mut reader = tokio::fs::File::open(&request.local).await.map_err(local)?;
     reader.seek(std::io::SeekFrom::Start(offset)).await.map_err(local)?;
     let mut writer = sftp.open_write(&part, offset).await?;
+    // After the part is truncated at 0, as for the download.
+    shared.update(|queue| queue.started(job.id, offset, source));
     let done = copy(&mut reader, &mut writer, offset, &job.cancel, |done| progress(done, source.size)).await;
     let done = match done {
         Ok(done) => done,
