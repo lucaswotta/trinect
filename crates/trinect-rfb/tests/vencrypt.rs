@@ -118,7 +118,7 @@ async fn x509_vnc_verifies_certificate_and_runs_vnc_auth() {
 async fn x509_rejects_certificate_for_another_name() {
     let config = Config { password: Some("teste123".into()), tls: x509("vnc.example"), ..Config::default() };
     let (result, _, _) = run(vec![X509_VNC], config).await;
-    assert!(matches!(result, Err(Error::Tls(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::CertificateRejected(_))), "{result:?}");
 }
 
 /// Without a CA anyone in the path can answer TLSPlain with a certificate

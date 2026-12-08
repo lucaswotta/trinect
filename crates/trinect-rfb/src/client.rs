@@ -55,10 +55,41 @@ pub enum Error {
     PasswordRequired,
     #[error("server requires a user name")]
     UsernameRequired,
-    #[error("authentication failed: {0}")]
+    /// The reason the server gave; empty when it gives none (RFB 3.3 and
+    /// 3.7).
+    #[error("authentication failed: {}", if .0.is_empty() { "wrong password" } else { .0.as_str() })]
     AuthFailed(String),
+    /// RSA-AES carries the user name and the password in at most 255 bytes
+    /// each.
+    #[error("the user name or the password is longer than 255 bytes")]
+    CredentialTooLong,
     #[error("TLS: {0}")]
     Tls(String),
+    /// The server offers only the VeNCrypt X509 subtypes, which need the CA
+    /// that signed its certificate.
+    #[error("server only offers X509 subtypes; configure the CA certificate")]
+    CaRequired,
+    /// The configured CA could not be read as PEM certificates.
+    #[error("CA certificate: {0}")]
+    InvalidCa(String),
+    /// The certificate of an X509 subtype did not pass the configured CA or
+    /// is for another name.
+    #[error("server certificate rejected: {0}")]
+    CertificateRejected(String),
+    /// The server offers only TLSPlain, which would send the password to a
+    /// server whose certificate is not checked.
+    #[error(
+        "server only offers TLSPlain, which would send the password to a server whose certificate is not \
+         checked"
+    )]
+    PlainWithoutCa,
+    /// The TLS subtype failed the handshake, most likely because the server
+    /// runs anonymous Diffie-Hellman, which rustls does not implement.
+    #[error(
+        "TLS handshake for {0} failed; the server likely requires anonymous TLS, which is not implemented: \
+         configure its CA to use an X509 subtype"
+    )]
+    AnonymousTls(String),
     #[error("server stopped responding")]
     Timeout,
     #[error("protocol violation: {0}")]
@@ -646,7 +677,7 @@ async fn check_security_result<S: AsyncRead + AsyncWrite + Unpin>(
     if stream.read_u32().await? == 0 {
         return Ok(());
     }
-    let reason = if minor == 8 { read_string(stream).await? } else { "wrong password".into() };
+    let reason = if minor == 8 { read_string(stream).await? } else { String::new() };
     Err(Error::AuthFailed(reason))
 }
 

@@ -127,7 +127,7 @@ pub(crate) async fn negotiate(
     outgoing.write_frame(&mut stream, &client_hash).await?;
     stream.flush().await?;
     if incoming.read_frame(&mut stream).await? != server_hash {
-        return Err(Error::AuthFailed("the server's key confirmation does not match".into()));
+        return Err(Error::Protocol("the server's key confirmation does not match".into()));
     }
 
     let subtype = incoming.read_frame(&mut stream).await?;
@@ -187,9 +187,8 @@ fn digest<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
 
 fn credentials(username: &str, password: &str) -> Result<Vec<u8>, Error> {
     let mut message = Vec::with_capacity(2 + username.len() + password.len());
-    for (field, value) in [("user name", username), ("password", password)] {
-        let length = u8::try_from(value.len())
-            .map_err(|_| Error::AuthFailed(format!("the {field} is longer than 255 bytes")))?;
+    for value in [username, password] {
+        let length = u8::try_from(value.len()).map_err(|_| Error::CredentialTooLong)?;
         message.push(length);
         message.extend_from_slice(value.as_bytes());
     }

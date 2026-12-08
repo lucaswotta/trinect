@@ -88,15 +88,11 @@ fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> 
         offered.iter().any(|code| *code == TLS_VNC || (has_ca && matches!(*code, X509_VNC | X509_PLAIN)));
     let only_x509 = offered.iter().all(|code| matches!(*code, X509_NONE | X509_VNC | X509_PLAIN));
     Err(if only_x509 && !has_ca {
-        Error::Tls("server only offers X509 subtypes; configure the CA certificate".into())
+        Error::CaRequired
     } else if wants_credentials {
         Error::PasswordRequired
     } else if offered.contains(&TLS_PLAIN) {
-        Error::Tls(
-            "server only offers TLSPlain, which would send the password to a server whose \
-             certificate is not checked"
-                .into(),
-        )
+        Error::PlainWithoutCa
     } else {
         Error::NoSupportedSecurity(offered.to_vec())
     })
@@ -139,11 +135,9 @@ pub(crate) async fn negotiate(
     let mut tls =
         TlsConnector::from(Arc::new(tls_config)).connect(server_name, stream).await.map_err(|error| {
             match tls_error(error) {
-                Error::Tls(reason) if !x509 && reason.contains("HandshakeFailure") => Error::Tls(format!(
-                    "{reason}; the server likely requires anonymous TLS (ADH) for {}, which rustls does not \
-                 implement: configure its CA to use an X509 subtype",
-                    subtype_name(chosen)
-                )),
+                Error::Tls(reason) if !x509 && reason.contains("HandshakeFailure") => {
+                    Error::AnonymousTls(subtype_name(chosen).into())
+                }
                 other => other,
             }
         })?;
@@ -169,6 +163,7 @@ pub(crate) async fn negotiate(
 /// they leave the I/O error class.
 fn tls_error(error: std::io::Error) -> Error {
     match error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        Some(tls @ rustls::Error::InvalidCertificate(_)) => Error::CertificateRejected(tls.to_string()),
         Some(tls) => Error::Tls(tls.to_string()),
         None => Error::Io(error),
     }
@@ -187,11 +182,11 @@ fn client_config(x509: bool, config: &Config) -> Result<ClientConfig, Error> {
         let pem = config.tls.ca_pem.as_deref().unwrap_or_default();
         let mut roots = RootCertStore::empty();
         for certificate in CertificateDer::pem_slice_iter(pem) {
-            let certificate = certificate.map_err(|error| Error::Tls(format!("CA certificate: {error}")))?;
-            roots.add(certificate).map_err(|error| Error::Tls(format!("CA certificate: {error}")))?;
+            let certificate = certificate.map_err(|error| Error::InvalidCa(error.to_string()))?;
+            roots.add(certificate).map_err(|error| Error::InvalidCa(error.to_string()))?;
         }
         if roots.is_empty() {
-            return Err(Error::Tls("no certificate in the configured CA PEM".into()));
+            return Err(Error::InvalidCa("no certificate in the PEM".into()));
         }
         builder.with_root_certificates(roots).with_no_client_auth()
     } else {
@@ -271,9 +266,12 @@ mod tests {
 
     #[test]
     fn explains_missing_ca_or_password() {
-        assert!(matches!(choose(&[X509_VNC], &config(None, Some("p"), false)), Err(Error::Tls(_))));
+        assert!(matches!(choose(&[X509_VNC], &config(None, Some("p"), false)), Err(Error::CaRequired)));
         assert!(matches!(choose(&[TLS_VNC], &config(None, None, false)), Err(Error::PasswordRequired)));
-        assert!(matches!(choose(&[TLS_PLAIN], &config(Some("u"), Some("p"), true)), Err(Error::Tls(_))));
+        assert!(matches!(
+            choose(&[TLS_PLAIN], &config(Some("u"), Some("p"), true)),
+            Err(Error::PlainWithoutCa)
+        ));
     }
 
     #[test]
@@ -284,7 +282,7 @@ mod tests {
         };
         assert_eq!(chosen(&[TLS_PLAIN, TLS_VNC, TLS_NONE], &both), Some(TLS_VNC));
         assert_eq!(chosen(&[TLS_PLAIN, TLS_NONE], &both), Some(TLS_NONE));
-        assert!(matches!(choose(&[TLS_PLAIN], &both), Err(Error::Tls(_))));
+        assert!(matches!(choose(&[TLS_PLAIN], &both), Err(Error::PlainWithoutCa)));
         assert_eq!(chosen(&[TLS_PLAIN, X509_PLAIN], &config(Some("u"), Some("p"), true)), Some(X509_PLAIN));
     }
 }
