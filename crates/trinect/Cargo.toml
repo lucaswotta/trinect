@@ -69,6 +69,7 @@ extended-description = "Opens VNC, SSH and SFTP for the same host in one window,
 assets = [
     ["target/release/trinect", "usr/bin/", "755"],
     ["assets/linux/io.github.lucaswotta.Trinect.desktop", "usr/share/applications/", "644"],
+    ["assets/linux/io.github.lucaswotta.Trinect.metainfo.xml", "usr/share/metainfo/", "644"],
     ["assets/icon/io.github.lucaswotta.Trinect.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["assets/icon/io.github.lucaswotta.Trinect.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["../../README.md", "usr/share/doc/trinect/", "644"],

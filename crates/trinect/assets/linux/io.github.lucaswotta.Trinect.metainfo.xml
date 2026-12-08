@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The newest <release> names the crate version: release.yml fails a tag
+     that does not match it. -->
+<component type="desktop-application">
+  <id>io.github.lucaswotta.Trinect</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+
+  <name>Trinect</name>
+  <summary>VNC, SSH and SFTP for the same host in one window</summary>
+  <summary xml:lang="pt-BR">VNC, SSH e SFTP para o mesmo host numa janela</summary>
+
+  <developer id="io.github.lucaswotta">
+    <name>Lucas Motta</name>
+  </developer>
+
+  <description>
+    <p>
+      Trinect opens the remote screen, the terminal and the files of a machine side by side.
+      Each connection of the catalog marks the services it uses; SFTP and the terminal share
+      one SSH connection, and VNC goes through its tunnel.
+    </p>
+    <p xml:lang="pt-BR">
+      O Trinect abre a tela remota, o terminal e os arquivos de uma máquina lado a lado.
+      Cada conexão do catálogo marca os serviços que usa; SFTP e terminal compartilham a
+      mesma conexão SSH, e o VNC passa pelo túnel dela.
+    </p>
+    <ul>
+      <li>Catalog with nested groups, tags, favorites and a wall of live screens</li>
+      <li xml:lang="pt-BR">Catálogo com grupos aninhados, tags, favoritos e um mural de telas ao vivo</li>
+      <li>SSH terminal with tabs, saved commands, jump hosts and port forwarding</li>
+      <li xml:lang="pt-BR">Terminal SSH com abas, comandos salvos, host de salto e redirecionamento de portas</li>
+      <li>SFTP tree that follows the terminal and resumes interrupted transfers</li>
+      <li xml:lang="pt-BR">Árvore SFTP que segue o terminal e retoma transferências interrompidas</li>
+      <li>VNC with VeNCrypt, RealVNC RSA-AES, Tight and ZRLE</li>
+      <li xml:lang="pt-BR">VNC com VeNCrypt, RSA-AES do RealVNC, Tight e ZRLE</li>
+      <li>Commands run on several machines at once</li>
+      <li xml:lang="pt-BR">Comandos executados em várias máquinas de uma vez</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.lucaswotta.Trinect.desktop</launchable>
+  <provides>
+    <binary>trinect</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/lucaswotta/trinect</url>
+  <url type="bugtracker">https://github.com/lucaswotta/trinect/issues</url>
+  <url type="vcs-browser">https://github.com/lucaswotta/trinect</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Session with SFTP, VNC and SSH side by side</caption>
+      <image>https://raw.githubusercontent.com/lucaswotta/trinect/main/docs/media/sessao.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Catalog grid with the last screen of each machine</caption>
+      <image>https://raw.githubusercontent.com/lucaswotta/trinect/main/docs/media/catalogo.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Wall of live screens</caption>
+      <image>https://raw.githubusercontent.com/lucaswotta/trinect/main/docs/media/mural.png</image>
+    </screenshot>
+  </screenshots>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.0.1-beta" date="2026-12-03" type="development">
+      <url type="details">https://github.com/lucaswotta/trinect/releases/tag/v0.0.1-beta</url>
+    </release>
+  </releases>
+</component>
