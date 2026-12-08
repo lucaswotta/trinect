@@ -29,11 +29,35 @@ use crate::{bar, menu, style, theme};
 pub struct RemotePath(pub String);
 
 /// `path` as one shell word: unchanged when it has no special characters,
-/// single-quoted otherwise.
+/// single-quoted otherwise. A control character goes as `\xNN` inside
+/// `$'...'`: the line editor acts on a raw one, such as Ctrl+U or CR, before
+/// the shell sees any quote.
 pub fn shell_quote(path: &str) -> String {
     let plain =
         !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
-    if plain { path.to_string() } else { format!("'{}'", path.replace('\'', r"'\''")) }
+    if plain {
+        return path.to_string();
+    }
+    if !path.chars().any(char::is_control) {
+        return format!("'{}'", path.replace('\'', r"'\''"));
+    }
+    let mut quoted = String::from("$'");
+    for c in path.chars() {
+        match c {
+            '\\' | '\'' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            c if c.is_control() => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    quoted.push_str(&format!("\\x{byte:02x}"));
+                }
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 enum Reply {
@@ -2358,6 +2382,11 @@ mod tests {
         assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
         assert_eq!(shell_quote("/tmp/$HOME;rm"), "'/tmp/$HOME;rm'");
+        // Ctrl+U, CR, LF and ESC would reach the line editor as keys.
+        assert_eq!(shell_quote("/tmp/a\x15id > /tmp/pwned\r"), r"$'/tmp/a\x15id > /tmp/pwned\x0d'");
+        assert_eq!(shell_quote("/tmp/a\nb\x1b[201~c"), r"$'/tmp/a\x0ab\x1b[201~c'");
+        assert_eq!(shell_quote("/tmp/it's\\\x7f"), r"$'/tmp/it\'s\\\x7f'");
+        assert_eq!(shell_quote("/tmp/\u{85}"), r"$'/tmp/\xc2\x85'");
     }
 
     #[test]

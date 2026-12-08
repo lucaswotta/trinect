@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Config as TermConfig;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -690,7 +690,11 @@ impl TerminalColumn {
             self.error = tab.set_log(&self.session_name, true).err();
         }
         if let Some(path) = sftp_drop(ui, available) {
-            let _ = commands.send(Command::Write(format!("{} ", shell_quote(&path.0)).into_bytes()));
+            // As a paste, so the name lands as text even where the shell
+            // has no `$'...'`.
+            let bracketed = lock(&shared.term).mode().contains(TermMode::BRACKETED_PASTE);
+            let text = format!("{} ", shell_quote(&path.0));
+            let _ = commands.send(Command::Write(keys::paste_bytes(&text, bracketed)));
         }
         if let TabStatus::Opening | TabStatus::Closed(_) = &status {
             let text = match &status {
