@@ -191,6 +191,38 @@ settings-command-confirm-always = Always asks: the command has { $words }
 settings-command-add = Command
 settings-command-new = New command
 settings-command-deleted = Command { $name } deleted.
+settings-command-name-hint = Name in the menu, such as Disk space
+settings-command-line-hint = Command to send, such as df -h
+settings-commands-vars = Variables filled in when sent: { "{date}" }, { "{host}" }, { "{name}" }, { "{group}" } and one per key=value tag of the connection, such as { "{store}" } from store=232.
+settings-commands-import = Import
+settings-commands-export = Export
+settings-commands-file = TOML file of the command library
+settings-commands-exported = { $count ->
+    [one] 1 command exported to { $path }
+   *[other] { $count } commands exported to { $path }
+}
+settings-commands-export-failed = export failed: { $error }
+settings-commands-imported = { $count ->
+    [0] No new command in { $path }
+    [one] 1 command imported from { $path }
+   *[other] { $count } commands imported from { $path }
+}
+settings-commands-import-failed = import failed: { $error }
+settings-vault-title = Local password vault
+settings-vault-state = State
+settings-vault-absent = Passwords are kept in the system vault. Without Secret Service (minimal sessions, remote X), create a local vault here: a file sealed with a master password, asked again each time the app opens. Once created, the system vault is no longer used and its passwords are not copied.
+settings-vault-locked = The local vault is locked: connections open without the saved passwords until you type the master password.
+settings-vault-unlocked = Passwords kept in { $path }, sealed with the master password. Locking takes the key out of memory until the next password.
+settings-vault-password = Master password
+settings-vault-confirm = Repeat the password
+settings-vault-create = Create local vault
+settings-vault-unlock = Unlock
+settings-vault-lock = Lock
+settings-vault-short = The master password needs { $min } characters or more.
+settings-vault-mismatch = The two passwords are not the same.
+settings-vault-created = Local vault created and unlocked.
+settings-vault-opened = Local vault unlocked.
+settings-vault-closed = Local vault locked.
 team-file-missing = file not found
 team-file-busy = the team file changed during the sync several times in a row; sync again
 team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor synced until the file loads.

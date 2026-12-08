@@ -334,24 +334,32 @@ impl MultiWizard {
         let fetch_to = self.fetch.then(|| self.fetch_to.lock().expect("fetch folder lock poisoned").clone());
         let login = move |index: usize, output| {
             let (connection, jump) = machines[index].clone();
-            let (command, prefs, prompt, sudo) =
-                (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
+            // Each machine gets its own `{host}`, `{nome}` and tags, in a
+            // command or in the path of a download.
+            let command =
+                crate::terminal::vars::expand(&command, &crate::terminal::vars::Vars::of(&connection));
+            let (prefs, prompt, sudo) = (prefs.clone(), prompt.clone(), sudo.clone());
             let folder = fetch_to
                 .as_ref()
                 .map(|base| multi_run::machine_folder(base, &connection.folder, &connection.name));
             async move {
-                let target = tokio::task::spawn_blocking(move || {
-                    let secrets = Secrets::load(&connection.id, &connection.inherited_vaults).0;
+                let (target, vault_error) = tokio::task::spawn_blocking(move || {
+                    let (secrets, vault_error) = Secrets::load(&connection.id, &connection.inherited_vaults);
                     Target::from_connection(&connection, &prefs, secrets, jump)
+                        .map(|target| (target, vault_error))
                 })
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                let job: Job = match folder {
-                    Some(folder) => Box::pin(multi_run::fetch(&config, prompt, command, folder).await?),
-                    None => Box::pin(multi_run::login(&config, prompt, command, sudo, output).await?),
+                let job = match folder {
+                    Some(folder) => {
+                        multi_run::fetch(&config, prompt, command, folder).await.map(|job| Box::pin(job) as Job)
+                    }
+                    None => multi_run::login(&config, prompt, command, sudo, output)
+                        .await
+                        .map(|job| Box::pin(job) as Job),
                 };
-                Ok(job)
+                job.map_err(|error| with_vault_error(error, vault_error.as_deref()))
             }
         };
         let plan = Plan {
@@ -542,8 +550,11 @@ impl MultiWizard {
             }
         });
         let folders: Vec<String> = self.targets(catalog).iter().map(|c| c.folder.clone()).collect();
-        let saved: Vec<_> =
-            catalog.commands.iter().filter(|x| folders.iter().all(|f| x.applies_to(f))).collect();
+        let saved: Vec<_> = catalog
+            .commands
+            .iter()
+            .filter(|x| !x.is_blank() && folders.iter().all(|f| x.applies_to(f)))
+            .collect();
         if !saved.is_empty() {
             ui.label(RichText::new(t!("multi-saved")).size(style::TEXT_CAPTION).weak());
             ui.horizontal_wrapped(|ui| {
@@ -793,6 +804,15 @@ impl MultiWizard {
             self.start(again, &ctx, &catalog, prefs, runtime, prompt);
         }
         action
+    }
+}
+
+/// A login refused may come from a password the vault did not give: the
+/// vault error goes with it, as when a session opens.
+fn with_vault_error(error: String, vault_error: Option<&str>) -> String {
+    match vault_error {
+        Some(vault) => t!("multi-error-with-vault", error = error, vault = vault),
+        None => error,
     }
 }
 
@@ -1122,6 +1142,13 @@ pub fn steps(ui: &mut egui::Ui, labels: &[String], current: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_login_says_the_vault_did_not_answer() {
+        assert_eq!(with_vault_error("recusado".into(), None), "recusado");
+        let text = with_vault_error("recusado".into(), Some("cofre bloqueado"));
+        assert!(text.contains("recusado") && text.contains("cofre bloqueado"), "{text}");
+    }
 
     #[tokio::test]
     async fn stopping_withdraws_the_host_key_question() {

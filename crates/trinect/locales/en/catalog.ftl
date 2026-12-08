@@ -135,6 +135,14 @@ address-invalid = invalid address: { $input }
 
 ## Vault (vault.rs)
 vault-error = system vault: { $error }
+vault-error-unavailable = system vault unavailable ({ $error }); without Secret Service, create the local vault in Settings › Connection
+local-vault-locked = local vault locked: type the master password in Settings › Connection
+local-vault-wrong-password = wrong master password, or the local vault file was changed
+local-vault-damaged = the local vault file could not be read
+local-vault-replaced = the local vault was made again in another window: lock and unlock it with the new master password
+local-vault-exists = a local vault already exists at { $path }
+local-vault-random = the system gave no random numbers to seal the local vault
+local-vault-no-folder = no configuration folder for the local vault
 
 ## Connection editor in sections
 editor-pane-general = General

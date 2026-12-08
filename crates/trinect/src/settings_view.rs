@@ -81,6 +81,15 @@ pub struct SettingsView {
     command_filter: String,
     /// Index of the saved command being edited under the list.
     command_open: Option<usize>,
+    /// The library file being imported or exported.
+    command_file: Option<CommandFile>,
+    /// How the last import or export went, under its buttons.
+    command_message: Option<(bool, String)>,
+    /// Master password of the local vault being typed, cleared once used.
+    vault_password: String,
+    vault_confirm: String,
+    /// How the last create, unlock or lock of the local vault went.
+    vault_message: Option<(bool, String)>,
     /// The team being synced, set by the app before `show`.
     pub team_syncing: Option<String>,
     /// The last sync that failed: team id and the reason, shown in its row.
@@ -349,6 +358,7 @@ impl SettingsView {
             Pane::Commands => self.commands_ui(ui, catalog),
             Pane::Connection => {
                 self.connection_ui(ui, prefs, catalog);
+                self.local_vault_ui(ui);
                 self.host_keys_ui(ui, prefs);
             }
             Pane::Catalog => {
@@ -488,6 +498,82 @@ impl SettingsView {
             });
         });
         self.ssh_ui(ui, prefs);
+    }
+
+    /// "Cofre local de senhas": created, unlocked or locked here, for
+    /// sessions where the system vault does not answer.
+    fn local_vault_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::local_vault::{self, Status};
+        let status = local_vault::status();
+        let mut run = false;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            components::section_title(ui, &t!("settings-vault-title"));
+            components::form_grid(ui, "local-vault", |ui| {
+                components::form_label(ui, &t!("settings-vault-state"));
+                let path = local_vault::path().map(|path| path.display().to_string()).unwrap_or_default();
+                let text = match status {
+                    Status::Absent => t!("settings-vault-absent"),
+                    Status::Locked => t!("settings-vault-locked"),
+                    Status::Unlocked => t!("settings-vault-unlocked", path = path),
+                };
+                note_box(ui, &text);
+                ui.end_row();
+                if status != Status::Unlocked {
+                    components::form_label(ui, &t!("settings-vault-password"));
+                    let field = egui::TextEdit::singleline(&mut self.vault_password)
+                        .password(true)
+                        .desired_width(TEAM_FIELD);
+                    let field = components::field(ui, field, None);
+                    run |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                }
+                if status == Status::Absent {
+                    components::form_label(ui, &t!("settings-vault-confirm"));
+                    let field = egui::TextEdit::singleline(&mut self.vault_confirm)
+                        .password(true)
+                        .desired_width(TEAM_FIELD);
+                    let field = components::field(ui, field, None);
+                    run |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                }
+                ui.label("");
+                let label = match status {
+                    Status::Absent => t!("settings-vault-create"),
+                    Status::Locked => t!("settings-vault-unlock"),
+                    Status::Unlocked => t!("settings-vault-lock"),
+                };
+                run |= ui.add(components::button(label)).clicked();
+                ui.end_row();
+            });
+            if let Some((ok, message)) = &self.vault_message {
+                let theme = theme::current(ui.ctx());
+                let color = if *ok { theme.ok } else { theme.danger };
+                let text = egui::RichText::new(message).size(style::TEXT_CAPTION).color(color.color32());
+                ui.add(egui::Label::new(text).wrap());
+            }
+        });
+        if !run {
+            return;
+        }
+        let done = match status {
+            Status::Absent => vault_password_error(&self.vault_password, &self.vault_confirm)
+                .map_or_else(|| local_vault::create_here(&self.vault_password), Err)
+                .map(|()| t!("settings-vault-created")),
+            Status::Locked => {
+                local_vault::unlock_here(&self.vault_password).map(|()| t!("settings-vault-opened"))
+            }
+            Status::Unlocked => {
+                local_vault::lock();
+                Ok(t!("settings-vault-closed"))
+            }
+        };
+        self.vault_message = Some(match done {
+            Ok(text) => (true, text),
+            Err(error) => (false, error),
+        });
+        self.vault_password.clear();
+        self.vault_confirm.clear();
     }
 
     fn ssh_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
@@ -851,6 +937,7 @@ impl SettingsView {
         if self.command_open.is_some_and(|index| index >= catalog.commands.len()) {
             self.command_open = None;
         }
+        self.command_open = drop_blank_commands(&mut catalog.commands, self.command_open);
         let mut delete = None;
         let mut changed = false;
         if !catalog.commands.is_empty() {
@@ -896,6 +983,7 @@ impl SettingsView {
                     ui.horizontal(|ui| {
                         let room = ui.available_width() - SCOPE_WIDTH - style::CONTROL_HEIGHT_SMALL - 12.0;
                         let name = egui::TextEdit::singleline(&mut command.name)
+                            .hint_text(t!("settings-command-name-hint"))
                             .font(egui::FontId::proportional(style::TEXT_CAPTION))
                             .desired_width(room);
                         changed |= components::field(ui, name, None).changed();
@@ -917,6 +1005,7 @@ impl SettingsView {
                         }
                     });
                     let line = egui::TextEdit::singleline(&mut command.command)
+                        .hint_text(t!("settings-command-line-hint"))
                         .font(style::monospace(style::TEXT_CAPTION))
                         .desired_width(f32::INFINITY);
                     changed |= components::field(ui, line, None).changed();
@@ -958,21 +1047,143 @@ impl SettingsView {
             self.command_open = None;
             changed = true;
         }
+        components::note(ui, &t!("settings-commands-vars"));
         components::note(ui, &t!("settings-commands-danger"));
-        if ui.add(components::button(t!("settings-command-add")).icon(Icon::Plus)).clicked() {
-            let name = t!("settings-command-new");
-            catalog.commands.push(SavedCommand { name, ..Default::default() });
-            self.command_filter.clear();
-            self.command_open = Some(catalog.commands.len() - 1);
-            changed = true;
-        }
+        ui.horizontal(|ui| {
+            if ui.add(components::button(t!("settings-command-add")).icon(Icon::Plus)).clicked() {
+                let name = t!("settings-command-new");
+                catalog.commands.push(SavedCommand { name, ..Default::default() });
+                self.command_filter.clear();
+                self.command_open = Some(catalog.commands.len() - 1);
+                changed = true;
+            }
+            if ui.add(components::button(t!("settings-commands-import")).icon(Icon::Import)).clicked() {
+                self.command_file = Some(CommandFile { export: false, path: default_library_path() });
+            }
+            let export = components::button(t!("settings-commands-export")).icon(Icon::Export);
+            if ui.add_enabled(!catalog.commands.is_empty(), export).clicked() {
+                self.command_file = Some(CommandFile { export: true, path: default_library_path() });
+            }
+        });
+        changed |= self.command_file_ui(ui, catalog);
         self.commands_changed |= changed;
     }
+
+    /// The path of the library being imported or exported, under the
+    /// buttons; whether the import added commands.
+    fn command_file_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) -> bool {
+        let mut added = false;
+        if let Some(file) = &mut self.command_file {
+            let mut run = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut file.path)
+                    .font(style::monospace(style::TEXT_CAPTION))
+                    .hint_text(t!("settings-commands-file"));
+                let room = ui.available_width() - 2.0 * SCOPE_WIDTH;
+                let field = components::small_field(ui, field, room.max(SCOPE_WIDTH));
+                run = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let label =
+                    if file.export { t!("settings-commands-export") } else { t!("settings-commands-import") };
+                run |= ui.add(components::primary(label).small()).clicked();
+                cancel = ui.add(components::button(t!("app-cancel")).small()).clicked();
+            });
+            if run {
+                let path = std::path::Path::new(file.path.trim());
+                self.command_message = Some(if file.export {
+                    match export_commands(&catalog.commands, path) {
+                        Ok(count) => {
+                            (true, t!("settings-commands-exported", count = count, path = file.path.trim()))
+                        }
+                        Err(error) => (false, t!("settings-commands-export-failed", error = error)),
+                    }
+                } else {
+                    match import_commands(&mut catalog.commands, path) {
+                        Ok(count) => {
+                            added = count > 0;
+                            (true, t!("settings-commands-imported", count = count, path = file.path.trim()))
+                        }
+                        Err(error) => (false, t!("settings-commands-import-failed", error = error)),
+                    }
+                });
+            }
+            if run || cancel {
+                self.command_file = None;
+            }
+        }
+        if let Some((ok, message)) = &self.command_message {
+            let theme = theme::current(ui.ctx());
+            let color = if *ok { theme.ok } else { theme.danger };
+            let text = egui::RichText::new(message).size(style::TEXT_CAPTION).color(color.color32());
+            ui.add(egui::Label::new(text).wrap());
+        }
+        added
+    }
+}
+
+/// Why a new master password is refused, if it is.
+fn vault_password_error(password: &str, confirm: &str) -> Option<String> {
+    if password.chars().count() < crate::local_vault::MIN_PASSWORD {
+        Some(t!("settings-vault-short", min = crate::local_vault::MIN_PASSWORD))
+    } else if password != confirm {
+        Some(t!("settings-vault-mismatch"))
+    } else {
+        None
+    }
+}
+
+/// Import or export of the saved commands, with the path being typed.
+struct CommandFile {
+    export: bool,
+    path: String,
+}
+
+fn default_library_path() -> String {
+    let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()).unwrap_or_default();
+    home.join(COMMANDS_FILE).display().to_string()
+}
+
+const COMMANDS_FILE: &str = "trinect-commands.toml";
+
+/// Writes the commands as a catalog file with only `[[command]]` tables,
+/// which "Importar catálogo" also reads; how many went.
+fn export_commands(commands: &[SavedCommand], path: &std::path::Path) -> Result<usize, String> {
+    let library = Catalog { commands: commands.to_vec(), ..Catalog::default() };
+    library.save(path)?;
+    Ok(commands.iter().filter(|command| !command.is_blank()).count())
+}
+
+/// Adds the commands of a library or catalog file whose name is not here
+/// yet, as importing a catalog does; how many were added.
+fn import_commands(commands: &mut Vec<SavedCommand>, path: &std::path::Path) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let library = Catalog::from_toml(&text)?;
+    let before = commands.len();
+    for command in library.commands {
+        if !command.is_blank() && !commands.iter().any(|known| known.name == command.name) {
+            commands.push(command);
+        }
+    }
+    Ok(commands.len() - before)
 }
 
 /// Height of the list of saved commands: about eight rows.
 const COMMANDS_HEIGHT: f32 = 8.0 * COMMAND_ROW;
 const COMMAND_ROW: f32 = 30.0;
+
+/// Leaves only the command being edited without a line to send, so a
+/// command added and left empty does not stay as a blank row; the new index
+/// of the open one.
+fn drop_blank_commands(commands: &mut Vec<SavedCommand>, open: Option<usize>) -> Option<usize> {
+    let open = open.map(|open| open - commands[..open].iter().filter(|command| command.is_blank()).count());
+    let mut index = 0;
+    commands.retain(|command| {
+        let keep = !command.is_blank() || open == Some(index);
+        index += usize::from(keep);
+        keep
+    });
+    open
+}
 
 /// The commands `filter` finds by name or text, those for every connection
 /// first and then group by group, each group in the order saved.
@@ -2218,8 +2429,8 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::{
-        SettingsView, THIRD_PARTY_LICENSES, command_rows, host_key_matches, short_fingerprint,
-        third_party_licenses,
+        SettingsView, THIRD_PARTY_LICENSES, command_rows, drop_blank_commands, export_commands,
+        host_key_matches, import_commands, short_fingerprint, third_party_licenses,
     };
     use crate::catalog::{Catalog, SavedCommand};
     use crate::prefs::Preferences;
@@ -2241,6 +2452,40 @@ mod tests {
         assert_eq!(command_rows(&commands, " SYSTEMCTL "), [2]);
         assert_eq!(command_rows(&commands, "disco"), [1]);
         assert!(command_rows(&commands, "nada").is_empty());
+    }
+
+    #[test]
+    fn a_short_or_mistyped_master_password_is_refused() {
+        assert!(super::vault_password_error("curta", "curta").is_some());
+        assert!(super::vault_password_error("senha mestra", "senha mestre").is_some());
+        assert_eq!(super::vault_password_error("senha mestra", "senha mestra"), None);
+    }
+
+    #[test]
+    fn the_command_library_goes_out_and_back_as_toml() {
+        let dir = std::env::temp_dir().join(format!("trinect-commands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("biblioteca.toml");
+        let ours = [saved("Disco", "df -h", ""), saved("Log de hoje", "tail pdv-{data}.log", "Filiais")];
+        assert_eq!(export_commands(&ours, &path), Ok(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[[command]]") && !text.contains("[[connection]]"), "{text}");
+        let mut theirs = vec![saved("Disco", "df -hT", "")];
+        assert_eq!(import_commands(&mut theirs, &path), Ok(1));
+        assert_eq!(theirs, [saved("Disco", "df -hT", ""), ours[1].clone()]);
+        assert_eq!(import_commands(&mut theirs, &path), Ok(0));
+        assert!(import_commands(&mut theirs, &dir.join("nada.toml")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_commands_leave_the_list_except_the_one_being_edited() {
+        let mut commands =
+            vec![saved("", "", ""), saved("Disco", "df -h", ""), saved("Novo", " ", ""), saved("", "", "")];
+        assert_eq!(drop_blank_commands(&mut commands, Some(2)), Some(1));
+        assert_eq!(commands, [saved("Disco", "df -h", ""), saved("Novo", " ", "")]);
+        assert_eq!(drop_blank_commands(&mut commands, None), None);
+        assert_eq!(commands, [saved("Disco", "df -h", "")]);
     }
 
     /// Each command was a card in a column with no scroll of its own, so
