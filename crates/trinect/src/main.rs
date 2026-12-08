@@ -1028,12 +1028,12 @@ impl Trinect {
     /// and are not on the wall yet.
     fn ask_wall(&mut self, ids: &[String]) {
         let wall = self.wall.as_ref();
-        // In the order of the catalog, whatever order the picks came in.
+        // In the order the catalog list shows, whatever order the picks came in.
         let candidates: Vec<_> = self
-            .catalog
-            .connections
+            .catalog_view
+            .list_order(&self.catalog, ids)
             .iter()
-            .filter(|connection| ids.contains(&connection.id))
+            .filter_map(|id| self.catalog.get(id))
             .filter(|connection| {
                 connection.services.vnc && !wall.is_some_and(|wall| wall.contains(&connection.id))
             })
