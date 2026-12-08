@@ -794,15 +794,16 @@ impl SftpColumn {
                     let mut unsafe_names = Vec::new();
                     let mut folders = vec![(root, target)];
                     while let Some((remote, local)) = folders.pop() {
-                        for item in sftp.list(&remote).await? {
-                            let Some(name) = safe_local_name(&item.name) else {
+                        let listing = sftp.list(&remote).await?;
+                        let targets = listing_targets(&local, listing.iter().map(|item| item.name.as_str()));
+                        for (item, target) in listing.into_iter().zip(targets) {
+                            let Some((name, local)) = target else {
                                 unsafe_names.push(item.path);
                                 continue;
                             };
                             if name != item.name {
                                 unsafe_names.push(item.path.clone());
                             }
-                            let local = local.join(name);
                             match item.kind {
                                 // A link to a folder is not followed, so a
                                 // loop of links cannot run forever.
@@ -2465,7 +2466,7 @@ fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
     let free = |path: &PathBuf| {
         let mut part = path.as_os_str().to_owned();
         part.push(transfer::PART_SUFFIX);
-        !path.exists() && !Path::new(&part).exists() && !queued.contains(path)
+        !path.exists() && !Path::new(&part).exists() && !queued.iter().any(|other| same_local(other, path))
     };
     let first = dir.join(name);
     if free(&first) {
@@ -2479,6 +2480,32 @@ fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
         .map(|number| dir.join([stem, &format!(" ({number})"), &extension].concat()))
         .find(free)
         .unwrap_or(first)
+}
+
+/// The safe name and local path in `dir` of each name of one remote
+/// folder. Names unique on the server can meet on this disk: `a\b` and
+/// `a_b` once made safe, or `App.log` and `app.log` where case does not
+/// count; the later one gets `(2)`.
+fn listing_targets<'a>(dir: &Path, names: impl Iterator<Item = &'a str>) -> Vec<Option<(String, PathBuf)>> {
+    let mut taken = Vec::new();
+    names
+        .map(|name| {
+            let name = safe_local_name(name)?;
+            let local = unique_local(dir, &name, &taken);
+            taken.push(local.clone());
+            Some((name, local))
+        })
+        .collect()
+}
+
+/// Whether two local paths name one file: Windows and macOS ignore case
+/// by default, so `App.log` would replace `app.log` there.
+fn same_local(a: &Path, b: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// Lists `pid cwd` of each process whose environment has the tag of the
@@ -2723,6 +2750,26 @@ mod tests {
         // Another download of the same name, still in the queue.
         assert_eq!(unique_local(&dir, "b.log", &[dir.join("b.log")]), dir.join("b (2).log"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_of_one_folder_that_meet_locally_stay_apart() {
+        let dir = std::env::temp_dir().join(format!("trinect-listing-{}", std::process::id()));
+        let targets = listing_targets(&dir, ["a\\b", "a_b", "..", "c"].into_iter());
+        let paths: Vec<_> =
+            targets.iter().map(|target| target.as_ref().map(|(_, path)| path.clone())).collect();
+        assert_eq!(paths, [Some(dir.join("a_b")), Some(dir.join("a_b (2)")), None, Some(dir.join("c"))]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_names_differing_in_case_are_taken_on_windows() {
+        let dir = std::env::temp_dir().join(format!("trinect-case-{}", std::process::id()));
+        // `/a/App.log` queued, then `/b/app.log`: NTFS holds one of them.
+        assert_eq!(unique_local(&dir, "app.log", &[dir.join("App.log")]), dir.join("app (2).log"));
+        // `a:b` is made `a_b` on Windows, the name of the other file.
+        let name = safe_local_name("a:b").unwrap();
+        assert_eq!(unique_local(&dir, &name, &[dir.join("A_B")]), dir.join("a_b (2)"));
     }
 
     #[test]
