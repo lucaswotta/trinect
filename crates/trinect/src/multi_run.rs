@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
+use trinect_ssh::ExecOutput;
 
 /// Machines that run at once in parallel; the others wait in line.
 pub const MAX_PARALLEL: usize = 8;
-/// A command that has not ended this long after the login fails.
+/// A command that has not ended this long after the login fails, unless
+/// the review sets another time.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Words that stop a service, erase data or restart the machine.
@@ -172,7 +174,9 @@ pub type Runs = Arc<Mutex<Vec<MachineRun>>>;
 /// Runs `login` for the lines at `picked` of `runs` and then the command it
 /// gives, and writes each result in its line as it comes; `changed` is
 /// called after every change. Only the command counts against the timeout:
-/// the login may wait on the user for the host key, and has its own.
+/// the login may wait on the user for the host key, and has its own. The
+/// command writes its output into the `ExecOutput` given to `login`, which
+/// a command cut by the timeout leaves in its line.
 /// `stop` ends the batch: the lines whose command was sent become
 /// interrupted, the ones waiting or still logging in not run.
 pub async fn run_batch<L, F, G, C>(
@@ -183,7 +187,7 @@ pub async fn run_batch<L, F, G, C>(
     login: L,
     changed: C,
 ) where
-    L: Fn(usize) -> F + Send + Sync + 'static,
+    L: Fn(usize, ExecOutput) -> F + Send + Sync + 'static,
     F: Future<Output = Result<G, String>> + Send + 'static,
     G: Future<Output = Outcome> + Send + 'static,
     C: Fn() + Send + Sync + 'static,
@@ -252,14 +256,15 @@ async fn run_one<L, F, G>(
     login: &L,
     changed: &(dyn Fn() + Send + Sync),
 ) where
-    L: Fn(usize) -> F,
+    L: Fn(usize, ExecOutput) -> F,
     F: Future<Output = Result<G, String>>,
     G: Future<Output = Outcome>,
 {
     set(runs, index, |run| run.state = RunState::Connecting);
     changed();
     let started = Instant::now();
-    let outcome = match login(index).await {
+    let partial = ExecOutput::default();
+    let outcome = match login(index, partial.clone()).await {
         Ok(command) => {
             set(runs, index, |run| run.state = RunState::Running);
             changed();
@@ -283,7 +288,12 @@ async fn run_one<L, F, G>(
                 run.state = RunState::Failed(Failure::Connect);
                 run.output = reason.into();
             }
-            Err(()) => run.state = RunState::Failed(Failure::Timeout),
+            Err(()) => {
+                run.state = RunState::Failed(Failure::Timeout);
+                let exec = partial.exec(None);
+                run.output = String::from_utf8_lossy(&exec.output).into();
+                run.cut = exec.cut;
+            }
         }
     });
     changed();
@@ -296,10 +306,12 @@ pub async fn login(
     prompt: trinect_ssh::HostKeyPrompt,
     command: String,
     sudo_password: Option<String>,
+    output: ExecOutput,
 ) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
     let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| e.to_string())?;
     Ok(async move {
-        let result = link.exec(&command, sudo_password.as_deref()).await.map_err(|e| e.to_string());
+        let result =
+            link.exec_into(&command, sudo_password.as_deref(), &output).await.map_err(|e| e.to_string());
         link.close().await;
         result
     })
@@ -406,7 +418,7 @@ mod tests {
 
     async fn batch<L, F, G>(runs: &Runs, picked: Vec<usize>, plan: Plan, login: L)
     where
-        L: Fn(usize) -> F + Send + Sync + 'static,
+        L: Fn(usize, ExecOutput) -> F + Send + Sync + 'static,
         F: Future<Output = Result<G, String>> + Send + 'static,
         G: Future<Output = Outcome> + Send + 'static,
     {
@@ -416,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn each_machine_keeps_its_own_result() {
         let runs = machines(4);
-        let login = |index: usize| async move {
+        let login = |index: usize, _| async move {
             if index == 1 {
                 return Err("connect to host 192.0.2.2 port 22: Connection refused".to_string());
             }
@@ -440,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn serial_stops_at_the_first_failure_when_asked() {
         let exec =
-            |index: usize| logged(async move { if index == 1 { exited(1, "") } else { exited(0, "") } });
+            |index: usize, _| logged(async move { if index == 1 { exited(1, "") } else { exited(0, "") } });
         let runs = machines(3);
         batch(&runs, vec![0, 1, 2], plan(Order::Serial, true), exec).await;
         let states: Vec<_> = lock(&runs).iter().map(|run| run.state.clone()).collect();
@@ -456,7 +468,7 @@ mod tests {
         let now = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let (in_exec, peak_in_exec) = (now.clone(), peak.clone());
-        let exec = move |_| {
+        let exec = move |_, _| {
             let (now, peak) = (in_exec.clone(), peak_in_exec.clone());
             logged(async move {
                 let running = now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -475,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_hangs_times_out_alone() {
-        let exec = |index: usize| {
+        let exec = |index: usize, _| {
             logged(async move {
                 if index == 0 {
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -495,9 +507,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_out_machine_keeps_the_output_that_came() {
+        let login = |_, output: ExecOutput| {
+            logged(async move {
+                output.push(b"parte 1\n");
+                std::future::pending::<()>().await;
+                exited(0, "")
+            })
+        };
+        let runs = machines(1);
+        let short = Plan { timeout: Duration::from_millis(50), ..plan(Order::Serial, false) };
+        batch(&runs, vec![0], short, login).await;
+        let runs = lock(&runs);
+        assert_eq!(runs[0].state, RunState::Failed(Failure::Timeout));
+        assert_eq!(&*runs[0].output, "parte 1\n");
+    }
+
+    #[tokio::test]
     async fn the_host_key_question_does_not_count_against_the_timeout() {
         // The user takes longer than the timeout to answer before the login.
-        let login = |_| async {
+        let login = |_, _| async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             Ok(async { exited(0, "") })
         };
@@ -510,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn the_output_that_did_not_fit_is_counted() {
         let login =
-            |_| logged(async { Ok(trinect_ssh::Exec { code: Some(0), output: b"fim".to_vec(), cut: 9 }) });
+            |_, _| logged(async { Ok(trinect_ssh::Exec { code: Some(0), output: b"fim".to_vec(), cut: 9 }) });
         let runs = machines(1);
         batch(&runs, vec![0], plan(Order::Serial, false), login).await;
         let runs = lock(&runs);
@@ -520,7 +549,7 @@ mod tests {
     /// Stops a batch of three once the machines of `hang`, which never end,
     /// are running, and gives the state of each.
     async fn stopped(order: Order, hang: &'static [usize]) -> Vec<RunState> {
-        let login = move |index: usize| {
+        let login = move |index: usize, _| {
             logged(async move {
                 if hang.contains(&index) {
                     std::future::pending::<()>().await;
@@ -557,7 +586,7 @@ mod tests {
     async fn stopping_during_the_login_marks_it_not_run() {
         // Machine 0 waits on its login, as on a host key question; machine 1
         // got its command and never ends.
-        let login = |index: usize| async move {
+        let login = |index: usize, _| async move {
             if index == 0 {
                 std::future::pending::<()>().await;
             }
@@ -608,7 +637,7 @@ mod tests {
         let scratch = keys.clone();
         let key = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../trinect-ssh/tests/fixtures/keys/id_ed25519");
-        let exec = move |index: usize| {
+        let exec = move |index: usize, output| {
             let config = trinect_ssh::Config {
                 port: 2224 + index as u16,
                 use_agent: false,
@@ -618,7 +647,7 @@ mod tests {
             };
             async move {
                 let accept: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { true }));
-                login(&config, accept, "uptime; df -h / | tail -n 1".to_string(), None).await
+                login(&config, accept, "uptime; df -h / | tail -n 1".to_string(), None, output).await
             }
         };
         let runs = machines(3);

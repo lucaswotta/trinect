@@ -25,7 +25,7 @@ use russh::{ChannelStream, MethodKind, MethodSet};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-pub use exec::{Exec, OUTPUT_LIMIT};
+pub use exec::{Exec, ExecOutput, OUTPUT_LIMIT};
 pub use forward::{Direction, Forwarding};
 pub use known_hosts::HostKeyStatus;
 pub use sftp::{Entry, EntryKind, Sftp, Stamp};

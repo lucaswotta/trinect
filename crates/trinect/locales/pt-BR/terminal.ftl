@@ -82,6 +82,7 @@ multi-order = Ordem
 multi-serial = Em série
 multi-parallel = Em paralelo
 multi-stop-on-fail = Parar na primeira falha
+multi-timeout = Tempo limite por máquina
 multi-serial-hint = Uma máquina por vez, na ordem da lista.
 multi-parallel-hint = Todas ao mesmo tempo, até { $max } por vez; uma falha não interrompe as outras.
 multi-confirm = Confirmar
