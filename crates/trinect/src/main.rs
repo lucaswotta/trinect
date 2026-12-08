@@ -1051,25 +1051,34 @@ impl Trinect {
     /// and are not on the wall yet.
     fn ask_wall(&mut self, ids: &[String]) {
         let wall = self.wall.as_ref();
-        let candidates: Vec<_> = ids
+        // In the order the catalog list shows, whatever order the picks came in.
+        let candidates: Vec<_> = self
+            .catalog_view
+            .list_order(&self.catalog, ids)
             .iter()
             .filter_map(|id| self.catalog.get(id))
             .filter(|connection| {
                 connection.services.vnc && !wall.is_some_and(|wall| wall.contains(&connection.id))
             })
             .map(|connection| {
-                let down = self
-                    .checker
-                    .results
-                    .get(&connection.id)
-                    .filter(|result| result.state == port_check::CheckState::Down);
+                let checked = self.checker.results.get(&connection.id);
+                let up = checked.is_some_and(|result| result.state == port_check::CheckState::Up);
+                let down = checked.filter(|result| result.state == port_check::CheckState::Down);
                 let down = down.map(|result| {
                     let at = chrono::DateTime::from_timestamp(result.at as i64, 0)
                         .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
                         .unwrap_or_default();
                     t!("wall-down-at", at = at)
                 });
-                (connection.id.clone(), connection.name.clone(), connection.host.clone(), down)
+                wall::Candidate {
+                    id: connection.id.clone(),
+                    name: connection.name.clone(),
+                    host: connection.host.clone(),
+                    tags: connection.tags.clone(),
+                    down,
+                    up,
+                    checked: false,
+                }
             })
             .collect();
         if candidates.is_empty() {
@@ -1193,7 +1202,9 @@ impl Trinect {
     }
 
     fn close_wall(&mut self) {
-        let count = self.wall.take().map_or(0, |wall| wall.len());
+        let Some(wall) = self.wall.take() else { return };
+        let count = wall.len();
+        self.keep_wall_pictures(wall.close());
         self.wall_shown = false;
         if count > 0 {
             self.notices.push(NoticeKind::Info, t!("wall-closed", count = count), None, Instant::now());
@@ -1211,7 +1222,10 @@ impl Trinect {
             .map(|connection| (connection.id.clone(), connection.name.clone(), connection.host.clone()))
             .collect();
         let Some(wall) = &mut self.wall else { return };
-        match wall.show(ui, &self.prefs, &others) {
+        let action = wall.show(ui, &self.prefs, &others);
+        let pictures = wall.take_pictures();
+        self.keep_wall_pictures(pictures);
+        match action {
             Some(wall::WallAction::Close) => self.close_wall(),
             Some(wall::WallAction::Open(id)) => self.open_connection(&ctx, &id),
             Some(wall::WallAction::Add(ids)) => self.ask_wall(&ids),
@@ -1409,7 +1423,20 @@ impl Trinect {
             let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
             snapshot::Snapshot::from_framebuffer(fb.rgba(), width, height, snapshot::now())
         };
-        if let Err(error) = self.gallery.save(id, &snapshot) {
+        self.save_snapshot(name, id, &snapshot);
+    }
+
+    /// The wall's screens leave their last picture on the catalog cards,
+    /// like a closing session does.
+    fn keep_wall_pictures(&mut self, pictures: Vec<(String, snapshot::Snapshot)>) {
+        for (id, snapshot) in pictures {
+            let name = self.catalog.get(&id).map_or_else(|| id.clone(), |connection| connection.name.clone());
+            self.save_snapshot(&name, &id, &snapshot);
+        }
+    }
+
+    fn save_snapshot(&mut self, name: &str, id: &str, snapshot: &snapshot::Snapshot) {
+        if let Err(error) = self.gallery.save(id, snapshot) {
             let text = t!("app-snapshot-error", name = name, error = error.to_string());
             self.notices.push(NoticeKind::Error, text, None, Instant::now());
         }

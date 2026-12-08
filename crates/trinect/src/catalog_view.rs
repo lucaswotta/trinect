@@ -306,6 +306,20 @@ impl CatalogView {
         shown
     }
 
+    /// `ids` in the order the list shows them: the rows on screen first,
+    /// then the rest as the full catalog would list them with the same
+    /// column sort, so a group picked from another filter keeps its sections.
+    pub fn list_order(&self, catalog: &Catalog, ids: &[String]) -> Vec<String> {
+        let everything = catalog_list::visible(catalog, &Filter::All, "", self.sort, |_| 0);
+        let mut ordered: Vec<String> = Vec::with_capacity(ids.len());
+        for connection in self.shown(catalog).into_iter().chain(everything) {
+            if ids.contains(&connection.id) && !ordered.contains(&connection.id) {
+                ordered.push(connection.id.clone());
+            }
+        }
+        ordered
+    }
+
     /// Picks only `id`, as after saving or duplicating it.
     pub fn select(&mut self, id: String) {
         self.picked = BTreeSet::from([id.clone()]);
@@ -3434,6 +3448,33 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(texts, [(true, Some('…'), true), (false, Some('o'), true)]);
+    }
+
+    #[test]
+    fn wall_picks_follow_the_list_order() {
+        let at = |name: &str, folder: &str| Connection {
+            name: name.into(),
+            folder: folder.into(),
+            ..Connection::new()
+        };
+        let mut catalog = Catalog {
+            connections: vec![at("B2", "B"), at("B1", "B"), at("A1", "A"), at("Solta", "")],
+            ..Catalog::default()
+        };
+        catalog.normalize();
+        let id = |name: &str| catalog.connections.iter().find(|c| c.name == name).unwrap().id.clone();
+        let name = |id: &String| catalog.get(id).unwrap().name.clone();
+        // A BTreeSet of picks hands the ids over in no particular order.
+        let picks = vec![id("Solta"), id("B2"), id("A1"), id("B1")];
+        let mut view = CatalogView::default();
+        let order =
+            |view: &CatalogView| view.list_order(&catalog, &picks).iter().map(name).collect::<Vec<_>>();
+        assert_eq!(order(&view), ["A1", "B2", "B1", "Solta"], "sections by group, catalog order inside");
+        view.sort = Some(Sort { key: SortKey::Name, ascending: true });
+        assert_eq!(order(&view), ["A1", "B1", "B2", "Solta"]);
+        // A group picked from the sidebar while another one is shown.
+        view.filter = Filter::Group("B".into());
+        assert_eq!(order(&view), ["B1", "B2", "A1", "Solta"]);
     }
 
     #[test]
