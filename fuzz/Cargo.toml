@@ -1,0 +1,48 @@
+# Fuzz targets for trinect-rfb, run with cargo-fuzz on nightly:
+#   cargo +nightly fuzz run server_stream -- -max_total_time=600
+# Outside the workspace so stable builds and `cargo test --workspace`
+# never need libFuzzer.
+[package]
+name = "trinect-rfb-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tokio = { version = "1.54", features = ["rt", "io-util", "sync", "time"] }
+trinect-rfb = { path = "../crates/trinect-rfb" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "server_stream"
+path = "fuzz_targets/server_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ra2"
+path = "fuzz_targets/ra2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vencrypt"
+path = "fuzz_targets/vencrypt.rs"
+test = false
+doc = false
+bench = false
