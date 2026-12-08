@@ -736,7 +736,10 @@ fn sync_picture(ctx: &egui::Context, texture: &mut Option<TextureHandle>, sessio
     if width == 0 || height == 0 {
         return;
     }
-    let (rgba, size) = shrink(fb.rgba(), [width, height], PICTURE_WIDTH);
+    // Narrowing to the picture width can leave a very tall desktop above the
+    // GPU's texture limit, past which wgpu panics.
+    let max_height = ctx.input(|input| input.max_texture_side);
+    let (rgba, size) = shrink(fb.rgba(), [width, height], [PICTURE_WIDTH, max_height]);
     drop(fb);
     let image = ColorImage::from_rgba_unmultiplied(size, &rgba);
     match texture {
@@ -899,14 +902,23 @@ fn fit(picture: egui::Vec2, area: Rect) -> Rect {
     Rect::from_center_size(area.center(), picture * scale.max(0.0))
 }
 
-/// Shrinks RGBA pixels to at most `max_width` wide, keeping the proportions,
-/// by averaging every source pixel that falls in each output pixel.
-fn shrink(rgba: &[u8], [width, height]: [usize; 2], max_width: usize) -> (Vec<u8>, [usize; 2]) {
-    if width <= max_width || max_width == 0 {
+/// Shrinks RGBA pixels to fit `max_width` x `max_height`, keeping the
+/// proportions, by averaging every source pixel that falls in each output
+/// pixel.
+fn shrink(
+    rgba: &[u8],
+    [width, height]: [usize; 2],
+    [max_width, max_height]: [usize; 2],
+) -> (Vec<u8>, [usize; 2]) {
+    if (width <= max_width && height <= max_height) || max_width == 0 || max_height == 0 {
         return (rgba.to_vec(), [width, height]);
     }
-    let out_width = max_width;
-    let out_height = ((height * out_width + width / 2) / width).max(1);
+    // The side that overflows more sets the scale.
+    let (out_width, out_height) = if width * max_height >= height * max_width {
+        (max_width, ((height * max_width + width / 2) / width).max(1))
+    } else {
+        (((width * max_height + height / 2) / height).max(1), max_height)
+    };
     let mut out = vec![0u8; out_width * out_height * 4];
     for out_y in 0..out_height {
         let (y0, y1) = span(out_y, out_height, height);
@@ -1137,6 +1149,20 @@ const LABEL_WIDTH: f32 = 136.0;
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// A narrow, very tall desktop narrowed to the picture width could stay
+    /// above the GPU's texture limit and make wgpu panic.
+    #[test]
+    fn shrink_fits_both_sides() {
+        let tall = vec![200u8; 4 * 20 * 400];
+        let (rgba, size) = shrink(&tall, [20, 400], [960, 100]);
+        assert_eq!(size, [5, 100]);
+        assert!(rgba.iter().all(|&value| value == 200));
+        let (_, size) = shrink(&tall, [20, 400], [10, 1000]);
+        assert_eq!(size, [10, 200]);
+        let (_, size) = shrink(&tall, [20, 400], [960, 8192]);
+        assert_eq!(size, [20, 400]);
+    }
 
     #[test]
     fn grid_is_square_and_one_screen_per_320_px() {

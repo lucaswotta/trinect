@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
     TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
-use trinect_rfb::{Changes, Input, Screen, Session, keysym};
+use trinect_rfb::{Changes, Framebuffer, Input, Screen, Session, keysym};
 
 use crate::grab::KeyboardGrab;
 use crate::keyboard::{ReleaseTap, modifier_changes, shortcut_keysym, special_keysym};
@@ -29,6 +29,11 @@ fn shows_anything(rgba: &[u8]) -> bool {
 /// while focused.
 pub struct VncView {
     texture: Option<TextureHandle>,
+    /// Size of the remote desktop in framebuffer pixels, which the texture
+    /// has only when `texture_step` is 1.
+    desktop: Vec2,
+    /// Framebuffer pixels per texture pixel along each side.
+    texture_step: usize,
     pub actual_size: bool,
     /// Id of the remote monitor shown alone; `None` shows the whole desktop.
     pub monitor: Option<u32>,
@@ -69,6 +74,8 @@ impl VncView {
     pub fn new(release_key: Key) -> Self {
         Self {
             texture: None,
+            desktop: Vec2::ZERO,
+            texture_step: 1,
             actual_size: false,
             monitor: None,
             screens: Vec::new(),
@@ -110,8 +117,8 @@ impl VncView {
 
     /// Height over width of the remote screen shown, once a frame arrived.
     pub fn aspect(&self) -> Option<f32> {
-        let desktop = self.texture.as_ref()?.size_vec2();
-        let area = visible_area(&self.screens, self.monitor, desktop);
+        self.texture.as_ref()?;
+        let area = visible_area(&self.screens, self.monitor, self.desktop);
         (area.width() >= 1.0).then(|| area.height() / area.width())
     }
 
@@ -121,7 +128,7 @@ impl VncView {
         // Black in every theme around the remote screen, as `.viewport` of the mockup.
         ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::BLACK);
         let Some(texture) = &self.texture else { return };
-        let (texture_id, desktop) = (texture.id(), texture.size_vec2());
+        let (texture_id, desktop) = (texture.id(), self.desktop);
         let area = visible_area(&self.screens, self.monitor, desktop);
         let uv = Rect::from_min_max(
             (area.min.to_vec2() / desktop).to_pos2(),
@@ -174,17 +181,19 @@ impl VncView {
         }
         match (fb.take_changes(), &mut self.texture) {
             (Changes::Full, _) | (_, None) => {
-                let image = ColorImage::from_rgba_unmultiplied(size, fb.rgba());
+                self.desktop = Vec2::new(size[0] as f32, size[1] as f32);
+                // egui checks the GPU's texture limit (8192 px with wgpu)
+                // only in debug builds, and wgpu panics past it, so a wider
+                // desktop goes to the GPU downsampled.
+                let max_side = ctx.input(|input| input.max_texture_side);
+                self.texture_step = size[0].max(size[1]).div_ceil(max_side.max(1)).max(1);
+                let whole = trinect_rfb::Rect { x: 0, y: 0, width: fb.width(), height: fb.height() };
+                let (_, image) = texture_patch(&fb, whole, self.texture_step);
                 self.texture = Some(ctx.load_texture("vnc-screen", image, TextureOptions::LINEAR));
             }
             (Changes::Region(rect), Some(texture)) => {
-                let region = [usize::from(rect.width), usize::from(rect.height)];
-                let image = ColorImage::from_rgba_unmultiplied(region, &fb.region_rgba(rect));
-                texture.set_partial(
-                    [usize::from(rect.x), usize::from(rect.y)],
-                    image,
-                    TextureOptions::LINEAR,
-                );
+                let (origin, image) = texture_patch(&fb, rect, self.texture_step);
+                texture.set_partial(origin, image, TextureOptions::LINEAR);
             }
             (Changes::None, Some(_)) => {}
         }
@@ -429,6 +438,40 @@ pub fn save_screen(
     writer.write_image_data(&rgba).map_err(invalid)?;
     writer.finish().map_err(invalid)?;
     Ok(path)
+}
+
+/// Pixels of the texture that show `rect` of the framebuffer, each the
+/// average of a `step` x `step` block, and where they go in the texture.
+fn texture_patch(fb: &Framebuffer, rect: trinect_rfb::Rect, step: usize) -> ([usize; 2], ColorImage) {
+    let (x, y) = (usize::from(rect.x), usize::from(rect.y));
+    if step == 1 {
+        let size = [usize::from(rect.width), usize::from(rect.height)];
+        return ([x, y], ColorImage::from_rgba_unmultiplied(size, &fb.region_rgba(rect)));
+    }
+    let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
+    let (left, top) = (x / step, y / step);
+    let right = (x + usize::from(rect.width)).div_ceil(step);
+    let bottom = (y + usize::from(rect.height)).div_ceil(step);
+    let rgba = fb.rgba();
+    let mut out = Vec::with_capacity((right - left) * (bottom - top) * 4);
+    for block_y in top..bottom {
+        let rows = block_y * step..((block_y + 1) * step).min(height);
+        for block_x in left..right {
+            let columns = block_x * step..((block_x + 1) * step).min(width);
+            let mut sum = [0u32; 4];
+            for row in rows.clone() {
+                let line = &rgba[(row * width + columns.start) * 4..(row * width + columns.end) * 4];
+                for pixel in line.as_chunks::<4>().0 {
+                    for (total, &value) in sum.iter_mut().zip(pixel) {
+                        *total += u32::from(value);
+                    }
+                }
+            }
+            let count = (rows.len() * columns.len()) as u32;
+            out.extend(sum.map(|total| ((total + count / 2) / count) as u8));
+        }
+    }
+    ([left, top], ColorImage::from_rgba_unmultiplied([right - left, bottom - top], &out))
 }
 
 fn uv_full() -> Rect {
@@ -806,6 +849,61 @@ mod tests {
         assert_eq!(to_remote(Pos2::new(580.0, 320.0), rect, area), Some((2880, 540)));
         assert_eq!(to_remote(Pos2::new(1060.0, 590.0), rect, area), Some((3839, 1079)));
         assert_eq!(to_remote(Pos2::new(99.0, 50.0), rect, area), None);
+    }
+
+    /// wgpu panics on a texture past its 8192 px limit, which a 10240 px
+    /// wide desktop of five monitors used to reach.
+    #[test]
+    fn desktop_wider_than_the_texture_limit_is_downsampled() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (client_io, mut server) = duplex(1 << 16);
+        runtime.spawn(async move {
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            server.read_exact(&mut [0u8; 12]).await.unwrap();
+            server.write_all(&[1, 1]).await.unwrap();
+            server.read_u8().await.unwrap();
+            server.write_all(&0u32.to_be_bytes()).await.unwrap();
+            server.read_u8().await.unwrap();
+            let mut init = [10240u16.to_be_bytes(), 1080u16.to_be_bytes()].concat();
+            init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+            server.write_all(&init).await.unwrap();
+            let _ = server.read_to_end(&mut Vec::new()).await;
+        });
+        let session = runtime
+            .block_on(trinect_rfb::connect(client_io, trinect_rfb::Config::default(), |_| {}))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut view = VncView::new(Key::ControlRight);
+        let mut grab = KeyboardGrab::unavailable();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            max_texture_side: Some(8192),
+            ..RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| view.show(ui, &session, &mut grab));
+        });
+        let sizes: Vec<[usize; 2]> = output
+            .textures_delta
+            .set
+            .values()
+            .flat_map(|deltas| deltas.iter().map(|delta| delta.image.size()))
+            .collect();
+        assert!(sizes.contains(&[5120, 540]), "{sizes:?}");
+        assert!(sizes.iter().all(|size| size[0] <= 8192 && size[1] <= 8192), "{sizes:?}");
+        assert_eq!(view.aspect(), Some(1080.0 / 10240.0));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn changed_region_maps_to_the_blocks_that_cover_it() {
+        let fb = trinect_rfb::Framebuffer::new(10, 3);
+        let rect = trinect_rfb::Rect { x: 5, y: 1, width: 3, height: 2 };
+        let (origin, image) = texture_patch(&fb, rect, 4);
+        assert_eq!((origin, image.size), ([1, 0], [1, 1]));
+        let (origin, image) = texture_patch(&fb, rect, 1);
+        assert_eq!((origin, image.size), ([5, 1], [3, 2]));
     }
 
     #[test]
