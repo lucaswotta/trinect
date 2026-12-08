@@ -55,6 +55,7 @@ sftp-clear-hint = Remove finished transfers from the list and delete the .part o
 sftp-open-folder = Open folder
 sftp-open-folder-hint = Open the folder in the file manager
 sftp-transfers-empty = Drag files from your computer onto the tree, or use Download in an item's menu.
+sftp-transfers-empty-wayland = In a Wayland session, files dropped from the file manager do not reach the window: use Upload files in a folder's menu, or start Trinect with WAYLAND_DISPLAY empty to use XWayland. To download, use Download in an item's menu.
 sftp-retry = Retry
 sftp-cancel-job = Cancel
 sftp-job-waiting = queued

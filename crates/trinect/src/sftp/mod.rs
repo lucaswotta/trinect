@@ -2031,9 +2031,13 @@ impl SftpColumn {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(t!("sftp-transfers-empty"))
-                                .size(style::TEXT_CAPTION)
-                                .color(theme.text_weak.color32()),
+                            egui::RichText::new(if drops_arrive() {
+                                t!("sftp-transfers-empty")
+                            } else {
+                                t!("sftp-transfers-empty-wayland")
+                            })
+                            .size(style::TEXT_CAPTION)
+                            .color(theme.text_weak.color32()),
                         )
                         .wrap(),
                     );
@@ -2561,6 +2565,18 @@ fn permissions_grid(ui: &mut egui::Ui, mode: &mut u32, octal: &mut String) {
 }
 
 /// `~/Downloads` for a folder under the home folder.
+/// Whether files dropped from the file manager reach the window: `winit`
+/// takes no drops in a Wayland session, which it picks over X11 whenever
+/// `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set and not empty.
+fn drops_arrive() -> bool {
+    let var = std::env::var_os;
+    !cfg!(target_os = "linux") || !wayland_session([var("WAYLAND_DISPLAY"), var("WAYLAND_SOCKET")])
+}
+
+fn wayland_session(vars: [Option<std::ffi::OsString>; 2]) -> bool {
+    vars.iter().flatten().any(|var| !var.is_empty())
+}
+
 fn home_short(path: &str) -> String {
     let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().display().to_string());
     match home {
@@ -2930,6 +2946,14 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(read(child.id()), None);
+    }
+
+    #[test]
+    fn a_wayland_session_is_told_drops_do_not_arrive() {
+        assert!(!wayland_session([None, None]));
+        assert!(!wayland_session([Some("".into()), None]), "the XWayland workaround");
+        assert!(wayland_session([Some("wayland-0".into()), None]));
+        assert!(wayland_session([None, Some("5".into())]));
     }
 
     #[test]

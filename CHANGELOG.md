@@ -16,6 +16,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 - SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado.
 - SFTP: ampliar a coluna mantém a rolagem da árvore.
 - SFTP: o menu de um arquivo mostra o nome com a grafia original, sem maiúsculas.
+- SFTP: numa sessão Wayland, a fila vazia deixa de sugerir arrastar arquivos, que não chegam à janela, e explica como enviar.
 
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
 

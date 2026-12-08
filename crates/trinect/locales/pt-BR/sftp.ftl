@@ -55,6 +55,7 @@ sftp-clear-hint = Tirar da lista as que terminaram e apagar o .part das que para
 sftp-open-folder = Abrir pasta
 sftp-open-folder-hint = Abrir a pasta no gerenciador de arquivos
 sftp-transfers-empty = Arraste arquivos do computador para a árvore, ou use Baixar no menu de um item.
+sftp-transfers-empty-wayland = Numa sessão Wayland, arquivos soltos do gerenciador não chegam à janela: use Enviar arquivos no menu de uma pasta, ou abra o Trinect com WAYLAND_DISPLAY vazio para usar o XWayland. Para baixar, use Baixar no menu de um item.
 sftp-retry = Repetir
 sftp-cancel-job = Cancelar
 sftp-job-waiting = na fila
