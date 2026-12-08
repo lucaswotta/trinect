@@ -90,6 +90,11 @@ impl Tight {
                     palette.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 0xff]).collect();
                 let row_bytes = if colors == 2 { width.div_ceil(8) } else { width };
                 let data = self.read_data(reader, stream, row_bytes * height).await?;
+                // An empty rectangle carries no rows, and `chunks_exact(0)`
+                // panics.
+                if row_bytes == 0 {
+                    return Ok(Vec::new());
+                }
                 let mut rgba = Vec::with_capacity(width * height * 4);
                 for row in data.chunks_exact(row_bytes) {
                     for x in 0..width {
@@ -159,6 +164,9 @@ fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
 fn undo_gradient(data: &[u8], width: usize) -> Vec<u8> {
     let row_bytes = width * 3;
     let mut out = vec![0u8; data.len()];
+    if row_bytes == 0 {
+        return out;
+    }
     for (y, row) in data.chunks_exact(row_bytes).enumerate() {
         for x in 0..width {
             for c in 0..3 {

@@ -8,6 +8,10 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
     fn union(self, other: Rect) -> Rect {
         let left = self.x.min(other.x);
         let top = self.y.min(other.y);
@@ -106,6 +110,10 @@ impl Framebuffer {
     /// Writes pixels in the negotiated wire format (32 bpp, little endian,
     /// red shift 16, green 8, blue 0), which arrive as B, G, R, padding.
     pub(crate) fn put_bgrx(&mut self, rect: Rect, bgrx: &[u8]) {
+        // `chunks_exact(0)` panics, and an empty rectangle changes nothing.
+        if rect.is_empty() {
+            return;
+        }
         let width = usize::from(rect.width);
         for (row_index, row) in bgrx.chunks_exact(width * 4).enumerate() {
             let start = self.offset(rect.x, rect.y + row_index as u16);
@@ -119,6 +127,9 @@ impl Framebuffer {
 
     /// Writes RGBA pixels already converted by a decoder.
     pub(crate) fn put_rgba(&mut self, rect: Rect, rgba: &[u8]) {
+        if rect.is_empty() {
+            return;
+        }
         let row_bytes = usize::from(rect.width) * 4;
         for (row_index, row) in rgba.chunks_exact(row_bytes).enumerate() {
             let start = self.offset(rect.x, rect.y + row_index as u16);
@@ -154,6 +165,11 @@ impl Framebuffer {
     }
 
     fn mark_dirty(&mut self, rect: Rect) {
+        // The viewer uploads the dirty region as a texture patch, which
+        // cannot be empty.
+        if rect.is_empty() {
+            return;
+        }
         self.dirty = Some(match self.dirty {
             Some(existing) => existing.union(rect),
             None => rect,

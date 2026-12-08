@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::PoisonError;
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
@@ -160,7 +161,9 @@ impl VncView {
     }
 
     fn sync_texture(&mut self, ctx: &egui::Context, session: &Session) {
-        let mut fb = session.framebuffer.lock().expect("framebuffer lock poisoned");
+        // A panic in the session task poisons the lock; it ends that session
+        // with an event and must not take the other tabs down with it.
+        let mut fb = session.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
         let size = [usize::from(fb.width()), usize::from(fb.height())];
         if fb.screens() != self.screens.as_slice() {
             self.screens = fb.screens().to_vec();
@@ -191,7 +194,7 @@ impl VncView {
         if !std::mem::take(&mut self.remote_cursor_changed) {
             return;
         }
-        let cursor = session.cursor.lock().expect("cursor lock poisoned");
+        let cursor = session.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         self.remote_cursor = cursor.as_ref().filter(|cursor| shows_anything(&cursor.rgba)).map(|cursor| {
             let size = [usize::from(cursor.width), usize::from(cursor.height)];
             let image = ColorImage::from_rgba_unmultiplied(size, &cursor.rgba);
@@ -408,7 +411,7 @@ pub fn save_screen(
     name: &str,
 ) -> std::io::Result<std::path::PathBuf> {
     let (width, height, rgba) = {
-        let fb = session.framebuffer.lock().expect("framebuffer lock poisoned");
+        let fb = session.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
         (u32::from(fb.width()), u32::from(fb.height()), fb.rgba().to_vec())
     };
     std::fs::create_dir_all(dir)?;

@@ -324,7 +324,17 @@ fn start(
         _shutdown: shutdown_tx,
     };
     let control = Control { input: input_rx, retry, shutdown: shutdown_rx };
-    tokio::spawn(supervise(handshake, dialer, config, policy, shared, control, on_event));
+    let on_panic = Arc::clone(&on_event);
+    let task = tokio::spawn(supervise(handshake, dialer, config, policy, shared, control, on_event));
+    // A bug in a decoder must end the session with a reason; otherwise the
+    // viewer keeps showing the last frame as if it were still connected.
+    tokio::spawn(async move {
+        if let Err(error) = task.await
+            && error.is_panic()
+        {
+            on_panic(Event::Disconnected(Some(Error::Protocol("session task panicked".into()))));
+        }
+    });
     session
 }
 

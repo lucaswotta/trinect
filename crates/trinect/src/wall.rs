@@ -7,7 +7,7 @@
 //! nothing keeps talking to the servers once it is gone.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2};
@@ -728,7 +728,7 @@ fn message(painter: &egui::Painter, area: Rect, icon: Option<Icon>, text: &str) 
 
 /// Shrinks the framebuffer into the picture texture when it changed.
 fn sync_picture(ctx: &egui::Context, texture: &mut Option<TextureHandle>, session: &Session) {
-    let mut fb = session.framebuffer.lock().expect("framebuffer lock poisoned");
+    let mut fb = session.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
     if matches!(fb.take_changes(), Changes::None) && texture.is_some() {
         return;
     }
