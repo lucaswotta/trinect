@@ -580,7 +580,11 @@ impl SftpColumn {
                 Direction::Upload => t!("sftp-busy-part-remote", path = part),
             })
         });
-        running.chain(parts).collect()
+        // Saves in the editor stop going to the server with the session.
+        let edits = self.edits.iter().map(|edit| {
+            t!("sftp-busy-edit", name = sftp::file_name(&edit.remote), dir = self.download_dir.as_str())
+        });
+        running.chain(parts).chain(edits).collect()
     }
 
     /// Reads again the shown folders that a finished upload went into.
@@ -2411,7 +2415,10 @@ impl SftpColumn {
 
 impl Drop for SftpColumn {
     fn drop(&mut self) {
-        // The copies of files open in the editor go with the session.
+        // The copies of files open in the editor go with the session; what
+        // was saved and not sent is kept in the download folder, as the
+        // close prompt says.
+        edit::keep_unsent(&self.edits, Path::new(&self.download_dir));
         let _ = std::fs::remove_dir_all(&self.edit_dir);
     }
 }

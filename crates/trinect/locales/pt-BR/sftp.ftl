@@ -122,6 +122,7 @@ sftp-busy-download = download de { $name }
 sftp-busy-upload = envio de { $name }
 sftp-busy-part-local = { $path } incompleto, que fica no computador
 sftp-busy-part-remote = { $path } incompleto, que fica no servidor
+sftp-busy-edit = edição de { $name } no editor local; o que não foi enviado fica em { $dir }
 sftp-selected = { $count ->
     [one] 1 selecionado
    *[other] { $count } selecionados

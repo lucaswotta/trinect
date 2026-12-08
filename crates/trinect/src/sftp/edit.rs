@@ -46,6 +46,29 @@ impl Edit {
         }
         modified(&self.local).filter(|time| Some(*time) != self.local_modified)
     }
+
+    /// The copy holds what the server may not have: saved since it was
+    /// last sent, or not sent for a conflict or a failure.
+    pub fn unsent(&self) -> bool {
+        self.state != EditState::Watching || modified(&self.local) != self.local_modified
+    }
+}
+
+/// Copies what was not sent of `edits` into `dir`, beside files of the same
+/// name, before the session's copies are deleted; returns where they went.
+pub fn keep_unsent(edits: &[Edit], dir: &Path) -> Vec<PathBuf> {
+    let mut kept = Vec::new();
+    for edit in edits.iter().filter(|edit| edit.unsent()) {
+        let Some(name) = edit.local.file_name().and_then(|name| name.to_str()) else { continue };
+        let target = super::unique_local(dir, name, &kept);
+        // A copy and not a rename: the runtime folder is often another
+        // file system.
+        match std::fs::create_dir_all(dir).and_then(|()| std::fs::copy(&edit.local, &target)) {
+            Ok(_) => kept.push(target),
+            Err(error) => log::error!("{} -> {}: {error}", edit.local.display(), target.display()),
+        }
+    }
+    kept
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -287,6 +310,35 @@ mod tests {
         edit.state = EditState::Watching;
         assert_eq!(edit.saved(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_not_sent_is_kept_when_the_session_closes() {
+        let base = std::env::temp_dir().join(format!("trinect-edit-keep-{}", std::process::id()));
+        let (edits_dir, kept_dir) = (base.join("edits"), base.join("Downloads"));
+        let stamp = Stamp { size: 1, modified: Some(1) };
+        std::fs::create_dir_all(&base).unwrap();
+        let copy = |name: &str| {
+            let path = local_copy(&edits_dir, name, b"a").unwrap();
+            Edit::new(format!("/etc/{name}"), path, stamp)
+        };
+        let sent = copy("hosts");
+        let saved = copy("nginx.conf");
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::write(&saved.local, "novo").unwrap();
+        std::fs::File::options().write(true).open(&saved.local).unwrap().set_modified(later).unwrap();
+        let mut refused = copy("app.conf");
+        refused.state = EditState::Conflict;
+        // A file of the same name already in the folder stays as it is.
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::write(kept_dir.join("nginx.conf"), "outro").unwrap();
+
+        assert!(!sent.unsent() && saved.unsent() && refused.unsent());
+        let kept = keep_unsent(&[sent, saved, refused], &kept_dir);
+        assert_eq!(kept, [kept_dir.join("nginx (2).conf"), kept_dir.join("app.conf")]);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"novo");
+        assert_eq!(std::fs::read(kept_dir.join("nginx.conf")).unwrap(), b"outro");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
