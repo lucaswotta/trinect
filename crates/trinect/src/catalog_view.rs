@@ -2405,6 +2405,15 @@ impl CatalogView {
         self.picked.iter().filter_map(|id| catalog.get(id)).any(|connection| connection.services.vnc)
     }
 
+    /// Shows the group an import went to, `""` for the whole catalog. The
+    /// rows picked before the import would keep the batch bar offering
+    /// actions on connections that have nothing to do with it.
+    pub fn show_imported(&mut self, folder: String) {
+        self.filter = if folder.is_empty() { Filter::All } else { Filter::Group(folder) };
+        self.clear_selection();
+        self.anchor = None;
+    }
+
     /// Drops the picked set after a batch action that leaves the catalog.
     pub fn clear_selection(&mut self) {
         self.picked.clear();
@@ -3427,6 +3436,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn showing_an_import_drops_the_rows_picked_before() {
+        let mut view = CatalogView::default();
+        view.select("a".into());
+        view.picked.insert("b".into());
+        view.show_imported(String::new());
+        assert!(view.picked.is_empty());
+        assert_eq!(view.selected, None);
+        assert_eq!(view.filter, Filter::All);
+        view.select("a".into());
+        view.show_imported("Planilha".into());
+        assert!(view.picked.is_empty());
+        assert_eq!(view.filter, Filter::Group("Planilha".into()));
+    }
 
     #[test]
     fn cut_text_ends_in_an_ellipsis() {

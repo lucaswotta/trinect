@@ -2488,11 +2488,7 @@ impl Trinect {
             }
             Some(import_view::WizardAction::Show(folder)) => {
                 self.import = None;
-                self.catalog_view.filter = if folder.is_empty() {
-                    catalog_list::Filter::All
-                } else {
-                    catalog_list::Filter::Group(folder)
-                };
+                self.catalog_view.show_imported(folder);
             }
         }
     }
