@@ -73,7 +73,9 @@ pub fn defer_after_focus_move(events: &mut Vec<Event>) -> Vec<Event> {
         Event::Key { key: Key::Tab, pressed, .. } => *pressed,
         _ => false,
     };
-    let typed = |event: &Event| matches!(event, Event::Text(_) | Event::Key { .. } | Event::Paste(_));
+    // Accents composed by an input method arrive as Ime events, not Text.
+    let typed =
+        |event: &Event| matches!(event, Event::Text(_) | Event::Key { .. } | Event::Paste(_) | Event::Ime(_));
     let Some(at) = events.iter().position(moves_focus) else { return Vec::new() };
     if !events[at + 1..].iter().any(typed) {
         return Vec::new();
@@ -153,6 +155,9 @@ mod tests {
         assert_eq!(events, vec![text("a"), click(true)]);
         let mut tab = vec![key(Key::Tab, true), text("c"), key(Key::Tab, false)];
         assert_eq!(defer_after_focus_move(&mut tab), vec![text("c"), key(Key::Tab, false)]);
+        let composed = Event::Ime(egui::ImeEvent::Commit("ç".into()));
+        let mut ime = vec![click(true), click(false), composed.clone()];
+        assert_eq!(defer_after_focus_move(&mut ime), vec![click(false), composed]);
         let mut alone = vec![text("a"), click(true), click(false)];
         assert!(defer_after_focus_move(&mut alone).is_empty());
         assert_eq!(alone.len(), 3);
