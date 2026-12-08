@@ -19,5 +19,7 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 russh-sftp = "4.0"
 
 [dev-dependencies]
+# Records what russh logs, to look for secrets in it.
+log = "0.4"
 trinect-rfb.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
