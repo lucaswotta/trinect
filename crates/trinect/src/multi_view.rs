@@ -723,6 +723,7 @@ fn users(targets: &[&Connection]) -> String {
 fn state_label(run: &MachineRun) -> String {
     match &run.state {
         RunState::Waiting => t!("multi-waiting"),
+        RunState::Connecting => t!("multi-connecting"),
         RunState::Running => t!("multi-running"),
         RunState::Ok => t!("multi-ok"),
         RunState::Failed(Failure::Exit(Some(code))) => t!("multi-failed-code", code = code.to_string()),

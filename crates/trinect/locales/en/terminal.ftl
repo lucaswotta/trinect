@@ -94,6 +94,7 @@ multi-sudo-hint = Answered on each machine only when sudo asks, as { $users }. N
 multi-mode-serial = in series
 multi-mode-parallel = in parallel
 multi-waiting = waiting
+multi-connecting = connecting
 multi-running = running
 multi-ok = exit 0
 multi-failed-code = failed, exit { $code }

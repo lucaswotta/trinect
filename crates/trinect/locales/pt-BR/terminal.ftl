@@ -94,6 +94,7 @@ multi-sudo-hint = Respondida em cada máquina só quando o sudo pedir, como { $u
 multi-mode-serial = em série
 multi-mode-parallel = em paralelo
 multi-waiting = na fila
+multi-connecting = conectando
 multi-running = em andamento
 multi-ok = saída 0
 multi-failed-code = falhou, saída { $code }

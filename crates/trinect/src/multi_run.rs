@@ -102,6 +102,9 @@ pub enum Failure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
     Waiting,
+    /// Logging in, which may wait on the user for the host key; the command
+    /// has not been sent.
+    Connecting,
     Running,
     Ok,
     Failed(Failure),
@@ -144,7 +147,7 @@ impl MachineRun {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self.state, RunState::Waiting | RunState::Running)
+        matches!(self.state, RunState::Waiting | RunState::Connecting | RunState::Running)
     }
 
     pub fn failed(&self) -> bool {
@@ -161,8 +164,8 @@ pub type Runs = Arc<Mutex<Vec<MachineRun>>>;
 /// gives, and writes each result in its line as it comes; `changed` is
 /// called after every change. Only the command counts against the timeout:
 /// the login may wait on the user for the host key, and has its own.
-/// `stop` ends the batch: the running lines become interrupted, the waiting
-/// ones not run.
+/// `stop` ends the batch: the lines whose command was sent become
+/// interrupted, the ones waiting or still logging in not run.
 pub async fn run_batch<L, F, G, C>(
     runs: Runs,
     picked: Vec<usize>,
@@ -225,7 +228,7 @@ pub async fn run_batch<L, F, G, C>(
         for run in lock(&runs).iter_mut() {
             match run.state {
                 RunState::Running => run.state = RunState::Failed(Failure::Interrupted),
-                RunState::Waiting => run.state = RunState::Skipped,
+                RunState::Waiting | RunState::Connecting => run.state = RunState::Skipped,
                 _ => {}
             }
         }
@@ -244,11 +247,15 @@ async fn run_one<L, F, G>(
     F: Future<Output = Result<G, String>>,
     G: Future<Output = Outcome>,
 {
-    set(runs, index, |run| run.state = RunState::Running);
+    set(runs, index, |run| run.state = RunState::Connecting);
     changed();
     let started = Instant::now();
     let outcome = match login(index).await {
-        Ok(command) => tokio::time::timeout(timeout, command).await.map_err(|_| ()),
+        Ok(command) => {
+            set(runs, index, |run| run.state = RunState::Running);
+            changed();
+            tokio::time::timeout(timeout, command).await.map_err(|_| ())
+        }
         Err(reason) => Ok(Err(reason)),
     };
     let elapsed = started.elapsed();
@@ -519,6 +526,38 @@ mod tests {
             stopped(Order::Parallel, &[0, 1]).await,
             [interrupted.clone(), interrupted, RunState::Skipped]
         );
+    }
+
+    #[tokio::test]
+    async fn stopping_during_the_login_marks_it_not_run() {
+        // Machine 0 waits on its login, as on a host key question; machine 1
+        // got its command and never ends.
+        let login = |index: usize| async move {
+            if index == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(async {
+                std::future::pending::<()>().await;
+                exited(0, "")
+            })
+        };
+        let runs = machines(2);
+        let stop = Arc::new(Notify::new());
+        let task = tokio::spawn(run_batch(
+            runs.clone(),
+            vec![0, 1],
+            plan(Order::Parallel, false),
+            stop.clone(),
+            login,
+            || {},
+        ));
+        while lock(&runs)[0].state != RunState::Connecting || lock(&runs)[1].state != RunState::Running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.notify_one();
+        task.await.unwrap();
+        let states: Vec<_> = lock(&runs).iter().map(|run| run.state.clone()).collect();
+        assert_eq!(states, [RunState::Skipped, RunState::Failed(Failure::Interrupted)]);
     }
 
     #[test]
