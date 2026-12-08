@@ -2388,18 +2388,8 @@ impl Trinect {
                 ),
                 Err(error) => (NoticeKind::Error, t!("app-export-failed", error = error)),
             },
-            FileDialog::Import(path) => match std::fs::read_to_string(path.trim())
-                .map_err(|error| error.to_string())
-                .and_then(|text| Catalog::from_toml(&text))
-            {
-                Ok(imported) => {
-                    self.remember(ctx, Vec::new());
-                    let imported = self.catalog.import(imported);
-                    self.save_catalog();
-                    let mut text = t!("app-imported", count = imported.count, path = path.trim());
-                    if imported.replaced > 0 {
-                        text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
-                    }
+            FileDialog::Import(path) => match self.import_catalog_file(ctx, path.trim()) {
+                Ok(text) => {
                     self.notify_undo(text);
                     return;
                 }
@@ -2407,6 +2397,21 @@ impl Trinect {
             },
         };
         self.notices.push(kind, text, None, Instant::now());
+    }
+
+    /// Adds the connections of a catalog file as one step to undo; the
+    /// text of the notice.
+    fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let imported = Catalog::from_toml(&text)?;
+        self.remember(ctx, Vec::new());
+        let imported = self.catalog.import(imported);
+        self.save_catalog();
+        let mut text = t!("app-imported", count = imported.count, path = path);
+        if imported.replaced > 0 {
+            text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
+        }
+        Ok(text)
     }
 
     fn import_ui(&mut self, ctx: &egui::Context) {
@@ -6113,6 +6118,27 @@ mod tests {
         assert!(app.team_syncing.is_none(), "no sync starts");
         let shared = Catalog::load(&dir.join("shared.toml")).unwrap();
         assert!(shared.get("a").is_some(), "the team keeps its connection");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_file_imported_over_an_id_here_leaves_a_step_to_undo() {
+        let (dir, _) = team_config("import-toml");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut mine = Connection::new();
+        mine.id = "p".into();
+        mine.name = "Antiga".into();
+        app.catalog.upsert(mine.clone());
+        app.save_catalog();
+        let file = dir.join("import.toml");
+        let mut theirs = Connection { name: "Nova".into(), ..mine };
+        theirs.host = "192.0.2.40".into();
+        Catalog { connections: vec![theirs], ..Catalog::default() }.save(&file).unwrap();
+        let text = app.import_catalog_file(&egui::Context::default(), &file.to_string_lossy()).unwrap();
+        assert!(text.contains(&t!("app-imported-replaced", count = 1)), "{text}");
+        assert_eq!(Catalog::load(&dir.join(CATALOG_FILE)).unwrap().get("p").unwrap().name, "Nova");
+        let restored = app.undo.undo(&app.catalog).expect("the import is a step");
+        assert_eq!(restored.get("p").unwrap().name, "Antiga");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

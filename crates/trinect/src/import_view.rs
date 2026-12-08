@@ -158,7 +158,7 @@ impl ImportWizard {
                     ui.colored_label(crate::theme::current(ui.ctx()).danger.color32(), error);
                 }
             });
-            let picked = self.picked();
+            let picked = self.picked(catalog);
             let mut next = false;
             let mut back = false;
             components::dialog_footer(
@@ -207,19 +207,19 @@ impl ImportWizard {
         action
     }
 
-    fn picked(&self) -> usize {
+    fn picked(&self, catalog: &Catalog) -> usize {
         self.rows
             .iter()
             .zip(&self.choices)
             .filter(|(row, (on, how))| {
-                *on && (row.duplicate.is_none() || self.choice(*how) != OnDuplicate::Skip)
+                *on && (row.duplicate.is_none() || self.choice(catalog, row, *how) != OnDuplicate::Skip)
             })
             .count()
     }
 
-    /// The choice of a row, or the one for every duplicate.
-    fn choice(&self, how: OnDuplicate) -> OnDuplicate {
-        if how == OnDuplicate::Skip { self.duplicates } else { how }
+    /// The choice of a row, or the one for every duplicate, as applied.
+    fn choice(&self, catalog: &Catalog, row: &import::Row, how: OnDuplicate) -> OnDuplicate {
+        import::effective(catalog, row, if how == OnDuplicate::Skip { self.duplicates } else { how })
     }
 
     fn stepper(&self, ui: &mut egui::Ui) {
@@ -440,13 +440,20 @@ impl ImportWizard {
                 cell(ui, cells[5], egui::Align::Max, |ui| match &row.duplicate {
                     Some(id) => {
                         let existing = catalog.get(id).map(|c| c.name.clone()).unwrap_or_default();
-                        let shown = if *how == OnDuplicate::Skip { all } else { *how };
+                        let shown = import::effective(
+                            catalog,
+                            row,
+                            if *how == OnDuplicate::Skip { all } else { *how },
+                        );
+                        let updatable = import::updatable(catalog, row);
                         egui::ComboBox::from_id_salt(("import-dup", index))
                             .width(CHOICE_WIDTH)
                             .selected_text(duplicate_name(shown))
                             .show_ui(ui, |ui| {
                                 for option in [OnDuplicate::Skip, OnDuplicate::Update, OnDuplicate::Copy] {
-                                    ui.selectable_value(how, option, duplicate_name(option));
+                                    if option != OnDuplicate::Update || updatable {
+                                        ui.selectable_value(how, option, duplicate_name(option));
+                                    }
                                 }
                             });
                         ui.label(caption(t!("import-exists")).color(warn))

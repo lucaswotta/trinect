@@ -281,26 +281,47 @@ pub struct Synced {
 /// edited and something of here is new, writes it back. Nothing is written
 /// while there is a conflict: the interface asks first and syncs again.
 pub fn sync(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
-    let remote = fetch(source, team_dir)?;
+    sync_with(source, team_dir, local, || {})
+}
+
+/// Times a sync merges again because someone else wrote the shared file
+/// between the read and the write here.
+const SYNC_ATTEMPTS: usize = 5;
+
+/// `sync`, calling `before_publish` right before the shared file is
+/// written, where a test plays the other person.
+fn sync_with(
+    source: &Source,
+    team_dir: &Path,
+    local: &Catalog,
+    mut before_publish: impl FnMut(),
+) -> Result<Synced, String> {
     let base = Catalog::load(&team_dir.join("base.toml"))?;
-    let merge = merge(&base, local, &remote, source.mode);
-    let received = merge
-        .merged
-        .connections
-        .iter()
-        .filter(|c| local.get(&c.id).map(shared).as_ref() != Some(&shared(c)))
-        .count();
-    if !merge.conflicts.is_empty() {
-        return Ok(Synced { merge, received, published: false });
+    for _ in 0..SYNC_ATTEMPTS {
+        let (remote, seen) = fetch(source, team_dir, &base)?;
+        let merge = merge(&base, local, &remote, source.mode);
+        let received = merge
+            .merged
+            .connections
+            .iter()
+            .filter(|c| local.get(&c.id).map(shared).as_ref() != Some(&shared(c)))
+            .count();
+        if !merge.conflicts.is_empty() {
+            return Ok(Synced { merge, received, published: false });
+        }
+        let outgoing = shared_catalog(&merge.merged);
+        let published = source.mode == Mode::Rw && outgoing != shared_catalog(&remote);
+        if published {
+            before_publish();
+            if !publish(source, team_dir, &outgoing, seen.as_deref())? {
+                continue;
+            }
+        }
+        outgoing.save(&team_dir.join("base.toml"))?;
+        save_local(team_dir, &merge.merged)?;
+        return Ok(Synced { merge, received, published });
     }
-    let outgoing = shared_catalog(&merge.merged);
-    let published = source.mode == Mode::Rw && outgoing != shared_catalog(&remote);
-    if published {
-        publish(source, team_dir, &outgoing)?;
-    }
-    outgoing.save(&team_dir.join("base.toml"))?;
-    save_local(team_dir, &merge.merged)?;
-    Ok(Synced { merge, received, published })
+    Err(format!("{}: {}", source.source, t!("team-file-busy")))
 }
 
 /// After a conflict, the team version becomes the base for these ids, so
@@ -317,25 +338,62 @@ pub fn settle(team_dir: &Path, conflicts: &[Conflict]) -> Result<(), String> {
     base.save(&path)
 }
 
-fn fetch(source: &Source, team_dir: &Path) -> Result<Catalog, String> {
-    let file = match source.kind {
-        Kind::Folder => PathBuf::from(&source.source),
+/// The shared file and, for a folder, its text as read (`None` when there
+/// is none yet), to tell at the write whether someone else changed it.
+fn fetch(source: &Source, team_dir: &Path, base: &Catalog) -> Result<(Catalog, Option<String>), String> {
+    let (mut remote, seen) = match source.kind {
+        Kind::Folder => {
+            let file = Path::new(&source.source);
+            match std::fs::read_to_string(file) {
+                Ok(text) => {
+                    let remote =
+                        Catalog::from_toml(&text).map_err(|error| format!("{}: {error}", file.display()))?;
+                    (remote, Some(text))
+                }
+                // Only an editable team never synced with connections may
+                // start the file. Otherwise a share not mounted would read
+                // as every team connection deleted.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && source.mode == Mode::Rw
+                        && base.connections.is_empty() =>
+                {
+                    (Catalog::default(), None)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {}", file.display(), t!("team-file-missing")));
+                }
+                Err(error) => return Err(format!("{}: {error}", file.display())),
+            }
+        }
         Kind::Git => {
             pull(&source.source, &team_dir.join("repo"))?;
-            team_dir.join("repo").join(REPO_FILE)
+            (Catalog::load(&team_dir.join("repo").join(REPO_FILE))?, None)
         }
     };
-    if source.kind == Kind::Folder && source.mode == Mode::Ro && !file.exists() {
-        return Err(format!("{}: {}", file.display(), t!("team-file-missing")));
-    }
-    let mut remote = Catalog::load(&file)?;
     remote.teams.clear();
-    Ok(remote)
+    Ok((remote, seen))
 }
 
-fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog) -> Result<(), String> {
+/// Writes the shared file; `false`, writing nothing, when a shared folder
+/// no longer holds `seen`: a folder has no lock, so the write is checked
+/// against what was merged instead of erasing what someone else published.
+fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog, seen: Option<&str>) -> Result<bool, String> {
     match source.kind {
-        Kind::Folder => catalog::write_atomically(Path::new(&source.source), &outgoing.to_toml()),
+        Kind::Folder => {
+            let file = Path::new(&source.source);
+            let now = match std::fs::read_to_string(file) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("{}: {error}", file.display())),
+            };
+            if now.as_deref() != seen {
+                return Ok(false);
+            }
+            // Never creates the folder: a share not mounted would get a
+            // file of its own at the empty mount point.
+            catalog::replace_file(file, &outgoing.to_toml()).map(|()| true)
+        }
         Kind::Git => {
             let repo = team_dir.join("repo");
             catalog::write_atomically(&repo.join(REPO_FILE), &outgoing.to_toml())?;
@@ -345,7 +403,7 @@ fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog) -> Result<(), S
                 commit.splice(0..0, ["-c", "user.name=Trinect", "-c", "user.email=trinect@localhost"]);
             }
             git(Some(&repo), &commit)?;
-            git(Some(&repo), &["push", "--quiet"]).map(drop)
+            git(Some(&repo), &["push", "--quiet"]).map(|_| true)
         }
     }
 }
@@ -578,6 +636,80 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), shared_text);
         let missing = Source { source: dir.join("nada.toml").to_string_lossy().into(), ..source };
         assert!(sync(&missing, &dir.join("state2"), &Catalog::default()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn folder_team(file: &Path) -> Source {
+        Source {
+            id: "n2".into(),
+            name: "N2".into(),
+            kind: Kind::Folder,
+            source: file.to_string_lossy().into(),
+            mode: Mode::Rw,
+            synced: None,
+            unloaded: false,
+        }
+    }
+
+    #[test]
+    fn an_editable_folder_gone_after_a_sync_is_an_error_and_deletes_nothing() {
+        let dir = temp("unmounted");
+        let mount = dir.join("rede");
+        let file = mount.join("equipe.toml");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = folder_team(&file);
+        let team_dir = dir.join("state");
+        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
+        let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
+        let local_text = std::fs::read_to_string(local_path(&team_dir)).unwrap();
+        // The share is unmounted; a connection was made here meanwhile.
+        std::fs::remove_dir_all(&mount).unwrap();
+        let mut local = first.merge.merged;
+        local.connections.push(conn("x", "Rede", 22));
+        let error = sync(&source, &team_dir, &local).unwrap_err();
+        assert!(error.contains(&t!("team-file-missing")), "{error}");
+        assert!(!mount.exists(), "the mount point gets no file of its own");
+        assert_eq!(std::fs::read_to_string(local_path(&team_dir)).unwrap(), local_text);
+        assert_eq!(Catalog::load(&team_dir.join("base.toml")).unwrap().connections.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_sync_of_an_editable_folder_creates_the_file() {
+        let dir = temp("first-publish");
+        let file = dir.join("equipe.toml");
+        let synced =
+            sync(&folder_team(&file), &dir.join("state"), &cat(vec![conn("x", "Rede", 22)])).unwrap();
+        assert!(synced.published);
+        assert!(Catalog::load(&file).unwrap().get("x").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_written_by_someone_else_during_the_sync_is_merged_again() {
+        let dir = temp("two-people");
+        let file = dir.join("equipe.toml");
+        let source = folder_team(&file);
+        let team_dir = dir.join("state");
+        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
+        let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
+        let mut local = first.merge.merged;
+        local.connections.push(conn("x", "Rede", 22));
+        // B publishes `y` between this read and this write.
+        let mut other = Some(cat(vec![conn("a", "Rede", 22), conn("y", "Rede", 22)]));
+        let synced = sync_with(&source, &team_dir, &local, || {
+            if let Some(theirs) = other.take() {
+                theirs.save(&file).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(synced.published && other.is_none());
+        let shared = Catalog::load(&file).unwrap();
+        assert!(shared.get("x").is_some() && shared.get("y").is_some(), "neither side is lost");
+        assert!(load_local(&team_dir).unwrap().get("y").is_some());
+        // The next sync here keeps `x`: it is in the file it merges with.
+        let again = sync(&source, &team_dir, &synced.merge.merged).unwrap();
+        assert!(again.merge.merged.get("x").is_some() && !again.published);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

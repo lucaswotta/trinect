@@ -739,19 +739,46 @@ impl Catalog {
     }
 }
 
-/// Writes through a temporary file in the same folder, so a crash never
-/// leaves half a catalog.
+/// Creates the folder when missing and writes the file with `replace_file`.
 pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::create_dir_all(folder_of(path)).map_err(|error| format!("{}: {error}", path.display()))?;
+    replace_file(path, text)
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Writes through a temporary file in the same folder, which must exist,
+/// so a crash or a power cut leaves the old file whole or the new one whole.
+pub fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let describe = |error: std::io::Error| format!("{}: {error}", path.display());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(describe)?;
-    }
-    // One per process: two Trinect windows saving at once must not swap
-    // each other's half-written file.
+    // One per process and per write: two Trinect windows, or two threads
+    // of one, saving at once must not swap each other's half-written file.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, text).map_err(describe)?;
-    std::fs::rename(&temporary, path).map_err(describe)
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!("{name}.{}-{serial}.tmp", std::process::id()));
+    // Without `sync_all` some file systems (XFS, NTFS) may put the rename
+    // on disk before the data, leaving an empty file after a power cut.
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
+        // The temporary is litter once the write failed; the error that
+        // counts is the write's.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(describe(error));
+    }
+    // On Unix the rename is an entry of the folder, on disk once the
+    // folder is flushed.
+    #[cfg(unix)]
+    std::fs::File::open(folder_of(path)).and_then(|folder| folder.sync_all()).map_err(describe)?;
+    Ok(())
 }
 
 /// A file the app reads whole at startup and writes back whole.
@@ -1108,6 +1135,33 @@ mod tests {
         catalog.normalize();
         catalog.save(&path).unwrap();
         assert_eq!(Catalog::load(&path).unwrap(), catalog);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Windows may refuse a rename over a file another rename is replacing
+    // at that instant (access denied), which is not what this checks.
+    #[cfg(unix)]
+    #[test]
+    fn writes_at_once_to_one_file_each_land_whole_and_leave_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("trinect-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("catalog.toml");
+        let texts: Vec<String> = (0..8).map(|n| format!("{n}\n").repeat(10_000)).collect();
+        std::thread::scope(|scope| {
+            for text in &texts {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        write_atomically(path, text).unwrap();
+                    }
+                });
+            }
+        });
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(texts.contains(&written), "one write whole, never a mix");
+        let files: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(files, ["catalog.toml"], "no temporary left behind");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
