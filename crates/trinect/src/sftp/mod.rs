@@ -2621,7 +2621,7 @@ fn upload_requests(path: &Path, dir: &str) -> std::io::Result<Vec<Request>> {
 /// nothing usable is left. `Path::join` follows `..`, an absolute path or,
 /// on Windows, `\` and a drive prefix such as `C:`, out of the folder the
 /// file is meant for.
-fn safe_local_name(name: &str) -> Option<String> {
+pub fn safe_local_name(name: &str) -> Option<String> {
     local_name(name, cfg!(windows))
 }
 
@@ -2650,7 +2650,7 @@ fn local_name(name: &str, windows: bool) -> Option<String> {
 /// `dir/name`, or `dir/name (2).ext` and so on when it exists or is in
 /// `queued`. A name whose `.part` exists is taken too: the download would
 /// overwrite that file.
-fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
+pub fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
     let free = |path: &PathBuf| {
         let mut part = path.as_os_str().to_owned();
         part.push(transfer::PART_SUFFIX);

@@ -5150,6 +5150,7 @@ dependencies = [
  "rfd",
  "russh",
  "serde",
+ "sha2",
  "sys-locale",
  "tokio",
  "toml",

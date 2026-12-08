@@ -8,6 +8,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 - SFTP: a árvore segue o `cd` de um shell sem OSC 7 (o bash do Debian e do Ubuntu) pela pasta do shell em `/proc` do servidor.
 - SFTP: datas no fuso local, com a hora UTC na dica da linha.
+- Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
 - SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
 
 ### Corrigido

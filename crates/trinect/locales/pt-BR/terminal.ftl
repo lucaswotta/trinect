@@ -121,6 +121,21 @@ multi-stop-question = { $count ->
 multi-keep-running = Continuar
 multi-stop = Parar
 multi-no-ssh-login = A conexão não tem login SSH.
+multi-kind = O que fazer
+multi-kind-command = Rodar comando
+multi-kind-fetch = Baixar arquivo
+multi-fetch-note = O caminho passa pelo shell de cada máquina: $(date +%F) ou * chegam ao log do dia. Cada arquivo encontrado é baixado.
+multi-fetch-placeholder = Ex.: /var/log/pdv/$(date +%Y%m%d).log
+multi-fetch-to = Baixar para
+multi-fetch-pick = Escolher pasta…
+multi-fetch-layout = Cada máquina grava em <grupo>/<nome>/ dentro da pasta, com o SHA-256 de cada arquivo no resultado; um arquivo que já existe fica, e o novo ganha um número.
+multi-fetch-run = { $count ->
+    [one] Baixar de 1 máquina
+   *[other] Baixar de { $count } máquinas
+}
+multi-fetch-none = Nenhum arquivo em { $path }.
+multi-review-fetch = Vai baixar{" "}
+multi-review-fetch-to = Para { $folder }, numa pasta <grupo>/<nome> por máquina.
 terminal-commands = Comandos
 terminal-commands-hint = Comandos salvos
 terminal-commands-all = Todas as conexões

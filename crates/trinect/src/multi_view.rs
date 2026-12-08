@@ -18,6 +18,9 @@ use crate::prefs::Preferences;
 use crate::style;
 use crate::target::{Jump, Secrets, Target};
 
+/// What one machine runs after its login: a command or a download.
+type Job = std::pin::Pin<Box<dyn std::future::Future<Output = multi_run::Outcome> + Send>>;
+
 const WIDTH: f32 = 760.0;
 const LIST_HEIGHT: f32 = 252.0;
 const RESULT_HEIGHT: f32 = 300.0;
@@ -47,6 +50,12 @@ pub struct MultiWizard {
     /// Picked connection ids, in the order they were added.
     picked: Vec<String>,
     command: String,
+    /// Downloads `remote` from each machine instead of running `command`.
+    fetch: bool,
+    remote: String,
+    /// Where the files go, in `<group>/<name>`; the system dialog writes
+    /// the folder picked here.
+    fetch_to: Arc<Mutex<std::path::PathBuf>>,
     order: Order,
     stop_on_fail: bool,
     typed: String,
@@ -83,6 +92,13 @@ impl MultiWizard {
             source,
             picked: Vec::new(),
             command: String::new(),
+            fetch: false,
+            remote: String::new(),
+            fetch_to: Arc::new(Mutex::new(
+                directories::UserDirs::new()
+                    .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(|| std::path::PathBuf::from(".")),
+            )),
             order: Order::Serial,
             stop_on_fail: true,
             typed: String::new(),
@@ -134,6 +150,9 @@ impl MultiWizard {
     }
 
     fn blocked(&self, catalog: &Catalog) -> bool {
+        if self.fetch {
+            return false;
+        }
         let count = self.targets(catalog).len();
         (!multi_run::danger_words(&self.command).is_empty() && self.typed != count.to_string())
             || (multi_run::has_sudo(&self.command) && !self.no_password && self.sudo_password.is_empty())
@@ -158,7 +177,7 @@ impl MultiWizard {
                 stepper(ui, self.step);
                 match self.step {
                     1 => self.targets_ui(ui, catalog, sessions),
-                    2 => self.command_ui(ui, catalog),
+                    2 => self.command_ui(ui, catalog, runtime),
                     3 => self.review_ui(ui, catalog),
                     _ => {
                         if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
@@ -168,7 +187,7 @@ impl MultiWizard {
                 }
             });
             let count = self.targets(catalog).len();
-            let danger = !multi_run::danger_words(&self.command).is_empty();
+            let danger = !self.fetch && !multi_run::danger_words(&self.command).is_empty();
             let mut go = None;
             let mut cancel = false;
             let mut close = false;
@@ -206,12 +225,16 @@ impl MultiWizard {
                         }
                         2 => {
                             let next = components::primary(t!("multi-next-review"));
-                            if ui.add_enabled(!self.command.trim().is_empty(), next).clicked() {
+                            if ui.add_enabled(!self.asked().trim().is_empty(), next).clicked() {
                                 go = Some(3);
                             }
                         }
                         3 => {
-                            let label = t!("multi-run", count = count);
+                            let label = if self.fetch {
+                                t!("multi-fetch-run", count = count)
+                            } else {
+                                t!("multi-run", count = count)
+                            };
                             let run =
                                 if danger { components::danger(label) } else { components::primary(label) };
                             if ui.add_enabled(!self.blocked(catalog), run).clicked() {
@@ -293,7 +316,7 @@ impl MultiWizard {
             }
         }
         self.step = 4;
-        let sudo = (multi_run::has_sudo(&self.command) && !self.no_password)
+        let sudo = (!self.fetch && multi_run::has_sudo(&self.command) && !self.no_password)
             .then(|| self.sudo_password.clone())
             .filter(|password| !password.is_empty());
         let machines: Vec<(Connection, Option<Jump>)> =
@@ -301,11 +324,15 @@ impl MultiWizard {
         let machines = Arc::new(machines);
         self.abandoned = watch::Sender::new(false);
         let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
-        let (command, prefs) = (self.command.trim().to_string(), prefs.clone());
+        let (command, prefs) = (self.asked().trim().to_string(), prefs.clone());
+        let fetch_to = self.fetch.then(|| self.fetch_to.lock().expect("fetch folder lock poisoned").clone());
         let login = move |index: usize| {
             let (connection, jump) = machines[index].clone();
             let (command, prefs, prompt, sudo) =
                 (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
+            let folder = fetch_to
+                .as_ref()
+                .map(|base| multi_run::machine_folder(base, &connection.folder, &connection.name));
             async move {
                 let target = tokio::task::spawn_blocking(move || {
                     let secrets = Secrets::load(&connection.id, &connection.inherited_vaults).0;
@@ -314,14 +341,18 @@ impl MultiWizard {
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                multi_run::login(&config, prompt, command, sudo).await
+                let job: Job = match folder {
+                    Some(folder) => Box::pin(multi_run::fetch(&config, prompt, command, folder).await?),
+                    None => Box::pin(multi_run::login(&config, prompt, command, sudo).await?),
+                };
+                Ok(job)
             }
         };
         let plan = Plan {
             order: self.order,
             stop_on_fail: self.stop_on_fail && self.order == Order::Serial,
             limit: multi_run::MAX_PARALLEL,
-            timeout: multi_run::TIMEOUT,
+            timeout: if self.fetch { multi_run::FETCH_TIMEOUT } else { multi_run::TIMEOUT },
         };
         let repaint = ctx.clone();
         let runs = self.runs.clone();
@@ -464,7 +495,19 @@ impl MultiWizard {
         }
     }
 
-    fn command_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+    /// The command, or the path of the files to download.
+    fn asked(&self) -> &str {
+        if self.fetch { &self.remote } else { &self.command }
+    }
+
+    fn command_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, runtime: &Handle) {
+        let options = [(None, t!("multi-kind-command")), (None, t!("multi-kind-fetch"))];
+        if let Some(index) = components::segmented(ui, &options, usize::from(self.fetch), &t!("multi-kind")) {
+            self.fetch = index == 1;
+        }
+        if self.fetch {
+            return self.fetch_ui(ui, runtime);
+        }
         let theme = crate::theme::current(ui.ctx());
         components::note(ui, &t!("multi-channel-note"));
         let words = multi_run::danger_words(&self.command);
@@ -512,6 +555,35 @@ impl MultiWizard {
         }
     }
 
+    fn fetch_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
+        components::note(ui, &t!("multi-fetch-note"));
+        let edit = egui::TextEdit::singleline(&mut self.remote)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY)
+            .hint_text(RichText::new(t!("multi-fetch-placeholder")).monospace());
+        let response = components::field(ui, edit, None);
+        if ui.memory(|m| m.focused().is_none()) {
+            response.request_focus();
+        }
+        let folder = self.fetch_to.lock().expect("fetch folder lock poisoned").clone();
+        ui.horizontal(|ui| {
+            ui.label(t!("multi-fetch-to"));
+            ui.label(RichText::new(folder.display().to_string()).monospace());
+            if ui.add(components::button(t!("multi-fetch-pick")).small()).clicked() {
+                let (chosen, repaint) = (Arc::clone(&self.fetch_to), ui.ctx().clone());
+                let dialog =
+                    rfd::AsyncFileDialog::new().set_title(t!("multi-fetch-to")).set_directory(&folder);
+                runtime.spawn(async move {
+                    if let Some(picked) = dialog.pick_folder().await {
+                        *chosen.lock().expect("fetch folder lock poisoned") = picked.path().to_path_buf();
+                        repaint.request_repaint();
+                    }
+                });
+            }
+        });
+        components::note(ui, &t!("multi-fetch-layout"));
+    }
+
     fn review_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
         let theme = crate::theme::current(ui.ctx());
         let targets = self.targets(catalog);
@@ -524,8 +596,12 @@ impl MultiWizard {
             ..egui::TextFormat::simple(FontId::monospace(style::TEXT_CAPTION), theme.text_strong.color32())
         };
         let strong = egui::TextFormat::simple(style::strong(style::TEXT_BODY), theme.text_strong.color32());
-        job.append(&t!("multi-review-run"), 0.0, plain.clone());
-        job.append(self.command.trim(), 0.0, code.clone());
+        if self.fetch {
+            job.append(&t!("multi-review-fetch"), 0.0, plain.clone());
+        } else {
+            job.append(&t!("multi-review-run"), 0.0, plain.clone());
+        }
+        job.append(self.asked().trim(), 0.0, code.clone());
         job.append(&t!("multi-review-as"), 0.0, plain.clone());
         job.append(&users, 0.0, code);
         job.append(&t!("multi-review-on"), 0.0, plain.clone());
@@ -534,7 +610,11 @@ impl MultiWizard {
         job.append(&format!(": {}.", names.join(", ")), 0.0, plain);
         job.wrap.max_width = ui.available_width();
         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
-        let danger = multi_run::danger_words(&self.command);
+        if self.fetch {
+            let folder = self.fetch_to.lock().expect("fetch folder lock poisoned").display().to_string();
+            components::note(ui, &t!("multi-review-fetch-to", folder = folder));
+        }
+        let danger = if self.fetch { Vec::new() } else { multi_run::danger_words(&self.command) };
         egui::Grid::new("multi-review")
             .num_columns(2)
             .spacing([style::SPACE_4, style::SPACE_2])
@@ -584,7 +664,7 @@ impl MultiWizard {
                 });
             self.typed = self.typed.trim().to_string();
         }
-        if multi_run::has_sudo(&self.command) {
+        if !self.fetch && multi_run::has_sudo(&self.command) {
             bordered(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::same(style::SPACE_3 as i8)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = style::SPACE_2;
@@ -636,7 +716,7 @@ impl MultiWizard {
             background: theme.background.color32(),
             ..egui::TextFormat::simple(FontId::monospace(style::TEXT_CAPTION), theme.text_strong.color32())
         };
-        job.append(self.command.trim(), 0.0, code);
+        job.append(self.asked().trim(), 0.0, code);
         let caption =
             egui::TextFormat::simple(FontId::proportional(style::TEXT_CAPTION), theme.text.color32());
         job.append(&format!(" · {mode}"), 0.0, caption);
@@ -1094,6 +1174,22 @@ mod tests {
         assert_eq!(group.picked, ["arquivos", "web"]);
         let open = MultiWizard::new(Source::Sessions, None, &catalog, &sessions);
         assert_eq!(open.picked, ["srv"]);
+    }
+
+    #[test]
+    fn a_download_asks_for_no_danger_confirmation() {
+        let catalog: Catalog = toml::from_str(
+            "[[connection]]\nid = \"a\"\nname = \"a\"\nhost = \"192.0.2.1\"\n\
+             [connection.services]\nsftp = true\nvnc = false\nssh = true\n",
+        )
+        .unwrap();
+        let mut wizard = MultiWizard::new(Source::Sessions, Some(vec!["a".into()]), &catalog, &[]);
+        wizard.command = "sudo rm -rf /tmp/x".into();
+        assert!(wizard.blocked(&catalog));
+        wizard.fetch = true;
+        wizard.remote = "/var/log/rm.log".into();
+        assert!(!wizard.blocked(&catalog), "a path is not run");
+        assert_eq!(wizard.asked(), "/var/log/rm.log");
     }
 
     #[test]
