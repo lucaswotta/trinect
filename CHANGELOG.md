@@ -4,7 +4,17 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Adicionado
+
+- SFTP: a árvore segue o `cd` de um shell sem OSC 7 (o bash do Debian e do Ubuntu) pela pasta do shell em `/proc` do servidor.
+- SFTP: datas no fuso local, com a hora UTC na dica da linha.
+
 ### Corrigido
+
+- SFTP: tirar da lista uma transferência que falhou ou foi cancelada apaga o `.part` que ela deixou, local ou no servidor; fechar a sessão avisa dos que ficam.
+- SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado.
+- SFTP: ampliar a coluna mantém a rolagem da árvore.
+- SFTP: o menu de um arquivo mostra o nome com a grafia original, sem maiúsculas.
 
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
 

@@ -155,8 +155,7 @@ cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 SENHA
 - Arrastar da árvore SFTP para o gerenciador de arquivos não existe: o `winit` não inicia arrasto para fora da janela. "Baixar" grava na pasta de downloads.
 - Soltar arquivos do gerenciador na coluna SFTP funciona no X11 e não numa sessão Wayland; no Wayland, use "enviar" ou rode com `WAYLAND_DISPLAY` vazio para abrir pelo XWayland.
 - `chown` usa números de usuário e grupo: o SFTP versão 3 não leva nomes.
-- Datas de arquivos remotos aparecem em UTC.
-- Um arquivo aberto no editor local deixa de ser reenviado quando a sessão fecha; a cópia local é apagada junto.
+- Um arquivo aberto no editor local deixa de ser reenviado quando a sessão fecha; o que foi salvo e não enviado é copiado para a pasta de downloads.
 - Sem Secret Service na sessão, as senhas não são guardadas e a conexão é tentada sem elas.
 - VeNCrypt sem certificado (TLSNone, TLSVnc, TLSPlain) não é suportado.
 - RSA-AES em duas etapas do RealVNC (tipos 13 e 133) não é suportado.
