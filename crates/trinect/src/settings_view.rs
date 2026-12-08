@@ -26,6 +26,9 @@ const APP_NAME: &str = "trinect";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// Written by cargo about in release.yml, with the notices of the crates
+/// and fonts the binary carries.
+const THIRD_PARTY_LICENSES: &str = "THIRD-PARTY-LICENSES.html";
 
 /// Sizes of the terminal font offered, as the mockup's select.
 const TERMINAL_SIZES: [f32; 4] = [12.0, 13.0, 14.0, 16.0];
@@ -1048,6 +1051,15 @@ impl SettingsView {
             if ui.add(components::button(t!("settings-about-releases")).icon(Icon::External)).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{REPOSITORY}/releases")));
             }
+            // Not found when run from cargo: only the packages carry it.
+            static NOTICES: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+                std::env::current_exe().ok().and_then(|exe| third_party_licenses(&exe))
+            });
+            if let Some(notices) = NOTICES.as_deref()
+                && ui.add(components::button(t!("settings-about-third-party")).icon(Icon::External)).clicked()
+            {
+                self.logs_error = open_folder(notices).err();
+            }
             if ui.add(components::button(t!("settings-about-copy")).icon(Icon::Copy)).clicked() {
                 ui.ctx().copy_text(format!("{APP_NAME} {VERSION} ({system})"));
                 self.about_copied = true;
@@ -2043,7 +2055,18 @@ fn home_relative(path: &std::path::Path) -> String {
     }
 }
 
-/// Opens `folder` in the file manager of the system.
+/// The notices file of the package `exe` came in: next to it in the .zip,
+/// the installer and the .tar.gz; in `share/doc/trinect` beside `bin` in
+/// the .deb and the AppImage.
+fn third_party_licenses(exe: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    [dir.join(THIRD_PARTY_LICENSES), dir.join("../share/doc/trinect").join(THIRD_PARTY_LICENSES)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Opens `folder` in the file manager of the system; a file opens in the
+/// program the system picks for it.
 fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(program)
@@ -2095,7 +2118,7 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_key_matches, short_fingerprint};
+    use super::{THIRD_PARTY_LICENSES, host_key_matches, short_fingerprint, third_party_licenses};
 
     #[test]
     fn host_key_filter_finds_ssh_and_vnc_lines() {
@@ -2112,5 +2135,31 @@ mod tests {
         assert_eq!(short_fingerprint(whole), "SHA256:abcdefgh…TUVWXYZ0");
         assert_eq!(short_fingerprint("SHA256:short"), "SHA256:short");
         assert_eq!(short_fingerprint("MD5"), "MD5");
+    }
+
+    #[test]
+    fn third_party_licenses_are_found_in_each_package_layout() {
+        let root = std::env::temp_dir().join(format!("trinect-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // .zip, installer and .tar.gz: the file sits next to the executable.
+        let flat = root.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let exe = flat.join("trinect.exe");
+        assert_eq!(third_party_licenses(&exe), None);
+        std::fs::write(flat.join(THIRD_PARTY_LICENSES), "").unwrap();
+        assert_eq!(third_party_licenses(&exe), Some(flat.join(THIRD_PARTY_LICENSES)));
+        // .deb and AppImage: usr/bin/trinect and usr/share/doc/trinect.
+        let usr = root.join("usr");
+        std::fs::create_dir_all(usr.join("bin")).unwrap();
+        std::fs::create_dir_all(usr.join("share/doc/trinect")).unwrap();
+        let exe = usr.join("bin").join("trinect");
+        assert_eq!(third_party_licenses(&exe), None);
+        std::fs::write(usr.join("share/doc/trinect").join(THIRD_PARTY_LICENSES), "").unwrap();
+        let found = third_party_licenses(&exe).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            usr.join("share/doc/trinect").join(THIRD_PARTY_LICENSES).canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

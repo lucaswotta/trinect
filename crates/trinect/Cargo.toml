@@ -57,8 +57,9 @@ windows-sys = { version = "0.61", features = [
 [build-dependencies]
 winresource = "0.1"
 
-# `cargo deb -p trinect`. winit loads Wayland, X11 and OpenGL at run time,
-# so dpkg-shlibdeps ($auto) does not see them.
+# `cargo deb -p trinect`, after `cargo about generate about.hbs -o
+# THIRD-PARTY-LICENSES.html` as release.yml runs it. winit loads Wayland,
+# X11 and OpenGL at run time, so dpkg-shlibdeps ($auto) does not see them.
 [package.metadata.deb]
 maintainer = "Lucas Motta <lucaswotta@users.noreply.github.com>"
 section = "net"
@@ -73,4 +74,7 @@ assets = [
     ["assets/icon/io.github.lucaswotta.Trinect.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["assets/icon/io.github.lucaswotta.Trinect.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["../../README.md", "usr/share/doc/trinect/", "644"],
+    ["../../THIRD-PARTY-LICENSES.html", "usr/share/doc/trinect/", "644"],
+    ["assets/fonts/OFL-Inter.txt", "usr/share/doc/trinect/", "644"],
+    ["assets/fonts/OFL-JetBrainsMono.txt", "usr/share/doc/trinect/", "644"],
 ]

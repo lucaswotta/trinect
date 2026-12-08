@@ -323,6 +323,7 @@ settings-catalog-file = Arquivo do catálogo
 settings-team-title = Catálogos da equipe
 settings-about-files = Configuração
 settings-about-releases = Versões no GitHub
+settings-about-third-party = Licenças de terceiros
 settings-about-copy = Copiar versão e sistema
 settings-about-copied = Copiado
 settings-diagnostics-title = Diagnóstico
