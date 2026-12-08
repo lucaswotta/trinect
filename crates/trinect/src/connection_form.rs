@@ -1201,9 +1201,9 @@ impl ConnectionForm {
                 components::form_hint(ui, &hint);
             }
             components::form_label(ui, &t!("editor-tunnel"));
-            ui.add_enabled_ui(uses_ssh, |ui| {
-                components::checkbox(ui, &mut self.draft.connection.vnc.tunnel, t!("editor-tunnel-check"))
-            });
+            let mut shown = self.shows_tunnel();
+            let tunnel = if uses_ssh { &mut self.draft.connection.vnc.tunnel } else { &mut shown };
+            ui.add_enabled_ui(uses_ssh, |ui| components::checkbox(ui, tunnel, t!("editor-tunnel-check")));
             ui.end_row();
             let hint = if !uses_ssh {
                 t!("catalog-form-tunnel-disabled")
@@ -1240,6 +1240,12 @@ impl ConnectionForm {
             }
             ui.end_row();
         });
+    }
+
+    /// The tunnel rides the SSH login: without it the box reads off, while
+    /// the draft keeps the choice for when SSH is checked again.
+    fn shows_tunnel(&self) -> bool {
+        self.draft.connection.services.uses_ssh_login() && self.draft.connection.vnc.tunnel
     }
 
     /// The strip over the footer: the test result or the unsaved changes.
@@ -2011,6 +2017,18 @@ mod tests {
             ConnectionForm::new(Connection { services: Services::ALL, ..Connection::new() }, false, &[]);
         saved.suggest_services(Found { ssh: false, vnc: true });
         assert_eq!(saved.draft.connection.services, Services::ALL);
+    }
+
+    #[test]
+    fn the_tunnel_reads_off_without_ssh_and_comes_back_with_it() {
+        let mut form = ssh_form();
+        form.draft.connection.services = Services { sftp: false, vnc: true, ssh: true };
+        form.draft.connection.vnc.tunnel = true;
+        assert!(form.shows_tunnel());
+        form.draft.connection.services.ssh = false;
+        assert!(!form.shows_tunnel(), "a VNC-only connection has no tunnel");
+        form.draft.connection.services.ssh = true;
+        assert!(form.shows_tunnel(), "the choice survives unchecking SSH");
     }
 
     #[test]
