@@ -64,8 +64,13 @@ pub enum CatalogAction {
     Settings,
     /// Tests the ports of every connection.
     CheckAll,
-    /// Tests the ports of the connections right in this group.
+    /// Tests the ports of the connections in this group and its subgroups.
     CheckGroup(String),
+    /// Tests the ports and takes a picture of each VNC screen that
+    /// answers: of the group, or of every connection with `None`.
+    CheckScreens(Option<String>),
+    /// The same for one connection.
+    CheckScreen(String),
     /// Open the picked connections in the wall.
     Wall(Vec<String>),
     /// "Executar em várias" with the SSH connections of a group.
@@ -547,7 +552,8 @@ impl CatalogView {
         let action = match action {
             Some(CatalogAction::Open(id)) => self.open_or_ask(vec![id]),
             Some(CatalogAction::OpenMany(ids)) => self.open_or_ask(ids),
-            Some(CatalogAction::CheckAll) => self.check_all_or_ask(catalog.connections.len()),
+            Some(CatalogAction::CheckAll) => self.check_all_or_ask(catalog.connections.len(), false),
+            Some(CatalogAction::CheckScreens(None)) => self.check_all_or_ask(catalog.connections.len(), true),
             other => other,
         };
         let mut answered = None;
@@ -785,6 +791,11 @@ impl CatalogView {
                 let check = menu_item(check_label.clone()).icon(Icon::Refresh);
                 if ui.add_enabled(!running, check).clicked() {
                     *action = Some(CatalogAction::CheckAll);
+                }
+                let screens = menu_item(t!("catalog-check-screens")).icon(Icon::Refresh);
+                let has_vnc = catalog.connections.iter().any(|c| c.services.vnc);
+                if ui.add_enabled(!running && has_vnc, screens).clicked() {
+                    *action = Some(CatalogAction::CheckScreens(None));
                 }
                 let cancel = menu_item(t!("catalog-check-cancel-menu")).icon(Icon::X);
                 if ui.add_enabled(running, cancel).clicked() {
@@ -1240,9 +1251,15 @@ impl CatalogView {
             let ids = inside.iter().filter(|c| c.services.vnc).map(|c| c.id.clone()).collect();
             *action = Some(CatalogAction::Wall(ids));
         }
+        let idle = self.checks.progress.is_none();
         let check = menu_item(t!("team-check-group", count = inside.len())).icon(Icon::Refresh);
-        if ui.add_enabled(!inside.is_empty() && self.checks.progress.is_none(), check).clicked() {
+        if ui.add_enabled(!inside.is_empty() && idle, check).clicked() {
             *action = Some(CatalogAction::CheckGroup(folder.to_string()));
+        }
+        let screens = inside.iter().filter(|c| c.services.vnc).count();
+        let refresh = menu_item(t!("catalog-check-group-screens", count = screens)).icon(Icon::Refresh);
+        if ui.add_enabled(screens > 0 && idle, refresh).clicked() {
+            *action = Some(CatalogAction::CheckScreens(Some(folder.to_string())));
         }
         if ui.add(menu_item(t!("group-credential-menu")).icon(Icon::Key)).clicked() {
             *action = Some(CatalogAction::GroupCredential(folder.to_string()));
@@ -2194,6 +2211,10 @@ impl CatalogView {
         }
         if ui.add(menu_item(t!("team-copy-host")).icon(Icon::Copy)).clicked() {
             *action = Some(CatalogAction::CopyHost(connection.host.clone()));
+        }
+        let screen = menu_item(t!("catalog-check-screen")).icon(Icon::Refresh);
+        if services.vnc && ui.add_enabled(self.checks.progress.is_none(), screen).clicked() {
+            *action = Some(CatalogAction::CheckScreen(id.clone()));
         }
         menu_separator(ui);
         if ui.add(menu_item(t!("catalog-edit")).icon(Icon::Edit).key(keys.text(Action::Edit))).clicked() {

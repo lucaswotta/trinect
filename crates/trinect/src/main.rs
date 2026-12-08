@@ -1712,8 +1712,15 @@ impl Trinect {
                 self.group_credential =
                     Some(connection_form::GroupCredentialForm::new(&self.catalog, &group));
             }
-            CatalogAction::CheckAll => self.check(port_check::Scope::All),
-            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder)),
+            CatalogAction::CheckAll => self.check(port_check::Scope::All, false),
+            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder), false),
+            CatalogAction::CheckScreens(folder) => {
+                self.check(folder.map_or(port_check::Scope::All, port_check::Scope::Group), true)
+            }
+            CatalogAction::CheckScreen(id) => {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.check(port_check::Scope::One { id, name }, true)
+            }
             CatalogAction::Wall(ids) => self.ask_wall(&ids),
             CatalogAction::Multi(folder) => {
                 let source = multi_view::Source::Group(folder);
@@ -2828,8 +2835,9 @@ impl Trinect {
         }
     }
 
-    /// Starts a round by hand; one round at a time.
-    fn check(&mut self, scope: port_check::Scope) {
+    /// Starts a round by hand; one round at a time. With `screens` it also
+    /// takes a picture of each VNC screen that answers.
+    fn check(&mut self, scope: port_check::Scope, screens: bool) {
         if let Some(round) = &self.checker.round {
             let what = scope_text(&round.scope);
             self.notices.push(NoticeKind::Warn, t!("app-check-busy", what = what), None, Instant::now());
@@ -2843,6 +2851,7 @@ impl Trinect {
             &self.catalog.connections,
             &self.prefs,
             scope,
+            screens,
         ) {
             self.notices.push(NoticeKind::Warn, t!("app-check-empty"), None, Instant::now());
         }
@@ -2853,6 +2862,13 @@ impl Trinect {
     /// catalog without the user asking.
     fn check_tick(&mut self, ctx: &egui::Context) {
         self.checker.poll();
+        for (id, snapshot) in self.checker.take_screens() {
+            if let Err(error) = self.gallery.save(&id, &snapshot) {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or(id);
+                let text = t!("app-snapshot-error", name = name, error = error.to_string());
+                self.notices.push(NoticeKind::Error, text, None, Instant::now());
+            }
+        }
         self.catalog_view.checks = self.checker.view();
         if self.checker.is_running() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -5264,6 +5280,7 @@ fn scope_text(scope: &port_check::Scope) -> String {
         port_check::Scope::Group(folder) => {
             t!("app-check-scope-group", group = folder.replace(catalog::FOLDER_SEPARATOR, " / "))
         }
+        port_check::Scope::One { name, .. } => t!("app-check-scope-group", group = name.as_str()),
     }
 }
 

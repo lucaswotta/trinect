@@ -38,6 +38,7 @@ pub(super) enum Dialog {
     /// "Verificar tudo" over more connections than `CHECK_ALL_ASK_ABOVE`.
     CheckAll {
         count: usize,
+        screens: bool,
     },
 }
 
@@ -102,12 +103,12 @@ impl CatalogView {
         Some(open_action(ids))
     }
 
-    pub(super) fn check_all_or_ask(&mut self, count: usize) -> Option<CatalogAction> {
+    pub(super) fn check_all_or_ask(&mut self, count: usize, screens: bool) -> Option<CatalogAction> {
         if count > CHECK_ALL_ASK_ABOVE {
-            self.open_dialog(Dialog::CheckAll { count });
+            self.open_dialog(Dialog::CheckAll { count, screens });
             return None;
         }
-        Some(CatalogAction::CheckAll)
+        Some(check_all_action(screens))
     }
 
     fn any_down(&self, ids: &[String]) -> bool {
@@ -134,7 +135,7 @@ impl CatalogView {
                 self.down_ui(ctx, catalog, ids, rechecking, still, fresh, action)
             }
             Dialog::Many { ids } => self.many_ui(ctx, ids, fresh, action),
-            Dialog::CheckAll { count } => check_all_ui(ctx, count, fresh, action),
+            Dialog::CheckAll { count, screens } => check_all_ui(ctx, count, screens, fresh, action),
         };
     }
 
@@ -341,9 +342,14 @@ impl CatalogView {
     }
 }
 
+fn check_all_action(screens: bool) -> CatalogAction {
+    if screens { CatalogAction::CheckScreens(None) } else { CatalogAction::CheckAll }
+}
+
 fn check_all_ui(
     ctx: &egui::Context,
     count: usize,
+    screens: bool,
     fresh: bool,
     action: &mut Option<CatalogAction>,
 ) -> Option<Dialog> {
@@ -354,6 +360,9 @@ fn check_all_ui(
         components::dialog_header(ui, Icon::Refresh, &title, None, false);
         components::dialog_body(ui, |ui| {
             ui.label(t!("catalog-check-all-text", count = count, max = crate::port_check::MAX_PARALLEL));
+            if screens {
+                ui.label(t!("catalog-check-screens-text"));
+            }
         });
         components::dialog_footer(
             ui,
@@ -370,13 +379,13 @@ fn check_all_ui(
         );
     });
     if check {
-        *action = Some(CatalogAction::CheckAll);
+        *action = Some(check_all_action(screens));
         return None;
     }
     if cancelled || closed(&modal, false) {
         return None;
     }
-    Some(Dialog::CheckAll { count })
+    Some(Dialog::CheckAll { count, screens })
 }
 
 enum Down {
@@ -852,11 +861,15 @@ mod tests {
     #[test]
     fn checking_a_large_catalog_asks_first() {
         let mut view = CatalogView::default();
-        let small = view.check_all_or_ask(CHECK_ALL_ASK_ABOVE);
+        let small = view.check_all_or_ask(CHECK_ALL_ASK_ABOVE, false);
         assert!(matches!(small, Some(CatalogAction::CheckAll)));
         assert!(view.dialog.is_none());
-        assert!(view.check_all_or_ask(CHECK_ALL_ASK_ABOVE + 1).is_none());
-        assert!(matches!(view.dialog, Some(Dialog::CheckAll { count }) if count == CHECK_ALL_ASK_ABOVE + 1));
+        assert!(view.check_all_or_ask(CHECK_ALL_ASK_ABOVE + 1, false).is_none());
+        assert!(
+            matches!(view.dialog, Some(Dialog::CheckAll { count, screens: false }) if count == CHECK_ALL_ASK_ABOVE + 1)
+        );
+        let small = view.check_all_or_ask(CHECK_ALL_ASK_ABOVE, true);
+        assert!(matches!(small, Some(CatalogAction::CheckScreens(None))));
     }
 
     #[test]
