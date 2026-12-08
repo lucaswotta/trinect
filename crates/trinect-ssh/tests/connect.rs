@@ -12,7 +12,7 @@ use russh::MethodKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use trinect_ssh::{Config, Connection, Direction, Error, Link};
+use trinect_ssh::{Attempt, Config, Connection, Direction, Error, Link};
 
 #[tokio::test]
 async fn password_auth_and_tunnel() {
@@ -41,7 +41,7 @@ async fn wrong_password_lists_what_was_tried() {
     let config = Config { password: Some("errada".into()), ..config(port, &dir) };
     let error = Connection::open(&config, accept_all()).await.err().unwrap();
     let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
-    assert_eq!(tried, &["senha recusada", "keyboard-interactive recusado"]);
+    assert_eq!(tried, &[Attempt::PasswordRefused, Attempt::KeyboardInteractiveRefused]);
 }
 
 #[tokio::test]
@@ -76,6 +76,24 @@ async fn encrypted_key_without_passphrase_asks_for_it() {
 }
 
 #[tokio::test]
+async fn a_missing_key_file_falls_back_to_the_password() {
+    let port = start_server("host_a", ALL_METHODS).await;
+    let dir = TempDir::new("missing-key");
+    let missing = dir.0.join("id_de_outra_maquina");
+    let with_password =
+        Config { key_file: Some(missing.clone()), password: Some(PASSWORD.into()), ..config(port, &dir) };
+    Connection::open(&with_password, accept_all()).await.unwrap();
+
+    let key_only = Config { key_file: Some(missing), ..config(port, &dir) };
+    let error = Connection::open(&key_only, accept_all()).await.err().unwrap();
+    let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
+    assert!(
+        matches!(&tried[..], [Attempt::KeyUnreadable { path, .. }] if path.ends_with("id_de_outra_maquina")),
+        "{tried:?}"
+    );
+}
+
+#[tokio::test]
 async fn host_key_is_asked_once_and_refused_when_it_changes() {
     let dir = TempDir::new("host-key");
     let asked = Arc::new(AtomicUsize::new(0));
@@ -98,6 +116,46 @@ async fn host_key_is_asked_once_and_refused_when_it_changes() {
     let changed = Connection::open(&config, prompt(true, Arc::clone(&asked))).await.err().unwrap();
     assert!(matches!(changed, Error::HostKeyChanged { .. }), "{changed}");
     assert_eq!(asked.load(Ordering::Relaxed), 2);
+}
+
+/// The wall opens several machines at once: each unknown host key waits in
+/// the app's queue, past the connect timeout, until its turn is answered.
+#[tokio::test]
+async fn two_host_key_questions_wait_their_turn() {
+    let dir = TempDir::new("two-questions");
+    let (tx, mut questions) = tokio::sync::mpsc::unbounded_channel();
+    let queued: trinect_ssh::HostKeyPrompt = Arc::new(move |question| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tx.send((question, reply)).unwrap();
+        Box::pin(async move { answer.await.unwrap_or(false) })
+    });
+    let open = |host_key: &'static str| {
+        let (dir, queued) = (dir.0.clone(), Arc::clone(&queued));
+        tokio::spawn(async move {
+            let port = start_server(host_key, ALL_METHODS).await;
+            let config = Config {
+                password: Some(PASSWORD.into()),
+                port,
+                use_agent: false,
+                known_hosts: dir.join(format!("known_hosts_{host_key}")),
+                system_known_hosts: None,
+                connect_timeout: Duration::from_millis(300),
+                ..Config::new("127.0.0.1", USER).unwrap()
+            };
+            Connection::open(&config, queued).await.map(drop)
+        })
+    };
+    let (first, second) = (open("host_a"), open("host_b"));
+    let (_, first_reply) = questions.recv().await.unwrap();
+    let (_, second_reply) = questions.recv().await.unwrap();
+    // Both are asked before either is answered; the second waits longer
+    // than the connect timeout.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    first_reply.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    second_reply.send(true).unwrap();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
 }
 
 #[tokio::test]

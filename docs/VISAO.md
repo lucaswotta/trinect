@@ -30,7 +30,7 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Plataformas | Linux e Windows |
 | Interface | `egui`/`eframe`, binário único |
 | Idioma | pt-BR por padrão, inglês como opção |
-| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) RSA-AES (tipos 5, 6, 129 e 130) e MS-Logon II do UltraVNC (tipo 113, só por túnel SSH); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
+| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) RSA-AES (tipos 5, 6, 129 e 130) e MS-Logon II do UltraVNC (tipo 113, só por túnel SSH) e Apple Remote Desktop do macOS (tipo 30, usuário e senha); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
 | RealVNC | RA2 e RA2-256 do RealVNC Server pela descrição pública "RSA-AES" do rfbproto, com usuário e senha; as variantes em duas etapas (13 e 133) ficam de fora por não terem formato publicado |
 | VeNCrypt anônimo | TLSNone, TLSVnc e TLSPlain ficam de fora: exigem Diffie-Hellman anônimo, que o `rustls` não implementa, e OpenSSL complicaria o build no Windows. Nesses servidores a criptografia vem do túnel SSH |
 | Túnel | VNC pelo túnel SSH quando a conexão tem SSH; opção por conexão, ligada por padrão |
@@ -38,7 +38,7 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Chave de host | Pergunta na primeira conexão; recusa se mudar |
 | Terminal | `alacritty_terminal`; abas na coluna, busca no histórico, links e IPs clicáveis, log em arquivo, fonte e histórico configuráveis |
 | SFTP | Fila com progresso, retomada, arrastar de e para o gerenciador de arquivos, `chmod` e `chown` |
-| Integrações | SFTP segue o `cd` do terminal (OSC 7), arrastar arquivo para o terminal cola o caminho, editar arquivo remoto no editor local, área de transferência sincronizada |
+| Integrações | SFTP segue o `cd` do terminal (OSC 7 ou `/proc`), arrastar arquivo para o terminal cola o caminho, editar arquivo remoto no editor local, área de transferência sincronizada |
 | Várias máquinas | Grade com a última imagem de cada tela, guardada ao fechar a sessão, sem abrir conexão; mural com várias telas ao vivo só quando o usuário escolhe, com taxa e qualidade ajustáveis |
 | Escala | Ajustar à coluna mantendo proporção; atalho para 1:1; seletor de monitor remoto |
 | Teclado | Captura total na tela VNC; tecla que libera configurável, Ctrl direito por padrão (F8 fica livre porque aplicativos em tela cheia costumam usá-lo); todos os atalhos editáveis, com aviso de conflito e de tecla reservada |
@@ -60,7 +60,7 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 ## Limitações conhecidas
 
 - VeNCrypt sem certificado (TLSNone, TLSVnc, TLSPlain) não é suportado; o cliente cai para None ou VNC auth, ou usa o túnel SSH.
-- SFTP seguir o terminal depende de o shell remoto emitir OSC 7; o bash sem configuração extra não emite.
+- SFTP seguir o terminal sem OSC 7 lê a pasta do shell em `/proc` a cada 2 s: exige servidor Linux e `AcceptEnv LC_*` no `sshd` (padrão do Debian e do Ubuntu).
 - Arrastar da árvore SFTP para o gerenciador de arquivos não é possível com o `winit`, que não inicia arrasto para fora da janela; soltar arquivos vindos do gerenciador funciona no X11, não no Wayland.
 - O terminal não repassa cliques do mouse a programas remotos; a roda vira setas na tela alternativa.
 - Instalador Windows sem certificado de assinatura de código gera alerta do SmartScreen.

@@ -33,6 +33,8 @@ app-import-title = Importar catálogo TOML
 app-import = Importar
 app-export-title = Exportar catálogo
 app-export = Exportar
+app-export-replace = Substituir
+app-export-exists = Já existe um arquivo em { $path }. Clique em Substituir para gravar por cima ou mude o nome.
 app-catalog-file-hint = Arquivo TOML; senhas nunca entram nele.
 app-exported = { $count ->
     [1] 1 conexão exportada para { $path }
@@ -248,6 +250,8 @@ session-ports-active = Portas · { $count } { $count ->
    *[other] ativas
 }
 session-ports-hint = Encaminhamentos de porta desta sessão
+session-summary = { $host } · ligada há { $uptime } · disco { $used } de { $size }
+session-summary-hint = Lido ao entrar por SSH:
 ports-title = Portas de { $name }
 ports-route = Tudo passa cifrado pela conexão SSH com { $host }. Ao desconectar, todos param.
 ports-route-jump = Tudo passa cifrado pela conexão SSH com { $host }, que passa pelo salto { $jump }. Ao desconectar, todos param.
@@ -344,6 +348,10 @@ tab-menu-reconnect = Reconectar
 tab-menu-duplicate = Duplicar a sessão
 tab-menu-save = Salvar no catálogo…
 tab-menu-close-others = Fechar as outras
+tab-menu-window = Mover para nova janela
+tab-menu-back = Voltar para a janela principal
+tab-menu-back-hint = A sessão volta para uma aba da janela principal, sem reconectar; fechar esta janela faz o mesmo
+session-window-title = { $name }: trinect
 app-catalog-file = Arquivo
 quick-title = Conexão rápida a { $host }
 quick-user = Usuário

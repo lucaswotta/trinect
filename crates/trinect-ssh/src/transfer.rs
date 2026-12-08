@@ -6,7 +6,7 @@
 //! that part, unless the source changed in between.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::sftp::{self, Sftp, Stamp};
-use crate::{Error, Link};
+use crate::{Error, Link, SftpRefusal};
 
 pub const PART_SUFFIX: &str = ".part";
 const CHUNK: usize = 256 * 1024;
@@ -53,16 +53,82 @@ pub enum JobState {
     /// Waiting to try again after a network failure.
     Retrying {
         attempt: u32,
-        error: String,
+        error: Problem,
     },
     Done,
-    Failed(String),
+    Failed(Problem),
     Cancelled,
 }
+
+/// Why an attempt failed, with its data, so the app words it in the
+/// language of its interface; `Display` is the English text.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Problem {
+    #[error("{0} does not exist on the server")]
+    Missing(String),
+    #[error("{done} of {total} bytes received")]
+    Incomplete { done: u64, total: u64 },
+    #[error("the local file changed while it was sent ({done} of {total} bytes)")]
+    LocalChanged { done: u64, total: u64 },
+    #[error("SFTP: the server refused ({0:?})")]
+    Refused(SftpRefusal),
+    /// The SSH error itself, so a reconnect that times out or is refused
+    /// reads in the interface language; shared because it is not `Clone`.
+    #[error("{0}")]
+    Ssh(Arc<Error>),
+    /// An error of the local or remote disk, as the system words it.
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Two SSH errors are the same failure only when they are the same value:
+/// `Error` holds library errors with no equality.
+impl PartialEq for Problem {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Problem::Missing(a), Problem::Missing(b)) => a == b,
+            (Problem::Incomplete { done, total }, Problem::Incomplete { done: d, total: t })
+            | (Problem::LocalChanged { done, total }, Problem::LocalChanged { done: d, total: t }) => {
+                (done, total) == (d, t)
+            }
+            (Problem::Refused(a), Problem::Refused(b)) => a == b,
+            (Problem::Ssh(a), Problem::Ssh(b)) => Arc::ptr_eq(a, b),
+            (Problem::Other(a), Problem::Other(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Problem {}
 
 impl JobState {
     pub fn is_finished(&self) -> bool {
         matches!(self, JobState::Done | JobState::Failed(_) | JobState::Cancelled)
+    }
+}
+
+/// Where a job writes its file until it is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Local(PathBuf),
+    Remote(String),
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Part::Local(path) => write!(f, "{}", path.display()),
+            Part::Remote(path) => f.write_str(path),
+        }
+    }
+}
+
+impl Request {
+    pub fn part(&self) -> Part {
+        match self.direction {
+            Direction::Download => Part::Local(local_part(&self.local)),
+            Direction::Upload => Part::Remote(format!("{}{PART_SUFFIX}", self.remote)),
+        }
     }
 }
 
@@ -79,6 +145,16 @@ pub struct Job {
     /// different source is discarded.
     source: Option<Stamp>,
     cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// The part a failed or cancelled job leaves for a retry. Only an
+    /// attempt that got as far as truncating it owns it: before that, a
+    /// file of that name is someone else's.
+    pub fn left_part(&self) -> Option<Part> {
+        let stopped = matches!(self.state, JobState::Failed(_) | JobState::Cancelled);
+        (stopped && self.source.is_some()).then(|| self.request.part())
+    }
 }
 
 /// The jobs and their states, without I/O.
@@ -172,13 +248,41 @@ impl Queue {
         }
     }
 
-    pub fn clear_finished(&mut self) {
-        self.jobs.retain(|job| !job.state.is_finished());
+    /// Takes the finished jobs off the list and returns the parts they
+    /// leave, which no retry will use any more, with the id of their job.
+    pub fn clear_finished(&mut self) -> Vec<(u64, Part)> {
+        self.take(|_| true)
     }
 
-    /// Takes one finished job off the list; one still to run stays.
-    pub fn remove(&mut self, id: u64) {
-        self.jobs.retain(|job| job.id != id || !job.state.is_finished());
+    /// Takes one finished job off the list, as [`Queue::clear_finished`];
+    /// one still to run stays.
+    pub fn remove(&mut self, id: u64) -> Vec<(u64, Part)> {
+        self.take(|job| job.id == id)
+    }
+
+    fn take(&mut self, chosen: impl Fn(&Job) -> bool) -> Vec<(u64, Part)> {
+        let (taken, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.jobs)
+            .into_iter()
+            .partition(|job| job.state.is_finished() && chosen(job));
+        self.jobs = kept;
+        // A job left in the list to the same destination still resumes
+        // from that part.
+        let in_use: Vec<Part> = self
+            .jobs
+            .iter()
+            .filter(|job| job.state != JobState::Done)
+            .map(|job| job.request.part())
+            .collect();
+        let mut parts: Vec<(u64, Part)> = Vec::new();
+        for job in taken {
+            if let Some(part) = job.left_part()
+                && !in_use.contains(&part)
+                && !parts.iter().any(|(_, seen)| *seen == part)
+            {
+                parts.push((job.id, part));
+            }
+        }
+        parts
     }
 }
 
@@ -228,35 +332,36 @@ pub async fn copy(
 enum Failure {
     Cancelled,
     /// Network trouble: another attempt may work.
-    Retry(String),
-    Fatal(String),
+    Retry(Problem),
+    Fatal(Problem),
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
-        if error.is_retryable() {
-            Failure::Retry(error.to_string())
-        } else {
-            Failure::Fatal(error.to_string())
-        }
+        let retryable = error.is_retryable();
+        let problem = match error.sftp_refusal() {
+            Some(refusal) => Problem::Refused(refusal),
+            None => Problem::Ssh(Arc::new(error)),
+        };
+        if retryable { Failure::Retry(problem) } else { Failure::Fatal(problem) }
     }
 }
 
 /// A local file error is the user's to fix; a remote one usually means the
 /// channel is gone.
 fn local(error: std::io::Error) -> Failure {
-    Failure::Fatal(error.to_string())
+    Failure::Fatal(Problem::Other(error.to_string()))
 }
 
 fn remote(error: std::io::Error) -> Failure {
-    Failure::Retry(error.to_string())
+    Failure::Retry(Problem::Other(error.to_string()))
 }
 
 impl From<CopyError> for Failure {
     fn from(error: CopyError) -> Self {
         match error {
             CopyError::Cancelled => Failure::Cancelled,
-            CopyError::Read(error) | CopyError::Write(error) => Failure::Retry(error.to_string()),
+            CopyError::Read(error) | CopyError::Write(error) => remote(error),
         }
     }
 }
@@ -279,6 +384,8 @@ fn local_stamp(metadata: &std::fs::Metadata) -> Stamp {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Notify,
+    /// The id of the job whose attempt runs, 0 between attempts.
+    copying: AtomicU64,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -298,6 +405,8 @@ impl Shared {
 pub struct Transfers {
     shared: Arc<Shared>,
     worker: JoinHandle<()>,
+    link: Arc<Link>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Transfers {
@@ -310,10 +419,11 @@ impl Transfers {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
+            copying: AtomicU64::new(0),
             on_change: Box::new(on_change),
         });
-        let worker = runtime.spawn(work(link, Arc::clone(&shared)));
-        Self { shared, worker }
+        let worker = runtime.spawn(work(Arc::clone(&link), Arc::clone(&shared)));
+        Self { shared, worker, link, runtime: runtime.clone() }
     }
 
     pub fn push(&self, request: Request) -> u64 {
@@ -336,12 +446,50 @@ impl Transfers {
         self.shared.wake.notify_one();
     }
 
+    /// Takes the finished jobs off the list and deletes the parts that
+    /// failed or cancelled ones left, here or on the server.
     pub fn clear_finished(&self) {
-        self.shared.update(Queue::clear_finished);
+        let mut parts = Vec::new();
+        self.shared.update(|queue| parts = queue.clear_finished());
+        self.discard(parts);
     }
 
+    /// Takes a finished job off the list and deletes the part it left.
     pub fn remove(&self, id: u64) {
-        self.shared.update(|queue| queue.remove(id));
+        let mut parts = Vec::new();
+        self.shared.update(|queue| parts = queue.remove(id));
+        self.discard(parts);
+    }
+
+    fn discard(&self, parts: Vec<(u64, Part)>) {
+        if parts.is_empty() {
+            return;
+        }
+        let (link, shared) = (Arc::clone(&self.link), Arc::clone(&self.shared));
+        self.runtime.spawn(async move {
+            // A job cancelled in the middle of a chunk writes its part until
+            // the chunk ends, and Windows refuses to delete an open file.
+            while parts.iter().any(|(id, _)| *id == shared.copying.load(Ordering::Relaxed)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let mut session = None;
+            for (_, part) in parts {
+                let result = match &part {
+                    Part::Local(path) => {
+                        tokio::fs::remove_file(path).await.map_err(|error| error.to_string())
+                    }
+                    Part::Remote(path) => match open(&link, &mut session).await {
+                        Ok(sftp) => sftp.remove(path).await.map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                };
+                // A part that stays only takes room; the user may have
+                // deleted it already.
+                if let Err(error) = result {
+                    log::warn!("{part} was not deleted: {error}");
+                }
+            }
+        });
     }
 }
 
@@ -359,6 +507,7 @@ async fn work(link: Arc<Link>, shared: Arc<Shared>) {
             continue;
         };
         (shared.on_change)();
+        shared.copying.store(job.id, Ordering::Relaxed);
         let mut attempt = 0;
         let state = loop {
             attempt += 1;
@@ -385,6 +534,7 @@ async fn work(link: Arc<Link>, shared: Arc<Shared>) {
                 }
             }
         };
+        shared.copying.store(0, Ordering::Relaxed);
         shared.update(|queue| queue.report(job.id, &job.cancel, state));
     }
 }
@@ -438,7 +588,7 @@ async fn download(
     let source = sftp
         .stamp(&request.remote)
         .await?
-        .ok_or_else(|| Failure::Fatal(format!("{} não existe no servidor", request.remote)))?;
+        .ok_or_else(|| Failure::Fatal(Problem::Missing(request.remote.clone())))?;
     if let Some(parent) = request.local.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(local)?;
     }
@@ -471,7 +621,7 @@ async fn download(
     drop(writer);
     let done = copied?;
     if done != source.size {
-        return Err(Failure::Retry(format!("{done} de {} bytes recebidos", source.size)));
+        return Err(Failure::Retry(Problem::Incomplete { done, total: source.size }));
     }
     // Windows refuses to rename over an existing file.
     if cfg!(windows) && tokio::fs::metadata(&request.local).await.is_ok() {
@@ -509,10 +659,7 @@ async fn upload(
     // Waits for the server to confirm every write.
     writer.shutdown().await.map_err(remote)?;
     if done != source.size {
-        return Err(Failure::Fatal(format!(
-            "o arquivo local mudou durante o envio ({done} de {} bytes)",
-            source.size
-        )));
+        return Err(Failure::Fatal(Problem::LocalChanged { done, total: source.size }));
     }
     sftp.replace(&part, &request.remote).await?;
     Ok(())
@@ -537,7 +684,7 @@ mod tests {
         let second = queue.push(request("b"));
         assert_eq!(queue.start_next().unwrap().id, first);
         // One job at a time: the second waits until the first ends.
-        queue.set_state(first, JobState::Failed("rede".into()));
+        queue.set_state(first, JobState::Failed(Problem::Other("rede".into())));
         assert_eq!(queue.start_next().unwrap().id, second);
         assert!(queue.start_next().is_none());
 
@@ -556,6 +703,16 @@ mod tests {
     }
 
     #[test]
+    fn an_ssh_failure_keeps_its_variant() {
+        let Failure::Retry(Problem::Ssh(error)) = Failure::from(Error::Timeout("10.0.0.1:22".into())) else {
+            panic!("a timeout is retried with the SSH error itself");
+        };
+        assert!(matches!(*error, Error::Timeout(ref address) if address == "10.0.0.1:22"));
+        let refused = Error::AuthFailed { user: "ops".into(), tried: Vec::new() };
+        assert!(matches!(Failure::from(refused), Failure::Fatal(Problem::Ssh(_))));
+    }
+
+    #[test]
     fn remove_takes_only_a_finished_job() {
         let mut queue = Queue::default();
         let request = |name: &str| Request {
@@ -568,6 +725,39 @@ mod tests {
         queue.remove(first);
         queue.remove(second);
         assert_eq!(queue.jobs().iter().map(|job| job.id).collect::<Vec<_>>(), [second]);
+    }
+
+    #[test]
+    fn removing_a_stopped_job_gives_back_the_part_it_wrote() {
+        let mut queue = Queue::default();
+        let stamp = Stamp { size: 10, modified: Some(1) };
+        let upload =
+            Request { direction: Direction::Upload, local: PathBuf::from("a"), remote: "/srv/a".into() };
+        let (started, never, again, done) = (
+            queue.push(request("a")),
+            queue.push(request("b")),
+            queue.push(upload.clone()),
+            queue.push(request("c")),
+        );
+        for id in [started, again, done] {
+            queue.start_next();
+            queue.started(id, 0, stamp);
+        }
+        queue.set_state(started, JobState::Failed(Problem::Other("rede".into())));
+        // Cancelled before its first attempt: a `b.part` is not its own.
+        queue.cancel(never);
+        queue.cancel(again);
+        queue.set_state(done, JobState::Done);
+        // The same upload queued again resumes from the part.
+        let retried = queue.push(upload);
+
+        let mut parts = queue.clear_finished();
+        parts.sort_by_key(|(id, _)| *id);
+        assert_eq!(parts, [(started, Part::Local(PathBuf::from("a.part")))]);
+        assert_eq!(queue.jobs().iter().map(|job| job.id).collect::<Vec<_>>(), [retried]);
+
+        queue.cancel(retried);
+        assert_eq!(queue.remove(retried), [], "the retry never started");
     }
 
     #[test]

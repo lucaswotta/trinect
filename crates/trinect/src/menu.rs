@@ -123,10 +123,16 @@ fn row_width(ui: &Ui, label: &str, item: &Item<'_>) -> f32 {
 
 /// `.mh`: the weak 11 point head line in capitals, with an icon when given.
 pub fn head(ui: &mut Ui, icon: Option<Icon>, text: &str) {
+    head_as_written(ui, icon, &text.to_uppercase());
+}
+
+/// [`head`] with a file name, kept as written: `APP.LOG` would name another
+/// file on a server where case matters.
+pub fn head_as_written(ui: &mut Ui, icon: Option<Icon>, text: &str) {
     let theme = theme::current(ui.ctx());
     let color = theme.text_weak.color32();
     let font = FontId::new(11.0, style::semibold());
-    let galley = ui.painter().layout_no_wrap(text.to_uppercase(), font, color);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let height = style::SPACE_2 + galley.size().y + style::SPACE_1;
     let natural = galley.size().x + 2.0 * style::SPACE_2;
     let width = if ui.is_sizing_pass() { natural } else { ui.available_width().max(natural) };
@@ -178,4 +184,30 @@ pub fn kbd(painter: &egui::Painter, theme: &theme::AppTheme, anchor: Pos2, text:
     );
     painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::PLACEHOLDER);
     rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text the heads paint.
+    fn painted(show: impl Fn(&mut Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_name_keeps_its_case() {
+        assert_eq!(painted(|ui| head(ui, None, "Colunas")), ["COLUNAS"]);
+        assert_eq!(painted(|ui| head_as_written(ui, None, "app.log.gz")), ["app.log.gz"]);
+    }
 }

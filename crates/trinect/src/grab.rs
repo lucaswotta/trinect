@@ -28,7 +28,8 @@ impl KeyboardGrab {
         Self { platform, active: false }
     }
 
-    #[cfg(test)]
+    /// No platform capture, as for a window the platform grab does not
+    /// belong to.
     pub fn unavailable() -> Self {
         Self { platform: None, active: false }
     }
@@ -99,6 +100,24 @@ impl Platform {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyboardGrab;
+
+    #[test]
+    fn without_a_platform_grab_the_state_still_follows_the_focus() {
+        let mut grab = KeyboardGrab::unavailable();
+        assert!(!grab.available());
+        grab.set_active(true);
+        assert!(grab.is_active());
+        grab.set_active(true);
+        assert!(grab.is_active());
+        assert!(grab.take_keys().is_empty(), "only the Windows hook hands keys over");
+        grab.set_active(false);
+        assert!(!grab.is_active());
     }
 }
 
@@ -272,6 +291,26 @@ mod windows {
         ctx: eframe::egui::Context,
     }
 
+    impl HookState {
+        /// Whether the hook keeps the key from Windows, queued for the
+        /// remote screen. A kept press holds its release too, even when Alt
+        /// is already up, so the remote side never sees a key stuck down.
+        fn keep(&mut self, vk: u32, pressed: bool, alt: bool, ctrl: bool) -> bool {
+            let keep = if pressed { system_shortcut(vk, alt, ctrl) } else { None };
+            let release_of_kept = !pressed && self.held.remove(&vk);
+            let Some(sym) =
+                keep.or_else(|| release_of_kept.then(|| system_shortcut(vk, true, true)).flatten())
+            else {
+                return false;
+            };
+            if pressed {
+                self.held.insert(vk);
+            }
+            self.keys.push((sym, pressed));
+            true
+        }
+    }
+
     static STATE: Mutex<Option<HookState>> = Mutex::new(None);
 
     /// Low-level keyboard hook: Windows handles Alt+Tab, the Windows key and
@@ -344,20 +383,58 @@ mod windows {
             {
                 let alt = info.flags & LLKHF_ALTDOWN != 0;
                 let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } as u16 & 0x8000 != 0;
-                let keep = if pressed { system_shortcut(info.vkCode, alt, ctrl) } else { None };
-                let release_of_kept = !pressed && state.held.remove(&info.vkCode);
-                if let Some(sym) = keep
-                    .or_else(|| release_of_kept.then(|| system_shortcut(info.vkCode, true, true)).flatten())
-                {
-                    if pressed {
-                        state.held.insert(info.vkCode);
-                    }
-                    state.keys.push((sym, pressed));
+                if state.keep(info.vkCode, pressed, alt, ctrl) {
                     state.ctx.request_repaint();
                     return 1;
                 }
             }
         }
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn state() -> HookState {
+            HookState {
+                window: 0,
+                active: true,
+                keys: Vec::new(),
+                held: HashSet::new(),
+                ctx: eframe::egui::Context::default(),
+            }
+        }
+
+        #[test]
+        fn system_shortcuts_need_their_modifier() {
+            let (tab, f4, esc) = (u32::from(VK_TAB), u32::from(VK_F4), u32::from(VK_ESCAPE));
+            assert_eq!(system_shortcut(u32::from(VK_LWIN), false, false), Some(keysym::SUPER_L));
+            assert_eq!(system_shortcut(tab, true, false), Some(keysym::TAB));
+            assert_eq!(system_shortcut(tab, false, false), None, "plain Tab reaches the window");
+            assert_eq!(system_shortcut(f4, true, false), Some(keysym::function_key(4)));
+            assert_eq!(system_shortcut(f4, false, false), None);
+            assert_eq!(system_shortcut(esc, false, true), Some(keysym::ESCAPE));
+            assert_eq!(system_shortcut(esc, false, false), None);
+        }
+
+        #[test]
+        fn the_release_of_a_kept_key_is_kept_after_alt_goes_up() {
+            let mut state = state();
+            let tab = u32::from(VK_TAB);
+            assert!(state.keep(tab, true, true, false));
+            assert!(state.keep(tab, false, false, false), "Alt released first");
+            assert_eq!(state.keys, [(keysym::TAB, true), (keysym::TAB, false)]);
+            assert!(state.held.is_empty());
+        }
+
+        #[test]
+        fn keys_that_are_not_shortcuts_go_to_windows() {
+            let mut state = state();
+            let tab = u32::from(VK_TAB);
+            assert!(!state.keep(tab, true, false, false));
+            assert!(!state.keep(tab, false, true, false), "a release whose press was not kept");
+            assert!(state.keys.is_empty());
+        }
     }
 }

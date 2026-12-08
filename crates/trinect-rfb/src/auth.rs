@@ -1,6 +1,9 @@
+use aes::Aes128;
+use aes::cipher::{BlockCipherEncrypt, KeyInit as _};
 use des::Des;
 use des::cipher::generic_array::GenericArray;
 use des::cipher::{BlockEncrypt, KeyInit};
+use num_bigint::BigUint;
 
 /// Response to the 16-byte VNC authentication challenge.
 ///
@@ -58,6 +61,67 @@ pub fn ms_logon_ii_response(
     Ok(response)
 }
 
+/// The client's answer in Apple Remote Desktop authentication (security
+/// type 30), how macOS Screen Sharing takes a user account: a
+/// Diffie-Hellman exchange over the server's generator and prime, whose
+/// shared secret hashed with MD5 is the AES-128 key that encrypts, in ECB
+/// mode, the user name and the password in 64-byte fields. Each field ends
+/// in a NUL and the rest is random. Someone who only watches the link does
+/// not read the account, but nothing identifies the server, so one who
+/// answers in its place does. A value that does not fit with its NUL is
+/// refused rather than cut, which the server would report as a wrong
+/// password.
+///
+/// `prime` and `server_public` are the server's big-endian values, both as
+/// long as the key; `private` is the client's secret exponent. The answer
+/// is the 128 encrypted bytes and then the client's public key, as long as
+/// the server's.
+pub fn ard_response(
+    generator: u16,
+    prime: &[u8],
+    server_public: &[u8],
+    private: &[u8],
+    username: &str,
+    password: &str,
+    fill: &mut dyn FnMut(&mut [u8]),
+) -> Result<Vec<u8>, crate::Error> {
+    if username.len() >= 64 || password.len() >= 64 {
+        return Err(crate::Error::CredentialTooLong);
+    }
+    let modulus = BigUint::from_bytes_be(prime);
+    if modulus <= BigUint::from(1u8) {
+        return Err(crate::Error::Protocol("Apple Remote Desktop prime below 2".into()));
+    }
+    let private = BigUint::from_bytes_be(private);
+    let public = BigUint::from(generator).modpow(&private, &modulus);
+    let secret = BigUint::from_bytes_be(server_public).modpow(&private, &modulus);
+    let cipher = Aes128::new_from_slice(&md5::compute(left_pad(&secret, prime.len())).0)
+        .expect("MD5 gives the 16 bytes of an AES-128 key");
+    let mut credentials = [0u8; 128];
+    fill(&mut credentials);
+    for (value, field) in [username, password].into_iter().zip(credentials.as_chunks_mut::<64>().0) {
+        field[..value.len()].copy_from_slice(value.as_bytes());
+        field[value.len()] = 0;
+    }
+    for chunk in credentials.as_chunks_mut::<16>().0 {
+        let mut block = aes::Block::from(*chunk);
+        cipher.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+    }
+    let mut response = credentials.to_vec();
+    response.extend(left_pad(&public, prime.len()));
+    Ok(response)
+}
+
+/// `value` in big-endian bytes, zero-padded on the left to `length`; the
+/// value is below a modulus of that length, so it always fits.
+fn left_pad(value: &BigUint, length: usize) -> Vec<u8> {
+    let bytes = value.to_bytes_be();
+    let mut padded = vec![0u8; length.saturating_sub(bytes.len())];
+    padded.extend(bytes);
+    padded
+}
+
 /// `base` to the `exponent` modulo `modulus`, which must not be zero.
 pub fn pow_mod(base: u64, mut exponent: u64, modulus: u64) -> u64 {
     let modulus = u128::from(modulus);
@@ -113,6 +177,36 @@ mod tests {
             .unwrap();
         assert_eq!(&response[..8], &block);
         assert_eq!(&response[8..], &block);
+    }
+
+    #[test]
+    fn ard_refuses_credentials_that_do_not_fit_their_field() {
+        let mut fill = |_: &mut [u8]| {};
+        let long = "x".repeat(64);
+        for (username, password) in [(long.as_str(), "senha"), ("usuario", long.as_str())] {
+            let result = ard_response(2, &[23], &[5], &[3], username, password, &mut fill);
+            assert!(matches!(result, Err(crate::Error::CredentialTooLong)), "{result:?}");
+        }
+        let fits = "x".repeat(63);
+        assert!(ard_response(2, &[23], &[5], &[3], &fits, &fits, &mut fill).is_ok());
+    }
+
+    #[test]
+    fn ard_refuses_a_prime_that_cannot_be_a_modulus() {
+        // A zero modulus would panic in the exponentiation.
+        let mut fill = |_: &mut [u8]| {};
+        for prime in [&[0u8, 0][..], &[0, 1]] {
+            let result = ard_response(2, prime, &[0, 5], &[3], "usuario", "senha", &mut fill);
+            assert!(matches!(result, Err(crate::Error::Protocol(_))), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn ard_public_key_is_padded_to_the_key_length() {
+        // 2^3 mod 23 = 8: one significant byte in a four-byte key.
+        let response = ard_response(2, &[0, 0, 0, 23], &[0, 0, 0, 5], &[3], "u", "p", &mut |_| {}).unwrap();
+        assert_eq!(response.len(), 128 + 4);
+        assert_eq!(&response[128..], &[0, 0, 0, 8]);
     }
 
     #[test]

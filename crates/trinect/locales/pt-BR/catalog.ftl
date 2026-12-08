@@ -141,6 +141,14 @@ address-invalid = endereço inválido: { $input }
 
 ## Cofre (vault.rs)
 vault-error = cofre do sistema: { $error }
+vault-error-unavailable = cofre do sistema indisponível ({ $error }); sem Secret Service, crie o cofre local em Configurações › Conexão
+local-vault-locked = cofre local bloqueado: digite a senha mestra em Configurações › Conexão
+local-vault-wrong-password = senha mestra incorreta, ou o arquivo do cofre local foi alterado
+local-vault-damaged = o arquivo do cofre local não pôde ser lido
+local-vault-replaced = o cofre local foi recriado em outra janela: bloqueie e desbloqueie com a nova senha mestra
+local-vault-exists = já existe um cofre local em { $path }
+local-vault-random = o sistema não deu números aleatórios para cifrar o cofre local
+local-vault-no-folder = sem pasta de configuração para o cofre local
 
 ## Editor de conexão em seções
 editor-pane-general = Geral
@@ -242,8 +250,14 @@ import-source-mobaxterm = MobaXterm
 import-source-mobaxterm-what = MobaXterm.ini ou .mxtsessions
 import-source-csv = Planilha CSV
 import-source-csv-what = uma linha por máquina
+import-from-ssh-config = do ~/.ssh/config
+import-from-remmina = do Remmina
+import-from-mremoteng = do mRemoteNG
+import-from-putty = do PuTTY
+import-from-mobaxterm = do MobaXterm
+import-from-csv = da planilha CSV
 import-path = Arquivo ou pasta
-import-path-hint = Caminho padrão do { $source }. Nada é gravado antes da prévia.
+import-path-hint = Caminho padrão { $from }. Nada é gravado antes da prévia.
 import-template = Baixar modelo CSV
 import-template-saved = Modelo salvo em { $path }.
 import-next-columns = Próximo: colunas
@@ -313,7 +327,7 @@ import-done-ignored = { $count ->
 import-undo = Desfazer a importação
 import-show = Ver as importadas
 import-copy-name = { $name } (importada)
-import-notes = Importada do { $source }.
+import-notes = Importada { $from }.
 import-read-failed = Não foi possível ler: { $error }
 import-nothing = Nenhuma entrada encontrada em { $path }.
 import-mremoteng-encrypted = o arquivo está cifrado por inteiro; no mRemoteNG desligue “Encrypt complete connection file” e salve de novo
@@ -325,7 +339,7 @@ import-applied = { $added ->
     [0] {""}
     [1] {" "}e 1 atualizada
    *[other] {" "}e { $updated } atualizadas
-} do { $source }.
+} { $from }.
 bulk-title = Várias conexões
 bulk-range = Faixa de IPs
 bulk-to = até
@@ -585,6 +599,10 @@ group-credential-password-hint = fica no cofre do sistema
 group-credential-agent = Usa as chaves carregadas no agente SSH do sistema.
 group-credential-vnc-password = Senha VNC
 group-credential-vnc-note = Vale para as conexões que herdam e não têm senha VNC própria. Em branco mantém a do cofre.
+group-credential-forwards = Encaminhamentos
+group-credential-forwards-hint = -L 15432 → 127.0.0.1:5432
+group-credential-forwards-note = Um por linha. Valem para todas as conexões do grupo e dos subgrupos, além dos encaminhamentos de cada uma, e começam ao conectar.
+group-credential-forward-invalid = Linha { $line }: use -L ou -R, a porta de escuta e destino:porta (1 a 65535).
 group-credential-no-jump = Nenhum
 group-credential-remove = Remover
 group-credential-saved = Credenciais padrão salvas. { $count ->
@@ -602,7 +620,7 @@ editor-inherit-key = chave { $path }
 editor-inherit-agent = agente SSH
 editor-inherit-via = via { $name }
 editor-vnc-inherit = Herdar as credenciais de { $group }
-editor-vnc-user-hint = só se o servidor pedir (RealVNC com login do sistema, UltraVNC com MS-Logon, este só por túnel SSH)
+editor-vnc-user-hint = só se o servidor pedir (RealVNC com login do sistema, conta do macOS no Compartilhamento de Tela, UltraVNC com MS-Logon, este só por túnel SSH)
 editor-vnc-ca = Certificado da CA
 editor-vnc-ca-hint = arquivo PEM, só para servidor VeNCrypt X509
 editor-vnc-inherited = Sem senha própria, usa a senha VNC de { $group }, se houver.

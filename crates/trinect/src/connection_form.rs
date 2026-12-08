@@ -1201,9 +1201,9 @@ impl ConnectionForm {
                 components::form_hint(ui, &hint);
             }
             components::form_label(ui, &t!("editor-tunnel"));
-            ui.add_enabled_ui(uses_ssh, |ui| {
-                components::checkbox(ui, &mut self.draft.connection.vnc.tunnel, t!("editor-tunnel-check"))
-            });
+            let mut shown = self.shows_tunnel();
+            let tunnel = if uses_ssh { &mut self.draft.connection.vnc.tunnel } else { &mut shown };
+            ui.add_enabled_ui(uses_ssh, |ui| components::checkbox(ui, tunnel, t!("editor-tunnel-check")));
             ui.end_row();
             let hint = if !uses_ssh {
                 t!("catalog-form-tunnel-disabled")
@@ -1240,6 +1240,12 @@ impl ConnectionForm {
             }
             ui.end_row();
         });
+    }
+
+    /// The tunnel rides the SSH login: without it the box reads off, while
+    /// the draft keeps the choice for when SSH is checked again.
+    fn shows_tunnel(&self) -> bool {
+        self.draft.connection.services.uses_ssh_login() && self.draft.connection.vnc.tunnel
     }
 
     /// The strip over the footer: the test result or the unsaved changes.
@@ -1500,6 +1506,10 @@ pub struct GroupCredentialForm {
     jump: String,
     password: String,
     vnc_password: String,
+    /// One forward per line, as `ports::forward_text` writes it.
+    forwards: String,
+    /// The first line of `forwards` that does not read, from 1.
+    bad_forward: Option<usize>,
     existed: bool,
     hops: Vec<Hop>,
     inheriting: usize,
@@ -1523,6 +1533,13 @@ impl GroupCredentialForm {
             jump: credential.jump,
             password: String::new(),
             vnc_password: String::new(),
+            forwards: credential
+                .forwards
+                .iter()
+                .map(crate::ports::forward_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            bad_forward: None,
             existed: saved.is_some(),
             hops: Hop::list(&catalog.connections, ""),
             inheriting: catalog.connections.iter().filter(|c| c.inherit && c.in_folder(group)).count(),
@@ -1636,6 +1653,26 @@ impl GroupCredentialForm {
                     );
                     ui.end_row();
                     components::form_hint(ui, &t!("group-credential-vnc-note"));
+                    components::form_label(ui, &t!("group-credential-forwards"));
+                    components::form_field(
+                        ui,
+                        egui::TextEdit::multiline(&mut self.forwards)
+                            .desired_rows(2)
+                            .hint_text(
+                                egui::RichText::new(t!("group-credential-forwards-hint"))
+                                    .font(style::monospace(style::TEXT_BODY)),
+                            )
+                            .font(style::monospace(style::TEXT_BODY))
+                            .desired_width(f32::INFINITY),
+                        self.bad_forward.is_some(),
+                    );
+                    ui.end_row();
+                    if let Some(line) = self.bad_forward {
+                        ui.label("");
+                        components::field_error(ui, &t!("group-credential-forward-invalid", line = line));
+                        ui.end_row();
+                    }
+                    components::form_hint(ui, &t!("group-credential-forwards-note"));
                 });
             });
             let existed = self.existed;
@@ -1660,6 +1697,14 @@ impl GroupCredentialForm {
                 result =
                     GroupCredentialResult::Save { credential: None, ssh_password: None, vnc_password: None };
             }
+            let forwards = match chosen {
+                Some(true) => parse_forwards(&self.forwards),
+                _ => Ok(Vec::new()),
+            };
+            self.bad_forward = forwards.as_ref().err().copied();
+            if self.bad_forward.is_some() {
+                chosen = None;
+            }
             match chosen {
                 Some(true) => {
                     let credential = GroupCredential {
@@ -1673,6 +1718,7 @@ impl GroupCredentialForm {
                         key_file: (self.auth == Auth::Key && !self.key_file.trim().is_empty())
                             .then(|| PathBuf::from(self.key_file.trim())),
                         jump: self.jump.clone(),
+                        forwards: forwards.unwrap_or_default(),
                     };
                     let ssh_password = (self.auth == Auth::Password && !self.password.is_empty())
                         .then(|| self.password.clone());
@@ -1692,6 +1738,31 @@ impl GroupCredentialForm {
         }
         result
     }
+}
+
+/// One forward per line, as `ports::forward_text` writes it, the arrow
+/// optional: `-L 15432 → 127.0.0.1:5432`. A forward of a group starts on
+/// connect. `Err` gives the first line that does not read, from 1.
+fn parse_forwards(text: &str) -> Result<Vec<Forward>, usize> {
+    let mut forwards = Vec::new();
+    for (index, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+        let words: Vec<&str> = line.split_whitespace().filter(|word| *word != "→").collect();
+        let forward = match words[..] {
+            [kind @ ("-L" | "-R"), listen, target] => target.rsplit_once(':').and_then(|(host, port)| {
+                Some(Forward {
+                    remote: kind == "-R",
+                    listen: parse_port(listen)?,
+                    host: Some(host.trim_matches(['[', ']'])).filter(|host| !host.is_empty())?.to_string(),
+                    port: parse_port(port)?,
+                    auto: true,
+                    note: String::new(),
+                })
+            }),
+            _ => None,
+        };
+        forwards.push(forward.ok_or(index + 1)?);
+    }
+    Ok(forwards)
 }
 
 fn parse_port(text: &str) -> Option<u16> {
@@ -1894,6 +1965,20 @@ mod tests {
     }
 
     #[test]
+    fn group_forwards_read_back_what_the_dialog_writes() {
+        let forwards = parse_forwards("-L 15432 → 127.0.0.1:5432\n\n  -R 9000 [::1]:22  ").unwrap();
+        assert_eq!(forwards.len(), 2);
+        assert_eq!((forwards[0].remote, forwards[0].listen, forwards[0].port), (false, 15432, 5432));
+        assert_eq!((forwards[1].remote, forwards[1].host.as_str(), forwards[1].port), (true, "::1", 22));
+        assert!(forwards.iter().all(|forward| forward.auto));
+        let text = forwards.iter().map(crate::ports::forward_text).collect::<Vec<_>>().join("\n");
+        assert_eq!(parse_forwards(&text).unwrap(), forwards);
+        assert_eq!(parse_forwards("-L 8080 host:80\n-L 8080 host"), Err(2));
+        assert_eq!(parse_forwards("8080 host:80"), Err(1));
+        assert_eq!(parse_forwards("-L 0 host:80"), Err(1));
+    }
+
+    #[test]
     fn finish_cleans_fields_and_reports_secret_changes() {
         let mut form = ssh_form();
         form.draft.connection.name = " Estação 301 ".into();
@@ -2014,6 +2099,18 @@ mod tests {
     }
 
     #[test]
+    fn the_tunnel_reads_off_without_ssh_and_comes_back_with_it() {
+        let mut form = ssh_form();
+        form.draft.connection.services = Services { sftp: false, vnc: true, ssh: true };
+        form.draft.connection.vnc.tunnel = true;
+        assert!(form.shows_tunnel());
+        form.draft.connection.services.ssh = false;
+        assert!(!form.shows_tunnel(), "a VNC-only connection has no tunnel");
+        form.draft.connection.services.ssh = true;
+        assert!(form.shows_tunnel(), "the choice survives unchecking SSH");
+    }
+
+    #[test]
     fn adding_a_service_checks_it_and_opens_its_pane() {
         let screen = Connection { services: Services::default(), ..Connection::new() };
         let form = ConnectionForm::new(screen.clone(), false, &[]).adding_service(0);
@@ -2066,6 +2163,7 @@ mod tests {
                 auth: CredentialAuth::Key,
                 key_file: Some("~/.ssh/filial117".into()),
                 jump: String::new(),
+                forwards: Vec::new(),
             },
         )]);
         let mut form = ConnectionForm::new(connection, true, &[]);

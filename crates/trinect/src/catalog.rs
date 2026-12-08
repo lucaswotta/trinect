@@ -34,10 +34,19 @@ pub struct Catalog {
     /// its subgroups may inherit.
     #[serde(default, rename = "folder_credential", skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_credentials: BTreeMap<String, GroupCredential>,
+    /// Folder the SFTP tree of a group opens in, for the connections of
+    /// the group and of its subgroups that have none of their own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_sftp: BTreeMap<String, SftpStart>,
     #[serde(default, rename = "connection")]
     pub connections: Vec<Connection>,
     /// Saved commands, offered in the terminal and in "run on several".
-    #[serde(default, rename = "command", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "command",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "without_blank_commands"
+    )]
     pub commands: Vec<SavedCommand>,
     /// Team catalogs; their connections are kept apart (`team`) and shown
     /// under groups prefixed with `@<id>/`.
@@ -69,10 +78,24 @@ impl SavedCommand {
             || folder.strip_prefix(&self.scope).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    /// Nothing to send: not offered nor saved.
+    pub fn is_blank(&self) -> bool {
+        self.command.trim().is_empty()
+    }
+
     /// Dangerous by its words or marked by the user.
     pub fn needs_confirm(&self) -> bool {
         self.confirm || !crate::multi_run::danger_words(&self.command).is_empty()
     }
+}
+
+/// A command added in the settings starts empty and is saved with each
+/// keystroke; until it has a line to send it stays out of the file.
+fn without_blank_commands<S: serde::Serializer>(
+    commands: &[SavedCommand],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(commands.iter().filter(|command| !command.is_blank()))
 }
 
 /// "Credenciais padrão do grupo": the SSH login a connection that inherits
@@ -92,6 +115,10 @@ pub struct GroupCredential {
     /// As `SshSettings::jump`: a connection id, a typed address or empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jump: String,
+    /// Forwards of every connection in the group and its subgroups, inherit
+    /// or not, besides the connection's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +164,27 @@ pub struct Connection {
     /// by `Catalog::sync_inherited`, never saved.
     #[serde(skip)]
     pub inherited_vaults: Vec<String>,
+    /// The forwards of its groups, nearest first; kept by
+    /// `Catalog::sync_inherited`, never saved.
+    #[serde(skip)]
+    pub group_forwards: Vec<Forward>,
+    /// Folder the SFTP tree opens in instead of the home folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_start: Option<SftpStart>,
+}
+
+/// Where the SFTP tree of a session opens, and how it is sorted there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpStart {
+    pub dir: String,
+    #[serde(default)]
+    pub sort: crate::sftp::Sort,
+    #[serde(default = "ascending")]
+    pub ascending: bool,
+}
+
+fn ascending() -> bool {
+    true
 }
 
 fn is_false(value: &bool) -> bool {
@@ -264,7 +312,22 @@ impl Connection {
             notes: String::new(),
             inherit: false,
             inherited_vaults: Vec::new(),
+            group_forwards: Vec::new(),
+            sftp_start: None,
         }
+    }
+
+    /// Its own forwards, then those of its groups; a group's forward on a
+    /// port the connection already listens on gives way to its own.
+    pub fn forwards(&self) -> Vec<Forward> {
+        let mut forwards = self.ssh.forwards.clone();
+        for forward in &self.group_forwards {
+            if !forwards.iter().any(|taken| taken.remote == forward.remote && taken.listen == forward.listen)
+            {
+                forwards.push(forward.clone());
+            }
+        }
+        forwards
     }
 
     pub fn tunnels_vnc(&self) -> bool {
@@ -442,6 +505,9 @@ impl Catalog {
         for (folder, credential) in other.folder_credentials {
             self.folder_credentials.entry(folder).or_insert(credential);
         }
+        for (folder, start) in other.folder_sftp {
+            self.folder_sftp.entry(folder).or_insert(start);
+        }
         for command in other.commands {
             if !self.commands.iter().any(|current| current.name == command.name) {
                 self.commands.push(command);
@@ -515,6 +581,7 @@ impl Catalog {
                 &mine.folder_credentials,
                 &theirs.folder_credentials,
             ),
+            folder_sftp: by_group(&base.folder_sftp, &mine.folder_sftp, &theirs.folder_sftp),
             view_only_folders: {
                 let list = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
                 let (base, mine, theirs) = (
@@ -591,14 +658,16 @@ impl Catalog {
     pub fn sync_inherited(&mut self) {
         for connection in &mut self.connections {
             connection.inherited_vaults.clear();
-            if !connection.inherit {
-                continue;
-            }
             let found: Vec<&GroupCredential> =
                 group_credentials(&self.folder_credentials, &connection.folder)
                     .into_iter()
                     .map(|(_, found)| found)
                     .collect();
+            connection.group_forwards =
+                found.iter().flat_map(|credential| credential.forwards.iter().cloned()).collect();
+            if !connection.inherit {
+                continue;
+            }
             if let Some(nearest) = found.iter().find(|credential| credential.has_login()) {
                 nearest.apply(connection);
             }
@@ -667,6 +736,17 @@ impl Catalog {
         connection.vnc.view_only.unwrap_or_else(|| self.folder_view_only(&connection.folder))
     }
 
+    /// Where the SFTP tree of `connection` opens: its own folder or,
+    /// without one, that of its nearest group.
+    pub fn sftp_start<'a>(&'a self, connection: &'a Connection) -> Option<&'a SftpStart> {
+        connection.sftp_start.as_ref().or_else(|| {
+            std::iter::successors(Some(connection.folder.as_str()), |path| {
+                path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent)
+            })
+            .find_map(|path| self.folder_sftp.get(path))
+        })
+    }
+
     pub fn get(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|connection| connection.id == id)
     }
@@ -702,6 +782,10 @@ impl Catalog {
             .into_iter()
             .map(|(folder, credential)| (rename(&folder), credential))
             .collect();
+        self.folder_sftp = std::mem::take(&mut self.folder_sftp)
+            .into_iter()
+            .map(|(folder, start)| (rename(&folder), start))
+            .collect();
         self.view_only_folders =
             std::mem::take(&mut self.view_only_folders).iter().map(|folder| rename(folder)).collect();
         self.normalize();
@@ -733,10 +817,38 @@ impl Catalog {
         self.folders.retain(|current| !is_within(current, folder));
         self.folder_colors.retain(|current, _| !is_within(current, folder));
         self.folder_credentials.retain(|current, _| !is_within(current, folder));
+        self.folder_sftp.retain(|current, _| !is_within(current, folder));
         self.view_only_folders.retain(|current| !is_within(current, folder));
         self.normalize();
         moved
     }
+}
+
+/// The path typed in a file field, with a leading `~` for the home folder,
+/// as a shell reads it; without this `~/backup.toml` would become a folder
+/// named `~` in the working folder.
+pub fn expand_home(path: &str) -> PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix('~'), std::env::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => {
+            home.join(rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `file` in `dir`, or the first of `name-2.ext`, `name-3.ext`… not taken,
+/// so a second export does not land on the first.
+pub fn free_path(dir: &Path, file: &str) -> PathBuf {
+    let (stem, extension) = file.rsplit_once('.').map_or((file, ""), |(stem, ext)| (stem, ext));
+    std::iter::once(dir.join(file))
+        .chain((2..).map(|n| {
+            let name =
+                if extension.is_empty() { format!("{stem}-{n}") } else { format!("{stem}-{n}.{extension}") };
+            dir.join(name)
+        }))
+        .find(|path| !path.exists())
+        .expect("some name is free")
 }
 
 /// Creates the folder when missing and writes the file with `replace_file`.
@@ -908,6 +1020,27 @@ fn keep_aside(path: &Path) -> Result<Option<PathBuf>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn typed_paths_read_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(expand_home("~/backup.toml"), home.join("backup.toml"));
+        assert_eq!(expand_home(" ~ "), home);
+        assert_eq!(expand_home("~outro/a.toml"), PathBuf::from("~outro/a.toml"));
+        assert_eq!(expand_home("pasta/a.toml"), PathBuf::from("pasta/a.toml"));
+    }
+
+    #[test]
+    fn a_second_export_gets_a_free_name() {
+        let dir = std::env::temp_dir().join(format!("trinect-free-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo.toml"));
+        std::fs::write(dir.join("catalogo.toml"), "").unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo-2.toml"));
+        std::fs::write(dir.join("catalogo-2.toml"), "").unwrap();
+        assert_eq!(free_path(&dir, "catalogo.toml"), dir.join("catalogo-3.toml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn machine(name: &str, folder: &str, tags: &[&str]) -> Connection {
         Connection {
             name: name.into(),
@@ -928,6 +1061,7 @@ mod tests {
     fn toml_round_trip_keeps_everything_and_no_secret() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
@@ -964,6 +1098,7 @@ mod tests {
     fn renaming_a_group_carries_subgroups_connections_and_colors() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
@@ -1011,6 +1146,7 @@ mod tests {
     fn folders_hold_their_subfolders() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
@@ -1079,6 +1215,7 @@ mod tests {
         let first = machine("Estação 301", "Filial 117", &[]);
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
@@ -1091,6 +1228,7 @@ mod tests {
         let command = SavedCommand { name: "uptime".into(), command: "uptime".into(), ..Default::default() };
         let other = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![command.clone()],
             teams: vec![],
@@ -1125,6 +1263,7 @@ mod tests {
         assert_eq!(Catalog::load(&path).unwrap(), Catalog::default());
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            folder_sftp: BTreeMap::new(),
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
@@ -1275,6 +1414,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sftp_tree_opens_in_the_folder_of_the_connection_or_of_its_group() {
+        let start =
+            |dir: &str| SftpStart { dir: dir.into(), sort: crate::sftp::Sort::Modified, ascending: false };
+        let mut catalog = Catalog {
+            connections: vec![
+                machine("Estação 301", "Filiais/Filial 117", &[]),
+                machine("Outra", "Lab", &[]),
+            ],
+            folder_sftp: BTreeMap::from([("Filiais".into(), start("/var/log"))]),
+            ..Catalog::default()
+        };
+        let found = |catalog: &Catalog, index: usize| {
+            catalog.sftp_start(&catalog.connections[index]).map(|start| start.dir.clone())
+        };
+        assert_eq!(found(&catalog, 0).as_deref(), Some("/var/log"), "from a parent group");
+        assert_eq!(found(&catalog, 1), None);
+        catalog.connections[0].sftp_start = Some(start("/opt/pdv"));
+        assert_eq!(found(&catalog, 0).as_deref(), Some("/opt/pdv"), "its own wins");
+        catalog.normalize();
+
+        let text = catalog.to_toml();
+        assert!(text.contains("[folder_sftp.Filiais]") && text.contains("sort = \"modified\""));
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
+
+        catalog.rename_folder("Filiais", "Lojas");
+        assert!(catalog.folder_sftp.contains_key("Lojas"));
+        catalog.delete_folder("Lojas", "");
+        assert!(catalog.folder_sftp.is_empty());
+    }
+
+    #[test]
     fn a_catalog_of_a_later_format_is_refused_not_read_as_empty() {
         let newer = "format = 2\n\n[[connection]]\nid = \"a\"\nname = \"x\"\nhost = \"h\"\n";
         assert!(Catalog::from_toml(newer).unwrap_err().contains('2'));
@@ -1305,6 +1475,7 @@ mod tests {
             auth: CredentialAuth::Key,
             key_file: Some("~/.ssh/filial117".into()),
             jump: catalog.connections[0].id.clone(),
+            forwards: Vec::new(),
         };
         catalog.folder_credentials.insert("Filiais".into(), credential.clone());
         catalog.normalize();
@@ -1336,6 +1507,38 @@ mod tests {
         catalog.connections.clear();
         catalog.delete_folder("Empresa", "");
         assert!(catalog.folder_credentials.is_empty());
+    }
+
+    #[test]
+    fn group_forwards_reach_every_connection_of_the_group() {
+        let forward = |listen: u16, port: u16| Forward {
+            remote: false,
+            listen,
+            host: "127.0.0.1".into(),
+            port,
+            auto: true,
+            note: String::new(),
+        };
+        let mut catalog = Catalog {
+            connections: vec![
+                machine("Estação 301", "Filiais/Filial 117", &[]),
+                machine("Estação 302", "Matriz", &[]),
+            ],
+            ..Catalog::default()
+        };
+        catalog.connections[0].ssh.forwards = vec![forward(8080, 80)];
+        catalog.normalize();
+        let group = GroupCredential {
+            forwards: vec![forward(8080, 8000), forward(15432, 5432)],
+            ..Default::default()
+        };
+        catalog.set_group_credential("Filiais", Some(group));
+        // Without "inherit": the forwards are not a credential.
+        assert!(!catalog.connections[0].inherit);
+        assert_eq!(catalog.connections[0].forwards(), [forward(8080, 80), forward(15432, 5432)]);
+        assert!(catalog.connections[1].forwards().is_empty());
+        let text = catalog.to_toml();
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
     }
 
     #[test]
@@ -1376,6 +1579,14 @@ mod tests {
         assert!(scoped.applies_to("Filiais") && scoped.applies_to("Filiais/Filial 117"));
         assert!(!scoped.applies_to("Filiais2") && !scoped.applies_to(""));
         assert!(!all.needs_confirm() && scoped.needs_confirm());
+    }
+
+    #[test]
+    fn a_command_without_a_line_is_not_saved() {
+        let blank = SavedCommand { name: "Novo comando".into(), ..Default::default() };
+        let disk = SavedCommand { name: "Disco".into(), command: "df -h".into(), ..Default::default() };
+        let catalog = Catalog { commands: vec![blank, disk.clone()], ..Catalog::default() };
+        assert_eq!(Catalog::from_toml(&catalog.to_toml()).unwrap().commands, [disk]);
     }
 
     #[test]

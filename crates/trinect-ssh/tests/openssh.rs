@@ -88,3 +88,26 @@ async fn openssh_shell_resizes_and_shares_the_connection() {
     writer.write(b"echo still-here\r").await.unwrap();
     read_until(&mut reader, "still-here\r\n").await;
 }
+
+/// The SFTP column follows a shell without OSC 7 by the `LC_` variable
+/// it is opened with, which OpenSSH passes on with `AcceptEnv LC_*` (the
+/// default of Debian and Ubuntu), and by its folder in `/proc`.
+#[tokio::test]
+#[ignore = "needs the trinect-sshd container"]
+async fn openssh_shell_is_found_in_proc_by_its_variable() {
+    let dir = TempDir::new("openssh-tag");
+    let config = Config { key_file: Some(fixture("id_ed25519")), ..sshd_config(&dir) };
+    let connection = Connection::open(&config, accept_all()).await.unwrap();
+    let size = PtySize { cols: 80, rows: 24, width: 640, height: 384 };
+    let tag = format!("teste-{}", std::process::id());
+    let (mut reader, writer) =
+        connection.shell("xterm-256color", size, &[("LC_TRINECT_TAB", tag.as_str())]).await.unwrap();
+    writer.write(b"cd /var/log && echo moved-$((6*7))\r").await.unwrap();
+    read_until(&mut reader, "moved-42").await;
+
+    let find = format!(
+        r#"for p in /proc/[0-9]*; do tr '\0' '\n' 2>/dev/null < "$p/environ" | grep -qx 'LC_TRINECT_TAB={tag}' && readlink "$p/cwd"; done"#
+    );
+    let exec = connection.exec(&find, None).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&exec.output).trim(), "/var/log");
+}

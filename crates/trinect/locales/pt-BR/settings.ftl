@@ -40,6 +40,8 @@ settings-server-default = a do servidor
 settings-compression-hint = 0 rápida, 9 menor
 settings-auto-reconnect = Reconexão automática
 settings-auto-reconnect-hint = tentar de novo a tela VNC quando a rede cair
+settings-machine-summary = Resumo da máquina
+settings-machine-summary-hint = mostrar nome, tempo ligado e disco no cabeçalho ao entrar por SSH
 settings-open-many = Abrir todas
 settings-open-many-unit = conexões sem perguntar
 settings-open-many-hint = Acima disso, "Abrir todas" pede confirmação com a contagem. 0 nunca pergunta. As sessões abrem em lotes de { $batch }.
@@ -191,6 +193,38 @@ settings-command-confirm-always = Sempre pede: o comando tem { $words }
 settings-command-add = Comando
 settings-command-new = Novo comando
 settings-command-deleted = Comando { $name } excluído.
+settings-command-name-hint = Nome no menu, como Espaço em disco
+settings-command-line-hint = Comando a enviar, como df -h
+settings-commands-vars = Variáveis preenchidas ao enviar: { "{data}" }, { "{host}" }, { "{nome}" }, { "{grupo}" } e uma por tag chave=valor da conexão, como { "{loja}" } de loja=232.
+settings-commands-import = Importar
+settings-commands-export = Exportar
+settings-commands-file = Arquivo TOML da biblioteca de comandos
+settings-commands-exported = { $count ->
+    [1] 1 comando exportado para { $path }
+   *[other] { $count } comandos exportados para { $path }
+}
+settings-commands-export-failed = exportação falhou: { $error }
+settings-commands-imported = { $count ->
+    [0] Nenhum comando novo em { $path }
+    [1] 1 comando importado de { $path }
+   *[other] { $count } comandos importados de { $path }
+}
+settings-commands-import-failed = importação falhou: { $error }
+settings-vault-title = Cofre local de senhas
+settings-vault-state = Situação
+settings-vault-absent = As senhas ficam no cofre do sistema. Sem Secret Service (sessões mínimas, X remoto), crie aqui um cofre local: um arquivo cifrado com uma senha mestra, pedida de novo a cada abertura do app. Depois de criado, o cofre do sistema deixa de ser usado e as senhas dele não são copiadas.
+settings-vault-locked = O cofre local está bloqueado: as conexões abrem sem as senhas guardadas até você digitar a senha mestra.
+settings-vault-unlocked = Senhas guardadas em { $path }, cifradas com a senha mestra. Bloquear tira a chave da memória até a próxima senha.
+settings-vault-password = Senha mestra
+settings-vault-confirm = Repita a senha
+settings-vault-create = Criar cofre local
+settings-vault-unlock = Desbloquear
+settings-vault-lock = Bloquear
+settings-vault-short = A senha mestra precisa de { $min } caracteres ou mais.
+settings-vault-mismatch = As duas senhas não são iguais.
+settings-vault-created = Cofre local criado e desbloqueado.
+settings-vault-opened = Cofre local desbloqueado.
+settings-vault-closed = Cofre local bloqueado.
 team-file-missing = arquivo não encontrado
 team-file-busy = o arquivo da equipe mudou durante a sincronização várias vezes seguidas; sincronize de novo
 team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.
@@ -205,6 +239,9 @@ team-kind-git = Repositório git
 team-kind-folder = Pasta compartilhada
 team-kind-git-long = Repositório git
 team-kind-folder-long = Arquivo TOML numa pasta compartilhada
+team-kind-csv = Planilha CSV
+team-kind-csv-long = Planilha CSV de inventário (somente leitura)
+team-csv-no-host = nenhuma coluna da planilha parece ser o endereço (host, IP)
 team-mode-ro = Somente leitura
 team-mode-rw = Pode editar
 team-syncing = Sincronizando…
@@ -236,7 +273,6 @@ team-path = Caminho ou URL
 team-permission = Permissão
 team-add-sync = Adicionar e sincronizar
 team-sync-failed = { $team } não sincronizou: { $error }
-team-changed-during-sync = { $team } mudou aqui durante a sincronização; nada foi aplicado. Sincronize de novo.
 team-synced-none = { $team } sincronizado às { $at }: nenhuma mudança.
 team-synced = { $team } sincronizado às { $at }: { $received ->
     [0] nada recebido

@@ -135,6 +135,14 @@ address-invalid = invalid address: { $input }
 
 ## Vault (vault.rs)
 vault-error = system vault: { $error }
+vault-error-unavailable = system vault unavailable ({ $error }); without Secret Service, create the local vault in Settings › Connection
+local-vault-locked = local vault locked: type the master password in Settings › Connection
+local-vault-wrong-password = wrong master password, or the local vault file was changed
+local-vault-damaged = the local vault file could not be read
+local-vault-replaced = the local vault was made again in another window: lock and unlock it with the new master password
+local-vault-exists = a local vault already exists at { $path }
+local-vault-random = the system gave no random numbers to seal the local vault
+local-vault-no-folder = no configuration folder for the local vault
 
 ## Connection editor in sections
 editor-pane-general = General
@@ -236,8 +244,14 @@ import-source-mobaxterm = MobaXterm
 import-source-mobaxterm-what = MobaXterm.ini or .mxtsessions
 import-source-csv = CSV spreadsheet
 import-source-csv-what = one row per machine
+import-from-ssh-config = from ~/.ssh/config
+import-from-remmina = from Remmina
+import-from-mremoteng = from mRemoteNG
+import-from-putty = from PuTTY
+import-from-mobaxterm = from MobaXterm
+import-from-csv = from the CSV spreadsheet
 import-path = File or folder
-import-path-hint = Default path of { $source }. Nothing is written before the preview.
+import-path-hint = Default path to read { $from }. Nothing is written before the preview.
 import-template = Download CSV template
 import-template-saved = Template saved to { $path }.
 import-next-columns = Next: columns
@@ -292,7 +306,7 @@ import-done-ignored = { $count } ignored (RDP, Telnet and others without support
 import-undo = Undo the import
 import-show = Show the imported
 import-copy-name = { $name } (imported)
-import-notes = Imported from { $source }.
+import-notes = Imported { $from }.
 import-read-failed = Could not read: { $error }
 import-nothing = No entry found in { $path }.
 import-mremoteng-encrypted = the file is fully encrypted; in mRemoteNG turn off “Encrypt complete connection file” and save again
@@ -304,7 +318,7 @@ import-applied = { $added ->
     [0] {""}
     [one] {" "}and 1 updated
    *[other] {" "}and { $updated } updated
-} from { $source }.
+} { $from }.
 bulk-title = Several connections
 bulk-range = IP range
 bulk-to = to
@@ -563,6 +577,10 @@ group-credential-password-hint = kept in the system vault
 group-credential-agent = Uses the keys loaded in the system SSH agent.
 group-credential-vnc-password = VNC password
 group-credential-vnc-note = Used by the connections that inherit and have no VNC password of their own. Blank keeps the saved one.
+group-credential-forwards = Forwards
+group-credential-forwards-hint = -L 15432 → 127.0.0.1:5432
+group-credential-forwards-note = One per line. They apply to every connection in the group and its subgroups, besides each one's own forwards, and start on connect.
+group-credential-forward-invalid = Line { $line }: use -L or -R, the listening port and target:port (1 to 65535).
 group-credential-no-jump = None
 group-credential-remove = Remove
 group-credential-saved = Default credentials saved. { $count ->
@@ -580,7 +598,7 @@ editor-inherit-key = key { $path }
 editor-inherit-agent = SSH agent
 editor-inherit-via = via { $name }
 editor-vnc-inherit = Inherit the credentials of { $group }
-editor-vnc-user-hint = only if the server asks for one (RealVNC with system login, UltraVNC with MS-Logon, the latter only through an SSH tunnel)
+editor-vnc-user-hint = only if the server asks for one (RealVNC with system login, a macOS account in Screen Sharing, UltraVNC with MS-Logon, the latter only through an SSH tunnel)
 editor-vnc-ca = CA certificate
 editor-vnc-ca-hint = PEM file, only for VeNCrypt X509 servers
 editor-vnc-inherited = Blank uses the VNC password of { $group }, if it has one.

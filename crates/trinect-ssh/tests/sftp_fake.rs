@@ -12,7 +12,7 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode};
 use tokio::net::TcpListener;
-use trinect_ssh::transfer::{Direction, Job, JobState, Request};
+use trinect_ssh::transfer::{Direction, Job, JobState, Problem, Request};
 use trinect_ssh::{Config, Connection, Link, Transfers};
 
 type Change = Box<dyn FnOnce(&mut Disk) + Send>;
@@ -31,6 +31,8 @@ struct Disk {
     /// Appended to this path each time it is opened, like a log being
     /// written while it is read.
     grows: Option<(String, Vec<u8>)>,
+    /// The server answers the `sftp` subsystem with a failure.
+    refuse_sftp: bool,
 }
 
 impl Disk {
@@ -266,7 +268,8 @@ impl server::Handler for SftpServer {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(stream) = self.channels.remove(&channel).filter(|_| name == "sftp") else {
+        let refused = self.disk.lock().unwrap().refuse_sftp;
+        let Some(stream) = self.channels.remove(&channel).filter(|_| name == "sftp" && !refused) else {
             return session.channel_failure(channel);
         };
         session.channel_success(channel)?;
@@ -320,6 +323,18 @@ async fn wait_done(transfers: &Transfers, id: u64) -> Job {
         assert!(started.elapsed() < Duration::from_secs(30), "sem conclusão: {job:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_refused_subsystem_is_named_without_words() {
+    let dir = TempDir::new("fake-refuse");
+    let disk = Disk::new(&[]);
+    disk.lock().unwrap().refuse_sftp = true;
+    let port = start(&disk).await;
+    let connection = Connection::open(&sftp_config(port, &dir), accept_all()).await.unwrap();
+    let error = connection.sftp().await.err().expect("the subsystem was refused");
+    // The app words the sentence; the crate only names the protocol.
+    assert!(matches!(&error, trinect_ssh::Error::Refused(what) if what == "SFTP"), "{error}");
 }
 
 #[tokio::test]
@@ -434,8 +449,60 @@ async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
     ));
     let id = transfers.push(Request { direction: Direction::Upload, local, remote: "/srv/envio.log".into() });
     let job = wait_done(&transfers, id).await;
-    assert!(matches!(&job.state, JobState::Failed(error) if error.contains("mudou")), "{job:?}");
+    assert!(matches!(&job.state, JobState::Failed(Problem::LocalChanged { total: 8, .. })), "{job:?}");
     assert!(!disk.lock().unwrap().files.contains_key("/srv/envio.log"));
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_failed_job_deletes_its_part() {
+    let dir = TempDir::new("fake-discard");
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-discard");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let disk = Disk::new(&[("/srv/app.log", b"conteudo", 0o644)]);
+    let port = start(&disk).await;
+    let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
+    let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
+
+    // A folder where the file goes: the copy is whole, the rename fails.
+    std::fs::create_dir_all(work.join("app.log")).unwrap();
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: "/srv/app.log".into(),
+    });
+    assert!(matches!(wait_done(&transfers, id).await.state, JobState::Failed(_)));
+    let part = work.join("app.log.part");
+    assert!(part.exists());
+
+    // The local file grows during the upload, which fails with its part
+    // left on the server, as in a web root.
+    let local = work.join("envio.log");
+    std::fs::write(&local, "linha 1\n").unwrap();
+    let grown = local.clone();
+    disk.lock().unwrap().on_open = Some((
+        "/srv/envio.log.part".into(),
+        Box::new(move |_: &mut Disk| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&grown).unwrap();
+            file.write_all(b"linha 2\n").unwrap();
+        }),
+    ));
+    let upload =
+        transfers.push(Request { direction: Direction::Upload, local, remote: "/srv/envio.log".into() });
+    assert!(matches!(wait_done(&transfers, upload).await.state, JobState::Failed(_)));
+    assert!(disk.lock().unwrap().files.contains_key("/srv/envio.log.part"));
+
+    transfers.remove(id);
+    transfers.clear_finished();
+    assert!(transfers.jobs().is_empty());
+    let started = Instant::now();
+    while part.exists() || disk.lock().unwrap().files.contains_key("/srv/envio.log.part") {
+        assert!(started.elapsed() < Duration::from_secs(10), "the parts stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     std::fs::remove_dir_all(&work).unwrap();
 }

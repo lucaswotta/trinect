@@ -80,6 +80,54 @@ pub fn vnc_error(error: &trinect_rfb::Error) -> String {
     }
 }
 
+/// The SSH library's error in the user's language. Details from the server,
+/// the network and the key parser stay as they came.
+pub fn ssh_error(error: &trinect_ssh::Error) -> String {
+    use trinect_ssh::Error;
+    match error {
+        Error::Io(error) => error.to_string(),
+        Error::Ssh(error) => format!("SSH: {error}"),
+        Error::Sftp(error) => format!("SFTP: {error}"),
+        Error::Key(error) => t!("ssh-error-key", error = error.to_string()),
+        Error::KeyNeedsPassphrase => t!("ssh-error-key-needs-passphrase"),
+        Error::Timeout(address) => t!("ssh-error-timeout", address = address.as_str()),
+        Error::HostKeyChanged { host, offered, recorded, .. } => t!(
+            "ssh-error-host-key-changed",
+            host = host.as_str(),
+            offered = offered.as_str(),
+            recorded = recorded.join(", ")
+        ),
+        Error::HostKeyRejected(host) => t!("ssh-error-host-key-rejected", host = host.as_str()),
+        Error::HostCertificate => t!("ssh-error-host-certificate"),
+        Error::NoKnownHostsPath => t!("ssh-error-no-known-hosts"),
+        Error::Refused(what) => t!("ssh-error-refused", what = what.as_str()),
+        Error::Jump { via, source } => t!("ssh-error-jump", via = via.as_str(), error = ssh_error(source)),
+        Error::PortInUse(port) => t!("ssh-error-port-in-use", port = port.to_string()),
+        Error::AuthFailed { user, tried } => t!(
+            "ssh-error-auth-failed",
+            user = user.as_str(),
+            tried = tried.iter().map(ssh_attempt).collect::<Vec<_>>().join("; ")
+        ),
+    }
+}
+
+fn ssh_attempt(attempt: &trinect_ssh::Attempt) -> String {
+    use trinect_ssh::Attempt;
+    match attempt {
+        Attempt::AgentNotSet => t!("ssh-attempt-agent-not-set"),
+        Attempt::AgentUnavailable(reason) => t!("ssh-attempt-agent-unavailable", reason = reason.as_str()),
+        Attempt::KeyUnreadable { path, reason } => {
+            t!("ssh-attempt-key-unreadable", path = path.display().to_string(), reason = reason.as_str())
+        }
+        Attempt::KeyRefused(path) => t!("ssh-attempt-key-refused", path = path.display().to_string()),
+        Attempt::PasswordRefused => t!("ssh-attempt-password-refused"),
+        Attempt::KeyboardInteractiveRefused => t!("ssh-attempt-keyboard-interactive-refused"),
+        Attempt::AgentKeysRefused => t!("ssh-attempt-agent-keys-refused"),
+        Attempt::EndedByServer => t!("ssh-attempt-ended-by-server"),
+        Attempt::NoCredentials => t!("ssh-attempt-no-credentials"),
+    }
+}
+
 fn security_types(offered: &[u32]) -> String {
     offered.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
 }
@@ -271,7 +319,8 @@ mod tests {
     #[test]
     fn ssh_errors_name_their_reason() {
         use trinect_ssh::Error;
-        let refused = Error::AuthFailed { user: "root".into(), tried: vec!["senha".into()] };
+        let refused =
+            Error::AuthFailed { user: "root".into(), tried: vec![trinect_ssh::Attempt::PasswordRefused] };
         assert_eq!(Reason::of_ssh(&refused), Reason::SshLogin);
         assert_eq!(Reason::of_ssh(&Error::KeyNeedsPassphrase), Reason::SshLogin);
         assert_eq!(Reason::of_ssh(&Error::HostKeyRejected("192.0.2.1".into())), Reason::HostKey);
@@ -359,6 +408,49 @@ mod tests {
             "{greeting}"
         );
         assert!(vnc_error(&Error::CaRequired).contains("Editar > VNC"));
+    }
+
+    /// The SSH library words its errors in English; the window shows them
+    /// in the language of the interface, Portuguese in the tests.
+    #[test]
+    fn every_ssh_error_is_translated() {
+        use trinect_ssh::{Attempt, Error};
+        let tried = vec![
+            Attempt::AgentNotSet,
+            Attempt::AgentUnavailable("x".into()),
+            Attempt::KeyUnreadable { path: "id_ed25519".into(), reason: "x".into() },
+            Attempt::KeyRefused("id_ed25519".into()),
+            Attempt::PasswordRefused,
+            Attempt::KeyboardInteractiveRefused,
+            Attempt::AgentKeysRefused,
+            Attempt::EndedByServer,
+            Attempt::NoCredentials,
+        ];
+        let errors = [
+            Error::KeyNeedsPassphrase,
+            Error::Timeout("192.0.2.1:22".into()),
+            Error::HostKeyChanged {
+                host: "192.0.2.1".into(),
+                algorithm: "ssh-ed25519".into(),
+                offered: "SHA256:a".into(),
+                recorded: vec!["SHA256:b".into()],
+            },
+            Error::HostKeyRejected("192.0.2.1".into()),
+            Error::HostCertificate,
+            Error::NoKnownHostsPath,
+            Error::Refused("exec".into()),
+            Error::Jump { via: "192.0.2.9:22".into(), source: Box::new(Error::HostCertificate) },
+            Error::PortInUse(8080),
+            Error::AuthFailed { user: "ops".into(), tried: tried.clone() },
+        ];
+        for error in errors {
+            assert_ne!(ssh_error(&error), error.to_string());
+        }
+        let refused = ssh_error(&Error::AuthFailed { user: "ops".into(), tried });
+        for part in ["autenticação recusada para ops", "SSH_AUTH_SOCK não definido", "senha recusada"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        assert_eq!(refused.matches("; ").count(), 9, "{refused}");
     }
 
     #[test]

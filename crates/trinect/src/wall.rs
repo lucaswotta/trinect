@@ -183,6 +183,8 @@ struct TileState {
     /// card still gets the last picture when the wall closes on a screen
     /// that failed or is trying again.
     screens: Vec<LastScreen>,
+    /// The screen shrunk to the picture width, waiting for the texture.
+    picture: Option<ColorImage>,
 }
 
 impl TileState {
@@ -570,9 +572,9 @@ impl WallView {
         let tile = &mut self.tiles[index];
         let cell_state = tile.cell_state();
         let (failure, next_try) = {
-            let state = tile.state.lock().expect("tile lock poisoned");
-            if let Some(session) = &state.session {
-                sync_picture(ui.ctx(), &mut tile.texture, session);
+            let mut state = tile.state.lock().expect("tile lock poisoned");
+            if let Some(picture) = state.picture.take() {
+                load_picture(ui.ctx(), &mut tile.texture, picture);
             }
             (state.failed.clone(), state.next_try)
         };
@@ -794,26 +796,56 @@ fn message(painter: &egui::Painter, area: Rect, icon: Option<Icon>, text: &str) 
     bottom
 }
 
-/// Shrinks the framebuffer into the picture texture when it changed.
-fn sync_picture(ctx: &egui::Context, texture: &mut Option<TextureHandle>, session: &Session) {
-    let mut fb = session.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(fb.take_changes(), Changes::None) && texture.is_some() {
-        return;
+/// Puts a shrunk screen into the picture texture.
+fn load_picture(ctx: &egui::Context, texture: &mut Option<TextureHandle>, picture: ColorImage) {
+    match texture {
+        // Written over the old pixels, without allocating a new texture.
+        Some(texture) if texture.size() == picture.size => {
+            texture.set_partial([0, 0], picture, TextureOptions::LINEAR)
+        }
+        _ => *texture = Some(ctx.load_texture("wall-screen", picture, TextureOptions::LINEAR)),
+    }
+}
+
+/// The framebuffer shrunk to the picture width when it changed since the
+/// last call. The shrink reads the framebuffer under its lock instead of
+/// copying it out: a copy is another full screen in memory per tile,
+/// while the decoder waits only the few milliseconds of one shrink.
+fn shrink_changed(framebuffer: &Mutex<Framebuffer>, max_height: usize) -> Option<ColorImage> {
+    let mut fb = framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(fb.take_changes(), Changes::None) {
+        return None;
     }
     let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
     if width == 0 || height == 0 {
-        return;
+        return None;
     }
-    // Narrowing to the picture width can leave a very tall desktop above the
-    // GPU's texture limit, past which wgpu panics.
-    let max_height = ctx.input(|input| input.max_texture_side);
     let (rgba, size) = shrink(fb.rgba(), [width, height], [PICTURE_WIDTH, max_height]);
     drop(fb);
-    let image = ColorImage::from_rgba_unmultiplied(size, &rgba);
-    match texture {
-        // Written over the old pixels, without allocating a new texture.
-        Some(texture) if texture.size() == size => texture.set_partial([0, 0], image, TextureOptions::LINEAR),
-        _ => *texture = Some(ctx.load_texture("wall-screen", image, TextureOptions::LINEAR)),
+    Some(ColorImage::from_rgba_unmultiplied(size, &rgba))
+}
+
+/// Shrinks the screen off the UI thread on each new frame: nine screens
+/// of 1920x1080 at 5 frames/s are 45 shrinks of 8 MB a second. Frames
+/// that come during a shrink are taken by the next one. Ends with the
+/// session, which holds the sender.
+async fn shrink_pictures(
+    framebuffer: Arc<Mutex<Framebuffer>>,
+    mut frames: mpsc::Receiver<()>,
+    state: Weak<Mutex<TileState>>,
+    ctx: egui::Context,
+    repaint_delay: Duration,
+) {
+    while frames.recv().await.is_some() {
+        // Narrowing to the picture width can leave a very tall desktop
+        // above the GPU's texture limit, past which wgpu panics.
+        let max_height = ctx.input(|input| input.max_texture_side);
+        let framebuffer = Arc::clone(&framebuffer);
+        let shrunk = tokio::task::spawn_blocking(move || shrink_changed(&framebuffer, max_height)).await;
+        let Ok(Some(picture)) = shrunk else { continue };
+        let Some(state) = state.upgrade() else { return };
+        state.lock().expect("tile lock poisoned").picture = Some(picture);
+        ctx.request_repaint_after(repaint_delay);
     }
 }
 
@@ -907,7 +939,7 @@ async fn open_tile(
         Some(config) => {
             let link = Arc::new(Link::new(config.clone(), prompt.clone()));
             if let Err(error) = link.connection().await {
-                let message = t!("wall-ssh-error", error = error.to_string());
+                let message = t!("wall-ssh-error", error = crate::failure::ssh_error(&error));
                 return Err(Failed::new(Reason::of_ssh(&error), with_vault(message, &vault_error)));
             }
             Some(link)
@@ -915,14 +947,15 @@ async fn open_tile(
         None => None,
     };
     let repaint_delay = options.update_interval.unwrap_or_default().min(MAX_REPAINT_DELAY);
-    let events_ctx = ctx.clone();
     let (lost_tx, lost_rx) = mpsc::unbounded_channel();
     let painted = Arc::new(AtomicBool::new(false));
     let drawn = painted.clone();
+    // One pending frame is enough: the shrink takes every change since.
+    let (frame_tx, frame_rx) = mpsc::channel(1);
     let on_event = move |event| match event {
         Event::FramebufferUpdated => {
             drawn.store(true, Ordering::Relaxed);
-            events_ctx.request_repaint_after(repaint_delay)
+            let _ = frame_tx.try_send(());
         }
         Event::Disconnected(error) => {
             let failed = match error {
@@ -951,6 +984,9 @@ async fn open_tile(
         };
         Failed::new(reason, with_vault(failed.message, &vault_error))
     })?;
+    let shrinker =
+        shrink_pictures(session.framebuffer.clone(), frame_rx, state.clone(), ctx.clone(), repaint_delay);
+    tokio::spawn(shrinker);
     if let Some(state) = state.upgrade() {
         let mut state = state.lock().expect("tile lock poisoned");
         state.keep_screen(LastScreen { framebuffer: session.framebuffer.clone(), painted });
@@ -1348,6 +1384,35 @@ mod tests {
         assert_eq!(size, [10, 200]);
         let (_, size) = shrink(&tall, [20, 400], [960, 8192]);
         assert_eq!(size, [20, 400]);
+    }
+
+    /// The screen is shrunk on its own task and the UI only loads the
+    /// picture: a frame with no change shrinks nothing.
+    #[test]
+    fn new_frames_are_shrunk_off_the_ui_into_the_tile() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let framebuffer = Arc::new(Mutex::new(Framebuffer::new(1920, 1080)));
+        let state = Arc::new(Mutex::new(TileState::default()));
+        let (frames, frame_rx) = mpsc::channel(1);
+        let ctx = egui::Context::default();
+        let shrinker =
+            shrink_pictures(Arc::clone(&framebuffer), frame_rx, Arc::downgrade(&state), ctx, Duration::ZERO);
+        let task = runtime.spawn(shrinker);
+        frames.try_send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let picture = loop {
+            if let Some(picture) = state.lock().unwrap().picture.take() {
+                break picture;
+            }
+            assert!(Instant::now() < deadline, "no picture");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(picture.size, [PICTURE_WIDTH, 540]);
+        assert!(shrink_changed(&framebuffer, 8192).is_none(), "nothing changed since");
+
+        // The session going drops the sender and ends the task.
+        drop(frames);
+        runtime.block_on(task).unwrap();
     }
 
     #[test]

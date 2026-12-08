@@ -1,24 +1,51 @@
-//! Run one command on several machines: the danger check of the review and
-//! the result of each machine. Nothing is sent before the review.
+//! Run one command on several machines, or download the same file from
+//! each: the danger check of the review and the result of each machine.
+//! Nothing is sent before the review.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
+use trinect_ssh::ExecOutput;
+
+use crate::i18n::t;
 
 /// Machines that run at once in parallel; the others wait in line.
 pub const MAX_PARALLEL: usize = 8;
-/// A command that has not ended this long after the login fails.
+/// A command that has not ended this long after the login fails, unless
+/// the review sets another time.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
+/// The files of one machine that have not arrived this long after the
+/// login fail: a day of logs over a slow link takes longer than a command.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Words that stop a service, erase data or restart the machine.
 const DANGER: &[&str] = &["sudo", "rm", "reboot", "shutdown", "halt", "poweroff", "dd"];
 const SYSTEMCTL_DANGER: &[&str] = &["restart", "stop", "reboot", "poweroff"];
 
+/// What may come right before a command: `\rm` skips an alias and a
+/// backquote opens a command substitution.
 fn separates(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')
+    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '`' | '\\')
+}
+
+/// Each word that starts at a separator: where it starts, the word up to a
+/// space or backquote, and its name without the folders of a path, as
+/// `/usr/bin/rm` runs `rm`.
+fn words(command: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    command.char_indices().filter_map(move |(start, _)| {
+        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
+        if !at_word {
+            return None;
+        }
+        let word = command[start..].split(|c: char| c.is_whitespace() || c == '`').next().unwrap_or("");
+        Some((start, word, word.rsplit('/').next().unwrap_or(word)))
+    })
 }
 
 /// The dangerous words of `command`, in order and once each: a word of
@@ -26,12 +53,7 @@ fn separates(c: char) -> bool {
 /// `systemctl restart`, `stop`, `reboot` or `poweroff`.
 pub fn danger_words(command: &str) -> Vec<String> {
     let mut found: Vec<(usize, String)> = Vec::new();
-    for (start, _) in command.char_indices() {
-        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
-        if !at_word {
-            continue;
-        }
-        let word = command[start..].split(char::is_whitespace).next().unwrap_or("");
+    for (start, _, word) in words(command) {
         let mkfs = word == "mkfs"
             || word
                 .strip_prefix("mkfs.")
@@ -64,10 +86,8 @@ pub fn danger_words(command: &str) -> Vec<String> {
 
 /// `sudo` followed by a space: the review asks for its password.
 pub fn has_sudo(command: &str) -> bool {
-    command.char_indices().any(|(start, _)| {
-        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
-        at_word
-            && command[start..].strip_prefix("sudo").is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    words(command).any(|(start, word, name)| {
+        name == "sudo" && command[start + word.len()..].starts_with(char::is_whitespace)
     })
 }
 
@@ -163,7 +183,9 @@ pub type Runs = Arc<Mutex<Vec<MachineRun>>>;
 /// Runs `login` for the lines at `picked` of `runs` and then the command it
 /// gives, and writes each result in its line as it comes; `changed` is
 /// called after every change. Only the command counts against the timeout:
-/// the login may wait on the user for the host key, and has its own.
+/// the login may wait on the user for the host key, and has its own. The
+/// command writes its output into the `ExecOutput` given to `login`, which
+/// a command cut by the timeout leaves in its line.
 /// `stop` ends the batch: the lines whose command was sent become
 /// interrupted, the ones waiting or still logging in not run.
 pub async fn run_batch<L, F, G, C>(
@@ -174,7 +196,7 @@ pub async fn run_batch<L, F, G, C>(
     login: L,
     changed: C,
 ) where
-    L: Fn(usize) -> F + Send + Sync + 'static,
+    L: Fn(usize, ExecOutput) -> F + Send + Sync + 'static,
     F: Future<Output = Result<G, String>> + Send + 'static,
     G: Future<Output = Outcome> + Send + 'static,
     C: Fn() + Send + Sync + 'static,
@@ -243,14 +265,15 @@ async fn run_one<L, F, G>(
     login: &L,
     changed: &(dyn Fn() + Send + Sync),
 ) where
-    L: Fn(usize) -> F,
+    L: Fn(usize, ExecOutput) -> F,
     F: Future<Output = Result<G, String>>,
     G: Future<Output = Outcome>,
 {
     set(runs, index, |run| run.state = RunState::Connecting);
     changed();
     let started = Instant::now();
-    let outcome = match login(index).await {
+    let partial = ExecOutput::default();
+    let outcome = match login(index, partial.clone()).await {
         Ok(command) => {
             set(runs, index, |run| run.state = RunState::Running);
             changed();
@@ -274,7 +297,12 @@ async fn run_one<L, F, G>(
                 run.state = RunState::Failed(Failure::Connect);
                 run.output = reason.into();
             }
-            Err(()) => run.state = RunState::Failed(Failure::Timeout),
+            Err(()) => {
+                run.state = RunState::Failed(Failure::Timeout);
+                let exec = partial.exec(None);
+                run.output = String::from_utf8_lossy(&exec.output).into();
+                run.cut = exec.cut;
+            }
         }
     });
     changed();
@@ -287,13 +315,107 @@ pub async fn login(
     prompt: trinect_ssh::HostKeyPrompt,
     command: String,
     sudo_password: Option<String>,
+    output: ExecOutput,
 ) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
-    let link = trinect_ssh::Connection::open(config, prompt).await.map_err(|e| e.to_string())?;
+    let link =
+        trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
     Ok(async move {
-        let result = link.exec(&command, sudo_password.as_deref()).await.map_err(|e| e.to_string());
+        let result = link
+            .exec_into(&command, sudo_password.as_deref(), &output)
+            .await
+            .map_err(|e| crate::failure::ssh_error(&e));
         link.close().await;
         result
     })
+}
+
+/// Logs in to one machine and gives the download of the files `remote`
+/// names there into `folder`, which closes the connection when it ends.
+pub async fn fetch(
+    config: &trinect_ssh::Config,
+    prompt: trinect_ssh::HostKeyPrompt,
+    remote: String,
+    folder: PathBuf,
+) -> Result<impl Future<Output = Outcome> + Send + use<>, String> {
+    let link =
+        trinect_ssh::Connection::open(config, prompt).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    Ok(async move {
+        let fetched = fetch_files(&link, &remote, &folder).await;
+        link.close().await;
+        // The login worked: a missing file or a full disk is a failure of
+        // this machine, told in its output.
+        let (code, lines) = match fetched {
+            Ok(lines) => (0, lines),
+            Err(reason) => (1, vec![reason]),
+        };
+        Ok(trinect_ssh::Exec { code: Some(code), output: lines.join("\n").into_bytes(), cut: 0 })
+    })
+}
+
+/// The command that lists the regular files `remote` names, one a line.
+/// The server's shell expands it, so `$(date +%F)` or a `*` reach the log
+/// of the day.
+fn list_command(remote: &str) -> String {
+    format!("for f in {remote}; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; true") // shell
+}
+
+/// The local folder of one machine: `<group>/<name>` in `base`, each part
+/// made safe for this disk.
+pub fn machine_folder(base: &Path, group: &str, name: &str) -> PathBuf {
+    let safe = |part: &str| crate::sftp::safe_local_name(part).unwrap_or_else(|| "_".into());
+    let mut folder = base.to_path_buf();
+    folder.extend(group.split(crate::catalog::FOLDER_SEPARATOR).filter(|part| !part.is_empty()).map(safe));
+    folder.push(safe(name));
+    folder
+}
+
+/// Copies each file and gives a line with its SHA-256, path and size.
+async fn fetch_files(
+    link: &trinect_ssh::Connection,
+    remote: &str,
+    folder: &Path,
+) -> Result<Vec<String>, String> {
+    let listed = link.exec(&list_command(remote), None).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    let paths: Vec<String> =
+        String::from_utf8_lossy(&listed.output).lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    if paths.is_empty() {
+        return Err(t!("multi-fetch-none", path = remote));
+    }
+    let sftp = link.sftp().await.map_err(|e| crate::failure::ssh_error(&e))?;
+    tokio::fs::create_dir_all(folder).await.map_err(|e| e.to_string())?;
+    let mut lines = Vec::new();
+    for path in paths {
+        let name =
+            crate::sftp::safe_local_name(trinect_ssh::sftp::file_name(&path)).unwrap_or_else(|| "_".into());
+        // An earlier download of the same day is kept, not replaced.
+        let local = crate::sftp::unique_local(folder, &name, &[]);
+        match copy_hashed(&sftp, &path, &local).await {
+            Ok((size, sum)) => lines.push(format!("{sum}  {}  ({size} B)", local.display())),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&local).await;
+                return Err(format!("{path}: {error}"));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+async fn copy_hashed(sftp: &trinect_ssh::Sftp, remote: &str, local: &Path) -> Result<(u64, String), String> {
+    let mut reader = sftp.open_read(remote, 0).await.map_err(|e| crate::failure::ssh_error(&e))?;
+    let mut writer = tokio::fs::File::create(local).await.map_err(|e| e.to_string())?;
+    let (mut hasher, mut size, mut buffer) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
+    loop {
+        let read = reader.read(&mut buffer).await.map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read]).await.map_err(|e| e.to_string())?;
+        size += read as u64;
+    }
+    writer.flush().await.map_err(|e| e.to_string())?;
+    writer.sync_all().await.map_err(|e| e.to_string())?;
+    Ok((size, hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()))
 }
 
 fn lock(runs: &Runs) -> std::sync::MutexGuard<'_, Vec<MachineRun>> {
@@ -316,6 +438,38 @@ pub fn seconds(elapsed: Duration, comma: bool) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn each_machine_downloads_to_its_group_and_name() {
+        let base = Path::new("baixados");
+        let expected: PathBuf = ["baixados", "Filiais", "Filial 117", "Estação 301"].iter().collect();
+        assert_eq!(machine_folder(base, "Filiais/Filial 117", "Estação 301"), expected);
+        assert_eq!(machine_folder(base, "", "PDV 2"), base.join("PDV 2"));
+        // A name never leaves the folder of its group.
+        assert_eq!(machine_folder(base, "", "../etc"), base.join(".._etc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_of_the_server_expands_the_path_of_the_files() {
+        let dir = std::env::temp_dir().join(format!("trinect-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["a.log", "b.log", "c.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let list = |remote: String| {
+            let output =
+                std::process::Command::new("sh").arg("-c").arg(list_command(&remote)).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let dir_text = dir.display().to_string();
+        assert_eq!(list(format!("{dir_text}/*.log")), format!("{dir_text}/a.log\n{dir_text}/b.log\n"));
+        assert_eq!(list(format!("{dir_text}/$(printf c).txt")), format!("{dir_text}/c.txt\n"));
+        // Folders and paths that match nothing are left out.
+        assert_eq!(list(format!("{dir_text}/sub {dir_text}/*.gz")), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn words(command: &str) -> Vec<String> {
         danger_words(command)
@@ -361,6 +515,22 @@ mod tests {
         assert!(!has_sudo("visudo -c"));
     }
 
+    #[test]
+    fn a_path_backquote_or_backslash_does_not_hide_the_command() {
+        assert_eq!(words("/usr/bin/rm -rf /srv"), ["rm"]);
+        assert_eq!(words("/sbin/reboot"), ["reboot"]);
+        assert_eq!(words("echo `rm x`"), ["rm"]);
+        assert_eq!(words("`reboot`"), ["reboot"]);
+        assert_eq!(words("\\rm x"), ["rm"]);
+        assert_eq!(words("/sbin/mkfs.ext4 /dev/sdb1"), ["mkfs.ext4"]);
+        assert_eq!(words("/usr/bin/sudo cmd"), ["sudo"]);
+        assert!(words("ls /usr/bin/rmdir").is_empty());
+        assert!(has_sudo("/usr/bin/sudo cmd"));
+        assert!(has_sudo("echo `sudo id`"));
+        assert!(has_sudo("\\sudo id"));
+        assert!(!has_sudo("/usr/bin/visudo -c"));
+    }
+
     fn machines(count: usize) -> Runs {
         let runs = (0..count).map(|n| MachineRun::new(&format!("id{n}"), &format!("m{n}"), "h")).collect();
         Arc::new(Mutex::new(runs))
@@ -381,7 +551,7 @@ mod tests {
 
     async fn batch<L, F, G>(runs: &Runs, picked: Vec<usize>, plan: Plan, login: L)
     where
-        L: Fn(usize) -> F + Send + Sync + 'static,
+        L: Fn(usize, ExecOutput) -> F + Send + Sync + 'static,
         F: Future<Output = Result<G, String>> + Send + 'static,
         G: Future<Output = Outcome> + Send + 'static,
     {
@@ -391,7 +561,7 @@ mod tests {
     #[tokio::test]
     async fn each_machine_keeps_its_own_result() {
         let runs = machines(4);
-        let login = |index: usize| async move {
+        let login = |index: usize, _| async move {
             if index == 1 {
                 return Err("connect to host 192.0.2.2 port 22: Connection refused".to_string());
             }
@@ -415,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn serial_stops_at_the_first_failure_when_asked() {
         let exec =
-            |index: usize| logged(async move { if index == 1 { exited(1, "") } else { exited(0, "") } });
+            |index: usize, _| logged(async move { if index == 1 { exited(1, "") } else { exited(0, "") } });
         let runs = machines(3);
         batch(&runs, vec![0, 1, 2], plan(Order::Serial, true), exec).await;
         let states: Vec<_> = lock(&runs).iter().map(|run| run.state.clone()).collect();
@@ -431,7 +601,7 @@ mod tests {
         let now = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let (in_exec, peak_in_exec) = (now.clone(), peak.clone());
-        let exec = move |_| {
+        let exec = move |_, _| {
             let (now, peak) = (in_exec.clone(), peak_in_exec.clone());
             logged(async move {
                 let running = now.fetch_add(1, Ordering::SeqCst) + 1;
@@ -450,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_hangs_times_out_alone() {
-        let exec = |index: usize| {
+        let exec = |index: usize, _| {
             logged(async move {
                 if index == 0 {
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -470,9 +640,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_out_machine_keeps_the_output_that_came() {
+        let login = |_, output: ExecOutput| {
+            logged(async move {
+                output.push(b"parte 1\n");
+                std::future::pending::<()>().await;
+                exited(0, "")
+            })
+        };
+        let runs = machines(1);
+        let short = Plan { timeout: Duration::from_millis(50), ..plan(Order::Serial, false) };
+        batch(&runs, vec![0], short, login).await;
+        let runs = lock(&runs);
+        assert_eq!(runs[0].state, RunState::Failed(Failure::Timeout));
+        assert_eq!(&*runs[0].output, "parte 1\n");
+    }
+
+    #[tokio::test]
     async fn the_host_key_question_does_not_count_against_the_timeout() {
         // The user takes longer than the timeout to answer before the login.
-        let login = |_| async {
+        let login = |_, _| async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             Ok(async { exited(0, "") })
         };
@@ -485,7 +672,7 @@ mod tests {
     #[tokio::test]
     async fn the_output_that_did_not_fit_is_counted() {
         let login =
-            |_| logged(async { Ok(trinect_ssh::Exec { code: Some(0), output: b"fim".to_vec(), cut: 9 }) });
+            |_, _| logged(async { Ok(trinect_ssh::Exec { code: Some(0), output: b"fim".to_vec(), cut: 9 }) });
         let runs = machines(1);
         batch(&runs, vec![0], plan(Order::Serial, false), login).await;
         let runs = lock(&runs);
@@ -495,7 +682,7 @@ mod tests {
     /// Stops a batch of three once the machines of `hang`, which never end,
     /// are running, and gives the state of each.
     async fn stopped(order: Order, hang: &'static [usize]) -> Vec<RunState> {
-        let login = move |index: usize| {
+        let login = move |index: usize, _| {
             logged(async move {
                 if hang.contains(&index) {
                     std::future::pending::<()>().await;
@@ -532,7 +719,7 @@ mod tests {
     async fn stopping_during_the_login_marks_it_not_run() {
         // Machine 0 waits on its login, as on a host key question; machine 1
         // got its command and never ends.
-        let login = |index: usize| async move {
+        let login = |index: usize, _| async move {
             if index == 0 {
                 std::future::pending::<()>().await;
             }
@@ -583,7 +770,7 @@ mod tests {
         let scratch = keys.clone();
         let key = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../trinect-ssh/tests/fixtures/keys/id_ed25519");
-        let exec = move |index: usize| {
+        let exec = move |index: usize, output| {
             let config = trinect_ssh::Config {
                 port: 2224 + index as u16,
                 use_agent: false,
@@ -593,7 +780,7 @@ mod tests {
             };
             async move {
                 let accept: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { true }));
-                login(&config, accept, "uptime; df -h / | tail -n 1".to_string(), None).await
+                login(&config, accept, "uptime; df -h / | tail -n 1".to_string(), None, output).await
             }
         };
         let runs = machines(3);

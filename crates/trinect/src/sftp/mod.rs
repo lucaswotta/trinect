@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -18,8 +18,10 @@ use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
-use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, Sort, chain};
+pub use tree::Sort;
+use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, chain};
 
+use crate::catalog::SftpStart;
 use crate::components;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
@@ -67,6 +69,11 @@ enum Reply {
     Viewed(Viewer),
     /// The folder of the terminal's shell, read from the server.
     GoTo(String),
+    /// The shell of `tag` and its folder, or `None` when not found.
+    ShellDir {
+        tag: String,
+        found: Result<Option<(u32, String)>, String>,
+    },
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -128,15 +135,39 @@ impl Dialog {
     }
 }
 
-/// The error in the user's language when the server says why it refused.
+/// The error in the user's language, with the server's reason when it
+/// refused.
 fn readable(error: &trinect_ssh::Error) -> String {
-    use trinect_ssh::SftpRefusal;
     match error.sftp_refusal() {
-        Some(SftpRefusal::Missing) => t!("sftp-error-missing"),
-        Some(SftpRefusal::Denied) => t!("sftp-error-denied"),
-        Some(SftpRefusal::Unsupported) => t!("sftp-error-unsupported"),
-        Some(SftpRefusal::Failure) => t!("sftp-error-failure"),
-        None => error.to_string(),
+        Some(refusal) => refused(refusal),
+        None => crate::failure::ssh_error(error),
+    }
+}
+
+fn refused(refusal: trinect_ssh::SftpRefusal) -> String {
+    use trinect_ssh::SftpRefusal;
+    match refusal {
+        SftpRefusal::Missing => t!("sftp-error-missing"),
+        SftpRefusal::Denied => t!("sftp-error-denied"),
+        SftpRefusal::Unsupported => t!("sftp-error-unsupported"),
+        SftpRefusal::Failure => t!("sftp-error-failure"),
+    }
+}
+
+/// Why a transfer attempt failed, in the user's language.
+fn problem(problem: &transfer::Problem) -> String {
+    use transfer::Problem;
+    match problem {
+        Problem::Missing(path) => t!("sftp-job-missing", path = path.as_str()),
+        Problem::Incomplete { done, total } => {
+            t!("sftp-job-incomplete", done = done.to_string(), total = total.to_string())
+        }
+        Problem::LocalChanged { done, total } => {
+            t!("sftp-job-local-changed", done = done.to_string(), total = total.to_string())
+        }
+        Problem::Refused(refusal) => refused(*refusal),
+        Problem::Ssh(error) => crate::failure::ssh_error(error),
+        Problem::Other(error) => error.clone(),
     }
 }
 
@@ -173,6 +204,8 @@ struct Rate {
 
 /// What a row of the tree asks for, applied after the tree is drawn.
 enum Action {
+    /// Keeps the folder for the next sessions, through the app.
+    PinStart(StartPin),
     Select(String),
     /// Ctrl+click: the item joins or leaves the selection.
     ToggleSelect(String),
@@ -237,6 +270,9 @@ pub struct SftpColumn {
     tree_id: egui::Id,
     /// The cursor row is scrolled into view on the next frame.
     reveal: bool,
+    /// The UI the tree was last drawn in, and how far it was scrolled.
+    tree_parent: egui::Id,
+    tree_offset: egui::Vec2,
     /// A window of the column closed: the keyboard goes back to the tree
     /// on the next frame, once the window no longer holds the focus.
     refocus: bool,
@@ -257,6 +293,13 @@ pub struct SftpColumn {
     followed: Option<String>,
     /// The environment tag of the active terminal's shell.
     shell_tag: Option<String>,
+    /// The pid of that shell on the server, once found in `/proc`.
+    shell_pid: Option<u32>,
+    /// A read of its folder is under way.
+    probing: bool,
+    probed_at: Option<std::time::Instant>,
+    /// The shell was not found in `/proc`: only OSC 7 follows it.
+    no_proc: bool,
     dialog: Option<Dialog>,
     error: Option<String>,
     transfers: Transfers,
@@ -265,6 +308,21 @@ pub struct SftpColumn {
     edits: Vec<Edit>,
     /// Uploads already seen done, whose folders were read again.
     uploaded: HashSet<u64>,
+    /// The folder of the catalog the tree opens in, instead of the home.
+    start: Option<SftpStart>,
+    /// The group of the catalog connection, `""` for none; `None` for a
+    /// session outside the catalog, which has nowhere to keep a start.
+    catalog_group: Option<String>,
+    /// A folder picked to open the next sessions in, for the app to save.
+    start_pin: Option<StartPin>,
+}
+
+/// "Abrir aqui ao conectar": the folder kept for the connection, or for
+/// its group (with the group's name).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartPin {
+    Connection(SftpStart),
+    Group(String, SftpStart),
 }
 
 impl SftpColumn {
@@ -302,6 +360,8 @@ impl SftpColumn {
             rows: None,
             tree_id: egui::Id::unique(("sftp-tree", number)),
             reveal: false,
+            tree_parent: egui::Id::NULL,
+            tree_offset: egui::Vec2::ZERO,
             refocus: false,
             batch_shown: false,
             home: None,
@@ -312,6 +372,10 @@ impl SftpColumn {
             follow_terminal: true,
             followed: None,
             shell_tag: None,
+            shell_pid: None,
+            probing: false,
+            probed_at: None,
+            no_proc: false,
             dialog: None,
             error: None,
             transfers,
@@ -319,6 +383,9 @@ impl SftpColumn {
             edit_dir,
             edits: Vec::new(),
             uploaded: HashSet::new(),
+            start: None,
+            catalog_group: None,
+            start_pin: None,
         };
         column.open_home();
         column
@@ -453,17 +520,67 @@ impl SftpColumn {
         }
     }
 
-    /// Follows the terminal's directory when its shell reports it (OSC 7).
+    /// Follows the terminal's directory: as its shell reports it (OSC 7),
+    /// or else as the server's `/proc` shows it.
     pub fn follow(&mut self, cwd: Option<String>) {
-        if self.follow_terminal
-            && let Some(cwd) = cwd
-            && self.followed.as_ref() != Some(&cwd)
-        {
+        if !self.follow_terminal {
+            return;
+        }
+        match cwd {
+            Some(cwd) => self.followed_to(cwd),
+            None => self.probe_terminal_dir(),
+        }
+    }
+
+    fn followed_to(&mut self, cwd: String) {
+        if self.follow_terminal && self.followed.as_ref() != Some(&cwd) {
             self.followed = Some(cwd.clone());
             if self.path.as_ref() != Some(&cwd) {
                 self.go(cwd);
             }
         }
+    }
+
+    /// Reads the folder of a shell that does not report OSC 7, as Debian's
+    /// bash, every [`FOLLOW_PROBE`]: by its pid once it is known, so the
+    /// processes of the server are not all read each time.
+    fn probe_terminal_dir(&mut self) {
+        let Some(tag) = self.shell_tag.clone() else { return };
+        if self.no_proc || self.probing {
+            return;
+        }
+        if let Some(at) = self.probed_at
+            && at.elapsed() < FOLLOW_PROBE
+        {
+            self.ctx.request_repaint_after(FOLLOW_PROBE - at.elapsed());
+            return;
+        }
+        self.probing = true;
+        self.probed_at = Some(std::time::Instant::now());
+        let command = match self.shell_pid {
+            Some(pid) => pid_cwd_command(pid),
+            None => shell_cwd_command(&tag),
+        };
+        let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+        self.runtime.spawn(async move {
+            let result = async { link.connection().await?.exec(&command, None).await }.await;
+            let found = result
+                .map(|exec| shell_cwd(&String::from_utf8_lossy(&exec.output)))
+                .map_err(|error| readable(&error));
+            let _ = tx.send(Reply::ShellDir { tag, found });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Sets the shell [`SftpColumn::follow`] reads, the active terminal
+    /// tab's.
+    pub fn set_shell_tag(&mut self, tag: Option<String>) {
+        if self.shell_tag != tag {
+            self.shell_pid = None;
+            self.no_proc = false;
+            self.probed_at = None;
+        }
+        self.shell_tag = tag;
     }
 
     /// Takes replies and sends edited files back; runs every frame, also
@@ -489,10 +606,11 @@ impl SftpColumn {
     }
 
     /// The transfers still under way, as "download de app.log", which a
-    /// disconnect would interrupt.
+    /// disconnect would interrupt, and the parts that stopped ones leave
+    /// behind until they are taken off the list.
     pub fn busy(&self) -> Vec<String> {
-        self.transfers
-            .jobs()
+        let jobs = self.transfers.jobs();
+        let running = jobs
             .iter()
             .filter(|job| {
                 matches!(job.state, JobState::Waiting | JobState::Running | JobState::Retrying { .. })
@@ -500,8 +618,19 @@ impl SftpColumn {
             .map(|job| match job.request.direction {
                 Direction::Download => t!("sftp-busy-download", name = job.request.name()),
                 Direction::Upload => t!("sftp-busy-upload", name = job.request.name()),
+            });
+        let parts = jobs.iter().filter_map(|job| {
+            let part = job.left_part()?.to_string();
+            Some(match job.request.direction {
+                Direction::Download => t!("sftp-busy-part-local", path = part),
+                Direction::Upload => t!("sftp-busy-part-remote", path = part),
             })
-            .collect()
+        });
+        // Saves in the editor stop going to the server with the session.
+        let edits = self.edits.iter().map(|edit| {
+            t!("sftp-busy-edit", name = sftp::file_name(&edit.remote), dir = self.download_dir.as_str())
+        });
+        running.chain(parts).chain(edits).collect()
     }
 
     /// Reads again the shown folders that a finished upload went into.
@@ -571,11 +700,32 @@ impl SftpColumn {
             Reply::Owners(owners) => self.owners = owners,
             Reply::Viewed(viewer) => self.viewer = Some(viewer),
             Reply::GoTo(path) => self.go(path),
+            Reply::ShellDir { tag, found } => {
+                self.probing = false;
+                if self.shell_tag.as_ref() == Some(&tag) {
+                    match found {
+                        Ok(Some((pid, cwd))) => {
+                            self.shell_pid = Some(pid);
+                            self.followed_to(cwd);
+                        }
+                        // The shell ended: the next probe looks for it again.
+                        Ok(None) if self.shell_pid.take().is_some() => {}
+                        // A server without `/proc`, or that did not pass the
+                        // tag on (`AcceptEnv`): only OSC 7 is left.
+                        Ok(None) => self.no_proc = true,
+                        // The connection is down: tried again later.
+                        Err(error) => log::debug!("terminal folder: {error}"),
+                    }
+                }
+            }
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
                     self.root = Some("/".into());
-                    self.go(path);
+                    match self.start.clone() {
+                        Some(start) => self.go(start.dir),
+                        None => self.go(path),
+                    }
                 }
             }
             Reply::Resolved(entry) => {
@@ -828,10 +978,6 @@ impl SftpColumn {
         );
     }
 
-    pub fn set_shell_tag(&mut self, tag: Option<String>) {
-        self.shell_tag = tag;
-    }
-
     /// Goes to the folder of the terminal's shell as Linux shows it in
     /// `/proc`, for a shell that does not report OSC 7, as Debian's bash.
     fn go_to_terminal_dir(&self, tag: String) {
@@ -840,7 +986,7 @@ impl SftpColumn {
             let result = async { link.connection().await?.exec(&shell_cwd_command(&tag), None).await }.await;
             let reply = match result {
                 Ok(exec) => match shell_cwd(&String::from_utf8_lossy(&exec.output)) {
-                    Some(path) => Reply::GoTo(path),
+                    Some((_, path)) => Reply::GoTo(path),
                     None => Reply::Failed(t!("sftp-terminal-dir-unknown")),
                 },
                 Err(error) => Reply::Failed(t!("sftp-terminal-dir-unknown-error", error = readable(&error))),
@@ -851,6 +997,26 @@ impl SftpColumn {
     }
 
     /// The command "Acompanhar log" asked for, taken once.
+    /// Opens the tree in `start` of the catalog connection in `group`
+    /// (`None` outside the catalog). The terminal is not followed then:
+    /// its shell starts in the home folder and would take the tree there.
+    pub fn set_start(&mut self, start: Option<SftpStart>, group: Option<String>) {
+        if let Some(start) = &start {
+            self.follow_terminal = false;
+            self.sort = (start.sort, start.ascending);
+            if let Some(column) = COLUMNS.iter().position(|sort| *sort == start.sort) {
+                self.columns[column] = true;
+            }
+        }
+        self.start = start;
+        self.catalog_group = group;
+    }
+
+    /// A folder picked to open the next sessions in.
+    pub fn take_start_pin(&mut self) -> Option<StartPin> {
+        self.start_pin.take()
+    }
+
     pub fn take_terminal_command(&mut self) -> Option<String> {
         self.terminal_command.take()
     }
@@ -1088,7 +1254,13 @@ impl SftpColumn {
                 ui.weak(t!("sftp-opening"));
             });
         } else {
-            egui::ScrollArea::both().auto_shrink(false).show_rows(ui, TREE_ROW, rows.len(), |ui, range| {
+            // Maximizing the column draws it in another panel, whose scroll
+            // area would start at the top: the offset goes with the tree.
+            let mut area = egui::ScrollArea::both().auto_shrink(false);
+            if std::mem::replace(&mut self.tree_parent, ui.scope_id()) != ui.scope_id() {
+                area = area.scroll_offset(self.tree_offset);
+            }
+            let scrolled = area.show_rows(ui, TREE_ROW, rows.len(), |ui, range| {
                 if let Some(index) = reveal {
                     let top = ui.max_rect().top() + (index as f32 - range.start as f32) * TREE_ROW;
                     let row = egui::Rect::from_min_size(
@@ -1101,6 +1273,7 @@ impl SftpColumn {
                     self.row(ui, row, &shown, focused, &mut actions);
                 }
             });
+            self.tree_offset = scrolled.state.clamped_offset();
         }
         if focused && self.dialog.is_none() {
             self.keys(ui, &rows, page, &mut actions);
@@ -1175,7 +1348,9 @@ impl SftpColumn {
                 self.show_hidden = !self.show_hidden;
                 self.rows = None;
             }
-            let can_follow = self.followed.is_some() || !self.follow_terminal;
+            let can_follow = self.followed.is_some()
+                || !self.follow_terminal
+                || (self.shell_tag.is_some() && !self.no_proc);
             let follow = ui
                 .add_enabled_ui(can_follow, |ui| {
                     menu::check(ui, &t!("sftp-follow-hint"), self.follow_terminal)
@@ -1186,6 +1361,7 @@ impl SftpColumn {
                 self.follow_terminal = !self.follow_terminal;
                 // Picks up the terminal's directory on the next frame.
                 self.followed = None;
+                self.probed_at = None;
             }
             let item = menu::Item::new(Icon::Terminal).enabled(self.shell_tag.is_some());
             if menu::item(ui, &t!("sftp-go-terminal-dir"), item)
@@ -1591,10 +1767,11 @@ impl SftpColumn {
         let galley = painter.layout_job(job);
         painter.galley(egui::pos2(x, y - galley.size().y / 2.0), galley, color.color32());
         let response = response.on_hover_text(format!(
-            "{}\n{} {}",
+            "{}\n{} {}\n{}",
             entry.path,
             entry.mode.map(mode_string).unwrap_or_default(),
-            self.owners.label(entry).unwrap_or_default()
+            self.owners.label(entry).unwrap_or_default(),
+            date_utc(entry.modified)
         ));
         let modifiers = ui.input(|input| input.modifiers);
         if response.clicked() || response.secondary_clicked() || response.drag_started() {
@@ -1663,7 +1840,7 @@ impl SftpColumn {
     /// `fsMenu` of the mockup: the name, then what can be done with it.
     fn menu(&self, ui: &mut egui::Ui, entry: &Entry, actions: &mut Vec<Action>) {
         let dir = entry.kind == EntryKind::Dir;
-        menu::head(ui, None, &entry.name);
+        menu::head_as_written(ui, None, &entry.name);
         if dir && menu::item(ui, &t!("sftp-menu-open-as-root"), menu::Item::new(Icon::Folder)).clicked() {
             actions.push(Action::Root(entry.path.clone()));
         }
@@ -1688,6 +1865,16 @@ impl SftpColumn {
                     parent: entry.path.clone(),
                     name: String::new(),
                 }));
+            }
+            if let Some(group) = &self.catalog_group {
+                let start = SftpStart { dir: entry.path.clone(), sort: self.sort.0, ascending: self.sort.1 };
+                if menu::item(ui, &t!("sftp-menu-start-here"), menu::Item::new(Icon::Folder)).clicked() {
+                    actions.push(Action::PinStart(StartPin::Connection(start.clone())));
+                }
+                let label = t!("sftp-menu-start-here-group", group = group.as_str());
+                if !group.is_empty() && menu::item(ui, &label, menu::Item::new(Icon::Folder)).clicked() {
+                    actions.push(Action::PinStart(StartPin::Group(group.clone(), start)));
+                }
             }
         }
         let download = t!("sftp-download-in", dir = home_short(&self.download_dir));
@@ -1732,6 +1919,7 @@ impl SftpColumn {
                 self.selection.extend(&rows, &path);
             }
             Action::ClearSelection => self.selection.clear(),
+            Action::PinStart(pin) => self.start_pin = Some(pin),
             Action::Toggle(path) => {
                 if !self.expanded.remove(&path) {
                     self.expanded.insert(path.clone());
@@ -1867,9 +2055,13 @@ impl SftpColumn {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(t!("sftp-transfers-empty"))
-                                .size(style::TEXT_CAPTION)
-                                .color(theme.text_weak.color32()),
+                            egui::RichText::new(if drops_arrive() {
+                                t!("sftp-transfers-empty")
+                            } else {
+                                t!("sftp-transfers-empty-wayland")
+                            })
+                            .size(style::TEXT_CAPTION)
+                            .color(theme.text_weak.color32()),
                         )
                         .wrap(),
                     );
@@ -2008,10 +2200,10 @@ impl SftpColumn {
                     }
                 }
                 JobState::Retrying { attempt, error } => {
-                    t!("sftp-job-retrying", error = error.as_str(), attempt = *attempt)
+                    t!("sftp-job-retrying", error = problem(error), attempt = *attempt)
                 }
                 JobState::Done => t!("sftp-job-done", size = human_size(job.done), dir = target),
-                JobState::Failed(error) => t!("sftp-job-failed", error = error.as_str()),
+                JobState::Failed(error) => t!("sftp-job-failed", error = problem(error)),
                 JobState::Cancelled => t!("sftp-job-cancelled"),
             };
             let color = if failed { theme.danger } else { theme.text_weak };
@@ -2307,7 +2499,10 @@ impl SftpColumn {
 
 impl Drop for SftpColumn {
     fn drop(&mut self) {
-        // The copies of files open in the editor go with the session.
+        // The copies of files open in the editor go with the session; what
+        // was saved and not sent is kept in the download folder, as the
+        // close prompt says.
+        edit::keep_unsent(&self.edits, Path::new(&self.download_dir));
         let _ = std::fs::remove_dir_all(&self.edit_dir);
     }
 }
@@ -2394,6 +2589,18 @@ fn permissions_grid(ui: &mut egui::Ui, mode: &mut u32, octal: &mut String) {
 }
 
 /// `~/Downloads` for a folder under the home folder.
+/// Whether files dropped from the file manager reach the window: `winit`
+/// takes no drops in a Wayland session, which it picks over X11 whenever
+/// `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set and not empty.
+fn drops_arrive() -> bool {
+    let var = std::env::var_os;
+    !cfg!(target_os = "linux") || !wayland_session([var("WAYLAND_DISPLAY"), var("WAYLAND_SOCKET")])
+}
+
+fn wayland_session(vars: [Option<std::ffi::OsString>; 2]) -> bool {
+    vars.iter().flatten().any(|var| !var.is_empty())
+}
+
 fn home_short(path: &str) -> String {
     let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().display().to_string());
     match home {
@@ -2438,7 +2645,7 @@ fn upload_requests(path: &Path, dir: &str) -> std::io::Result<Vec<Request>> {
 /// nothing usable is left. `Path::join` follows `..`, an absolute path or,
 /// on Windows, `\` and a drive prefix such as `C:`, out of the folder the
 /// file is meant for.
-fn safe_local_name(name: &str) -> Option<String> {
+pub fn safe_local_name(name: &str) -> Option<String> {
     local_name(name, cfg!(windows))
 }
 
@@ -2467,7 +2674,7 @@ fn local_name(name: &str, windows: bool) -> Option<String> {
 /// `dir/name`, or `dir/name (2).ext` and so on when it exists or is in
 /// `queued`. A name whose `.part` exists is taken too: the download would
 /// overwrite that file.
-fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
+pub fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
     let free = |path: &PathBuf| {
         let mut part = path.as_os_str().to_owned();
         part.push(transfer::PART_SUFFIX);
@@ -2517,14 +2724,20 @@ fn same_local(a: &Path, b: &Path) -> bool {
 /// shell; only the user's own processes can be read, others are skipped.
 fn shell_cwd_command(tag: &str) -> String {
     let wanted = shell_quote(&format!("{}={tag}", crate::terminal::SHELL_TAG));
-    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "#; // shell
+    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' 2>/dev/null < "$p/environ" | grep -qx "#; // shell
     let print = r#" && printf '%s %s\n' "${p#/proc/}" "$(readlink "$p/cwd")"; done"#; // shell
     format!("{each}{wanted}{print}")
 }
 
-/// The folder of the shell among the `pid cwd` lines: programs it runs
+/// `pid cwd` of the shell found before, without reading every process
+/// again; the folder is empty once the process is gone.
+fn pid_cwd_command(pid: u32) -> String {
+    format!(r#"printf '%s %s\n' {pid} "$(readlink /proc/{pid}/cwd)""#) // shell
+}
+
+/// The shell and its folder among the `pid cwd` lines: programs it runs
 /// inherit the tag, and the shell started first, with the lowest pid.
-fn shell_cwd(output: &str) -> Option<String> {
+fn shell_cwd(output: &str) -> Option<(u32, String)> {
     output
         .lines()
         .filter_map(|line| {
@@ -2533,7 +2746,7 @@ fn shell_cwd(output: &str) -> Option<String> {
         })
         .filter(|(_, cwd)| cwd.starts_with('/'))
         .min_by_key(|(pid, _)| *pid)
-        .map(|(_, cwd)| cwd.to_string())
+        .map(|(pid, cwd)| (pid, cwd.to_string()))
 }
 
 /// How much of the end of a file "Ver" shows.
@@ -2584,6 +2797,10 @@ const EDIT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// How often the speed of a transfer is measured.
 const RATE_SECONDS: f64 = 1.0;
 
+/// How often the folder of a shell without OSC 7 is read: a `cd` shows in
+/// the tree within this time, at the cost of one command on the server.
+const FOLLOW_PROBE: Duration = Duration::from_secs(2);
+
 /// `45 s`, `3 min` or `1 h 05 min` for the time a transfer still takes.
 fn time_left(seconds: f64) -> String {
     let seconds = seconds.ceil().max(1.0) as u64;
@@ -2633,15 +2850,26 @@ fn human_size_in(locale: crate::i18n::Locale, bytes: u64) -> String {
     }
 }
 
-/// `AAAA-MM-DD HH:MM` in UTC.
+/// `AAAA-MM-DD HH:MM` in the local time zone, as the file manager shows
+/// local files.
 fn date(modified: Option<u32>) -> String {
-    match modified {
-        Some(seconds) => {
-            let time = UNIX_EPOCH + Duration::from_secs(u64::from(seconds));
-            crate::terminal::log::utc(time)[..16].to_string()
-        }
-        None => String::new(),
-    }
+    date_in(modified, &chrono::Local)
+}
+
+/// `AAAA-MM-DD HH:MM UTC`, for the hint: the server's logs may be in UTC.
+fn date_utc(modified: Option<u32>) -> String {
+    let date = date_in(modified, &chrono::Utc);
+    if date.is_empty() { date } else { format!("{date} UTC") }
+}
+
+fn date_in<Zone: chrono::TimeZone>(modified: Option<u32>, zone: &Zone) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    modified
+        .and_then(|seconds| chrono::DateTime::from_timestamp(i64::from(seconds), 0))
+        .map(|time| time.with_timezone(zone).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn mode_string(mode: u32) -> String {
@@ -2660,6 +2888,23 @@ mod tests {
         }
         let rename = |name: &str| Dialog::Rename { path: "/home/ops/a.txt".into(), name: name.into() };
         assert!(rename("b.txt").ready() && !rename("a.txt").ready() && !rename("x/y").ready());
+    }
+
+    #[test]
+    fn transfer_problems_follow_the_language() {
+        use transfer::Problem;
+        let missing = Problem::Missing("/srv/app.log".into());
+        assert_eq!(problem(&missing), "/srv/app.log não existe no servidor");
+        let changed = Problem::LocalChanged { done: 16, total: 8 };
+        assert!(problem(&changed).contains("arquivo local mudou"), "{}", problem(&changed));
+        let short = Problem::Incomplete { done: 3, total: 8 };
+        assert_eq!(problem(&short), "3 de 8 bytes recebidos");
+        let denied = Problem::Refused(trinect_ssh::SftpRefusal::Denied);
+        assert_ne!(problem(&denied), denied.to_string());
+        // A reconnect inside the queue fails with an SSH error, worded by the
+        // app like any other.
+        let timeout = Problem::Ssh(std::sync::Arc::new(trinect_ssh::Error::Timeout("10.0.0.1:22".into())));
+        assert_eq!(problem(&timeout), "tempo esgotado ao conectar em 10.0.0.1:22");
     }
 
     #[test]
@@ -2709,16 +2954,93 @@ mod tests {
         assert_eq!(human_size_in(crate::i18n::Locale::En, 1536), "1.5 KB");
         assert_eq!(human_size_in(crate::i18n::Locale::PtBr, 1536), "1,5 KB");
         assert_eq!(mode_string(0o754), "rwxr-xr--");
-        assert_eq!(date(Some(0)), "1970-01-01 00:00");
+        assert_eq!(date_utc(Some(0)), "1970-01-01 00:00 UTC");
+        assert_eq!(date_utc(None), "");
+        // Shown in the local zone; a server in UTC used to look 3 hours
+        // ahead in Brasília.
+        let brasilia = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        assert_eq!(date_in(Some(0), &brasilia), "1969-12-31 21:00");
+        assert_eq!(date_in(None, &brasilia), "");
     }
 
     #[test]
     fn the_shell_is_the_oldest_process_with_its_tag() {
         assert_eq!(
             shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"),
-            Some("/home/ops/app".into())
+            Some((790, "/home/ops/app".into()))
         );
         assert_eq!(shell_cwd(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_folder_of_a_known_shell_is_read_until_it_ends() {
+        let mut child =
+            std::process::Command::new("sleep").arg("30").current_dir(std::env::temp_dir()).spawn().unwrap();
+        let read = |pid: u32| {
+            let output =
+                std::process::Command::new("sh").arg("-c").arg(pid_cwd_command(pid)).output().unwrap();
+            shell_cwd(&String::from_utf8_lossy(&output.stdout))
+        };
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(read(child.id()), Some((child.id(), dir.display().to_string())));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read(child.id()), None);
+    }
+
+    #[test]
+    fn a_wayland_session_is_told_drops_do_not_arrive() {
+        assert!(!wayland_session([None, None]));
+        assert!(!wayland_session([Some("".into()), None]), "the XWayland workaround");
+        assert!(wayland_session([Some("wayland-0".into()), None]));
+        assert!(wayland_session([None, Some("5".into())]));
+    }
+
+    #[test]
+    fn the_tree_opens_in_the_start_folder_of_the_catalog() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        let start = SftpStart { dir: "/var/log".into(), sort: Sort::Modified, ascending: false };
+        column.set_start(Some(start.clone()), Some("Filiais".into()));
+        column.reply(Reply::Home("/home/ops".into()));
+        assert_eq!(column.path.as_deref(), Some("/var/log"));
+        assert_eq!(column.home.as_deref(), Some("/home/ops"));
+        assert_eq!(column.sort, (Sort::Modified, false));
+        assert!(column.columns[1], "the date the tree is sorted by is shown");
+        assert!(!column.follow_terminal, "the shell would take the tree home");
+
+        column.apply(&ctx, Action::PinStart(StartPin::Group("Filiais".into(), start.clone())));
+        assert_eq!(column.take_start_pin(), Some(StartPin::Group("Filiais".into(), start)));
+        assert_eq!(column.take_start_pin(), None);
+    }
+
+    #[test]
+    fn the_tree_follows_a_shell_without_osc_7() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        column.root = Some("/".into());
+        column.set_shell_tag(Some("aba-1".into()));
+        let probed = |tag: &str, found: Option<(u32, &str)>| Reply::ShellDir {
+            tag: tag.into(),
+            found: Ok(found.map(|(pid, cwd)| (pid, cwd.to_string()))),
+        };
+
+        column.reply(probed("aba-1", Some((812, "/var/log"))));
+        assert_eq!((column.path.as_deref(), column.shell_pid), (Some("/var/log"), Some(812)));
+        // An answer about the shell of a tab no longer active is dropped.
+        column.reply(probed("aba-0", Some((700, "/etc"))));
+        assert_eq!(column.path.as_deref(), Some("/var/log"));
+        // The shell went away: it is looked for again among the processes.
+        column.reply(probed("aba-1", None));
+        assert_eq!((column.shell_pid, column.no_proc), (None, false));
+        // Not found among them either: a server without /proc.
+        column.reply(probed("aba-1", None));
+        assert!(column.no_proc);
+        column.set_shell_tag(Some("aba-2".into()));
+        assert!(!column.no_proc, "another shell is looked for");
     }
 
     #[cfg(target_os = "linux")]
@@ -2737,7 +3059,10 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
-        assert_eq!(found.map(std::path::PathBuf::from), Some(dir.canonicalize().unwrap()));
+        // Processes of other users are skipped quietly: the server merges
+        // what the loop prints on stderr into the output of the command.
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(found.map(|(_, cwd)| std::path::PathBuf::from(cwd)), Some(dir.canonicalize().unwrap()));
     }
 
     #[test]
@@ -2831,5 +3156,59 @@ mod tests {
             .collect();
         assert_eq!(remotes, ["/tmp/pasta/a.txt", "/tmp/pasta/sub/b.txt"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A column on a port nobody listens on, as no test reaches a server.
+    fn offline_column(runtime: &tokio::runtime::Runtime, ctx: &egui::Context) -> SftpColumn {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = trinect_ssh::Config { port, ..trinect_ssh::Config::new("127.0.0.1", "ops").unwrap() };
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        SftpColumn::new(link, runtime.handle().clone(), ctx)
+    }
+
+    fn file(path: &str) -> Entry {
+        Entry {
+            name: sftp::file_name(path).to_string(),
+            path: path.to_string(),
+            kind: EntryKind::File,
+            symlink: false,
+            size: 1,
+            modified: Some(0),
+            mode: Some(0o644),
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[test]
+    fn the_tree_keeps_its_scroll_when_the_column_is_maximized() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        let files = (0..300).map(|index| file(&format!("/f{index:03}"))).collect();
+        column.root = Some("/".into());
+        column.dirs.insert("/".into(), Listing::Loaded(files));
+        column.selection.focus("/f250");
+        column.reveal = true;
+        // The side panel and the central one of the session, by their ids.
+        let frame = |column: &mut SftpColumn, place: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.push_id(place, |ui| column.show(ui));
+            });
+            output.textures_delta.clear();
+        };
+        for _ in 0..30 {
+            frame(&mut column, "side");
+        }
+        let revealed = column.tree_offset.y;
+        assert!(revealed > 0.0);
+        frame(&mut column, "maximized");
+        assert_eq!(column.tree_offset.y, revealed);
+        frame(&mut column, "side");
+        assert_eq!(column.tree_offset.y, revealed);
     }
 }
