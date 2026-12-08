@@ -12,7 +12,7 @@ tokio = { workspace = true, features = ["fs"] }
 thiserror.workspace = true
 # ring instead of the default aws-lc-rs, as in trinect-rfb: no C toolchain
 # or NASM on Windows.
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "rsa", "flate2"] }
 # The SFTP client of the russh project: it runs on a russh channel stream,
 # so SFTP shares the session's connection, and it pipelines reads and
 # writes, which a 1 GB transfer needs.
