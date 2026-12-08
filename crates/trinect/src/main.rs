@@ -752,12 +752,15 @@ impl Trinect {
             None => {}
         }
         let progress = self.open_queue.progress();
-        if progress != self.open_progress_shown
-            && let Some((started, total)) = progress
-        {
-            let stop = notices::Action { label: t!("open-many-stop"), run: NoticeAction::StopOpening };
-            let text = t!("open-many-progress", started = started, total = total);
-            self.notices.push(NoticeKind::Info, text, Some(stop), Instant::now());
+        if progress != self.open_progress_shown {
+            // "Parar" must stay reachable for as long as the queue waits,
+            // however long the batch takes to connect, and go with it.
+            self.notices.withdraw(|run| matches!(run, NoticeAction::StopOpening));
+            if let Some((started, total)) = progress {
+                let stop = notices::Action { label: t!("open-many-stop"), run: NoticeAction::StopOpening };
+                let text = t!("open-many-progress", started = started, total = total);
+                self.notices.push_lasting(NoticeKind::Info, text, Some(stop), Instant::now());
+            }
         }
         self.open_progress_shown = progress;
     }

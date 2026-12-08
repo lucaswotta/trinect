@@ -1,6 +1,7 @@
 //! The notices of the status bar (docs/ux/avaliacao-ux-ui.md, 9.2): one at
 //! a time, the newest on top. Information goes after 3 s, a notice with an
-//! action after 6 s, and an error stays until it is closed.
+//! action after 6 s, and an error stays until it is closed. A lasting notice
+//! (the progress of "Abrir todas") stays until it is withdrawn or closed.
 
 use std::time::{Duration, Instant};
 
@@ -28,11 +29,15 @@ pub struct Notice<A> {
     pub text: String,
     pub action: Option<Action<A>>,
     shown: Instant,
+    lasting: bool,
 }
 
 impl<A> Notice<A> {
     /// When the notice goes by itself; never for an error.
     fn ends(&self) -> Option<Instant> {
+        if self.lasting {
+            return None;
+        }
         match (self.kind, &self.action) {
             (Kind::Error, _) => None,
             (_, Some(_)) => Some(self.shown + WITH_ACTION),
@@ -53,11 +58,33 @@ impl<A> Default for Notices<A> {
 }
 
 impl<A> Notices<A> {
-    /// The new notice replaces the shown one unless that is an error, which
-    /// waits underneath and comes back when the new one goes.
+    /// The new notice replaces the shown one unless that is an error or a
+    /// lasting notice, which waits underneath and comes back when the new
+    /// one goes.
     pub fn push(&mut self, kind: Kind, text: impl Into<String>, action: Option<Action<A>>, now: Instant) {
-        self.stack.retain(|notice| notice.kind == Kind::Error);
-        self.stack.push(Notice { kind, text: text.into(), action, shown: now });
+        self.add(kind, text.into(), action, now, false);
+    }
+
+    /// A notice that does not go by time, for a state that lasts until the
+    /// app withdraws it; another notice covers it only while that one shows.
+    pub fn push_lasting(
+        &mut self,
+        kind: Kind,
+        text: impl Into<String>,
+        action: Option<Action<A>>,
+        now: Instant,
+    ) {
+        self.add(kind, text.into(), action, now, true);
+    }
+
+    fn add(&mut self, kind: Kind, text: String, action: Option<Action<A>>, now: Instant, lasting: bool) {
+        self.stack.retain(|notice| notice.kind == Kind::Error || notice.lasting);
+        self.stack.push(Notice { kind, text, action, shown: now, lasting });
+    }
+
+    /// Takes away the notices whose action matches, shown or waiting.
+    pub fn withdraw(&mut self, matches: impl Fn(&A) -> bool) {
+        self.stack.retain(|notice| !notice.action.as_ref().is_some_and(|action| matches(&action.run)));
     }
 
     pub fn error(&mut self, text: impl Into<String>, now: Instant) {
@@ -153,5 +180,23 @@ mod tests {
         notices.push(Kind::Info, "closed", Some(Action { label: "Reopen".into(), run: 3 }), start);
         assert_eq!(notices.dismiss(), Some(3));
         assert_eq!(text(&mut notices, start), None);
+    }
+
+    #[test]
+    fn a_lasting_notice_stays_until_withdrawn() {
+        let start = Instant::now();
+        let mut notices = Notices::default();
+        let stop = Action { label: "Stop".into(), run: 9 };
+        notices.push_lasting(Kind::Info, "opening 5 of 20", Some(stop), start);
+        assert_eq!(notices.next_change(start), None);
+        assert_eq!(text(&mut notices, at(start, 60_000)).as_deref(), Some("opening 5 of 20"));
+
+        // Another notice covers it only while that one shows.
+        notices.push(Kind::Ok, "copied", None, at(start, 60_000));
+        assert_eq!(text(&mut notices, at(start, 60_000)).as_deref(), Some("copied"));
+        assert_eq!(text(&mut notices, at(start, 63_000)).as_deref(), Some("opening 5 of 20"));
+
+        notices.withdraw(|run| *run == 9);
+        assert_eq!(text(&mut notices, at(start, 63_000)), None);
     }
 }
