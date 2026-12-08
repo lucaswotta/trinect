@@ -163,6 +163,8 @@ pub struct View<'a> {
     pub expanded: &'a HashSet<String>,
     pub sort: (Sort, bool),
     pub show_hidden: bool,
+    /// The open folder and the filter of its items' names.
+    pub filter: Option<(&'a str, &'a str)>,
 }
 
 /// The rows of `dir` and of each open folder under it.
@@ -185,6 +187,12 @@ fn push_rows(rows: &mut Vec<Row>, dir: &str, depth: usize, dirs: &HashMap<String
         if !view.show_hidden && entry.is_hidden() {
             continue;
         }
+        if let Some((open, pattern)) = view.filter
+            && open == dir
+            && !name_matches(&entry.name, pattern)
+        {
+            continue;
+        }
         let expanded = entry.kind == EntryKind::Dir && view.expanded.contains(&entry.path);
         rows.push(Row::Entry { entry: entry.clone(), depth, expanded });
         if expanded {
@@ -194,6 +202,41 @@ fn push_rows(rows: &mut Vec<Row>, dir: &str, depth: usize, dirs: &HashMap<String
     if rows.len() == before {
         rows.push(Row::Note { depth, note: Note::Empty });
     }
+}
+
+/// Whether `name` passes the filter `pattern`, ignoring case: a part of
+/// the name, or the whole name when the pattern has `*` or `?`.
+pub fn name_matches(name: &str, pattern: &str) -> bool {
+    let (name, pattern) = (name.to_lowercase(), pattern.trim().to_lowercase());
+    if !pattern.contains(['*', '?']) {
+        return name.contains(&pattern);
+    }
+    let (name, pattern): (Vec<char>, Vec<char>) = (name.chars().collect(), pattern.chars().collect());
+    // The last `*` seen and the name position it was tried at: on a
+    // mismatch it takes one more character.
+    let (mut at, mut next) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while at < name.len() {
+        match pattern.get(next) {
+            Some('*') => {
+                star = Some((next, at));
+                next += 1;
+            }
+            Some(&c) if c == '?' || c == name[at] => {
+                at += 1;
+                next += 1;
+            }
+            _ => match star {
+                Some((star_at, tried)) => {
+                    next = star_at + 1;
+                    at = tried + 1;
+                    star = Some((star_at, tried + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[next..].iter().all(|&c| c == '*')
 }
 
 /// The index of the row of `path`.
@@ -370,6 +413,10 @@ mod tests {
     }
 
     fn sample() -> Vec<Row> {
+        filtered(None)
+    }
+
+    fn filtered(filter: Option<(&str, &str)>) -> Vec<Row> {
         let mut dirs = HashMap::new();
         dirs.insert(
             "/".to_string(),
@@ -390,7 +437,7 @@ mod tests {
         );
         dirs.insert("/vazia".to_string(), Listing::Loaded(Vec::new()));
         let expanded = HashSet::from(["/logs".to_string(), "/vazia".to_string()]);
-        flatten("/", &dirs, &View { expanded: &expanded, sort: (Sort::Name, true), show_hidden: false })
+        flatten("/", &dirs, &View { expanded: &expanded, sort: (Sort::Name, true), show_hidden: false, filter })
     }
 
     fn paths(rows: &[Row]) -> Vec<&str> {
@@ -488,6 +535,26 @@ mod tests {
         selection.all(&rows);
         let names: Vec<String> = selection.entries(&rows).into_iter().map(|entry| entry.path).collect();
         assert_eq!(names, ["/logs", "/vazia", "/a.txt", "/b.log"]);
+    }
+
+    #[test]
+    fn the_filter_keeps_matching_names_of_the_open_folder() {
+        assert_eq!(paths(&filtered(Some(("/", "B.L")))), ["/b.log"]);
+        assert_eq!(paths(&filtered(Some(("/", "*.log")))), ["/b.log"]);
+        // Inside another folder the filter does not apply.
+        assert_eq!(paths(&filtered(Some(("/logs", "app-1*")))), ["/logs", "/logs/app-10.log", "/vazia", "-", "/a.txt", "/b.log"]);
+        assert_eq!(paths(&filtered(Some(("/", "nada")))), ["-"]);
+    }
+
+    #[test]
+    fn wildcards_cover_the_whole_name() {
+        assert!(name_matches("syslog.2.gz", "*.gz"));
+        assert!(name_matches("syslog.2.gz", "sys*.?.gz"));
+        assert!(name_matches("a.gz", "*"));
+        assert!(!name_matches("syslog.gz.bak", "*.gz"));
+        assert!(!name_matches("syslog.2.gz", "sys?.gz"));
+        assert!(name_matches("App.LOG", "app"));
+        assert!(name_matches("abcbc", "*bc"));
     }
 
     #[test]

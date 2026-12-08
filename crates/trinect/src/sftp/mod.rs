@@ -202,6 +202,8 @@ pub struct SftpColumn {
     /// The folder of the path field, open in the tree.
     path: Option<String>,
     path_input: String,
+    /// Keeps the items of the open folder whose names match.
+    filter: String,
     sort: (Sort, bool),
     /// Size, modified, permissions and owner shown.
     columns: [bool; 4],
@@ -265,6 +267,7 @@ impl SftpColumn {
             root: None,
             path: None,
             path_input: String::new(),
+            filter: String::new(),
             sort: (Sort::Name, true),
             columns: [true, false, false, false],
             dirs: HashMap::new(),
@@ -809,7 +812,13 @@ impl SftpColumn {
         if let Some(rows) = &self.rows {
             return Arc::clone(rows);
         }
-        let view = tree::View { expanded: &self.expanded, sort: self.sort, show_hidden: self.show_hidden };
+        let filter = self.path.as_deref().filter(|_| !self.filter.trim().is_empty());
+        let view = tree::View {
+            expanded: &self.expanded,
+            sort: self.sort,
+            show_hidden: self.show_hidden,
+            filter: filter.map(|open| (open, self.filter.as_str())),
+        };
         let rows = Arc::new(match &self.root {
             Some(root) => tree::flatten(root, &self.dirs, &view),
             None => Vec::new(),
@@ -1054,6 +1063,17 @@ impl SftpColumn {
             && !self.path_input.is_empty()
         {
             self.go_typed();
+        }
+        ui.add_space(style::SPACE_1);
+        let filter = bar::field(
+            ui,
+            egui::TextEdit::singleline(&mut self.filter)
+                .desired_width(f32::INFINITY)
+                .hint_text(t!("sftp-filter-hint")),
+        )
+        .on_hover_text(t!("sftp-filter-tip"));
+        if filter.changed() {
+            self.rows = None;
         }
     }
 
