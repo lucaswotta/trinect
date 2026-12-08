@@ -95,6 +95,7 @@ fn remove_stale(base: &Path) {
 /// another local user made there first could be read, or its copy swapped
 /// and then sent to the server.
 fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
