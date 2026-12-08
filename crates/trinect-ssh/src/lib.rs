@@ -137,6 +137,11 @@ pub struct Config {
     pub jump: Option<Box<Config>>,
 }
 
+/// Unanswered keepalives a connection survives, sent this far apart: about
+/// 35 seconds of silence end it.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEPALIVE_MAX: usize = 6;
+
 /// `connect_timeout` of a new `Config`.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -297,10 +302,13 @@ impl Connection {
     {
         let target = format!("{}:{}", config.host, config.port);
         let ssh_config = Arc::new(client::Config {
-            // Two missed keepalives a second apart end the connection, so a
-            // dead link is noticed while the VNC watchdog is still waiting.
-            keepalive_interval: Some(Duration::from_secs(1)),
-            keepalive_max: 2,
+            // The terminals and SFTP share this connection, and a shell
+            // whose connection ends gets SIGHUP: a pause of a few seconds
+            // (Wi-Fi roaming, a saturated uplink) must not end it. A dead
+            // link for the screen is found sooner by `Link::tunnel`, which
+            // pings when the VNC watchdog dials again.
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
+            keepalive_max: KEEPALIVE_MAX,
             nodelay: true,
             ..client::Config::default()
         });

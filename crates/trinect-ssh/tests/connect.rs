@@ -233,6 +233,56 @@ async fn replaced_connection_still_times_out_a_hanging_target() {
     assert!(!link.connection().await.unwrap().same_as(&first));
 }
 
+/// Forwards to `target`; while `paused` is set no byte passes either way,
+/// and they all pass once it is cleared, like a link that stalls.
+async fn pausing_proxy(target: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let paused = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&paused);
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let (client_read, client_write) = client.into_split();
+            let (server_read, server_write) = server.into_split();
+            tokio::spawn(stalling_pipe(client_read, server_write, Arc::clone(&flag)));
+            tokio::spawn(stalling_pipe(server_read, client_write, Arc::clone(&flag)));
+        }
+    });
+    (port, paused)
+}
+
+async fn stalling_pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, paused: Arc<AtomicBool>) {
+    let mut buffer = [0u8; 4096];
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        while paused.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_few_silent_seconds_keep_the_connection() {
+    let (port, paused) = pausing_proxy(start_server("host_a", ALL_METHODS).await).await;
+    let echo = start_echo().await;
+    let dir = TempDir::new("stall");
+    let config = Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+    let connection = Connection::open(&config, accept_all()).await.unwrap();
+
+    // `docker pause` of the server for 4 s ended the connection, and with
+    // it every shell of the session.
+    paused.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!connection.is_closed());
+    paused.store(false, Ordering::SeqCst);
+    assert_echo(&connection, echo).await;
+    assert!(!connection.is_closed());
+}
+
 #[tokio::test]
 async fn silent_server_times_out() {
     // Accepts TCP and never sends the SSH banner, like a frozen host.
