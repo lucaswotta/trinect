@@ -159,6 +159,7 @@ fn problem(problem: &transfer::Problem) -> String {
             t!("sftp-job-local-changed", done = done.to_string(), total = total.to_string())
         }
         Problem::Refused(refusal) => refused(*refusal),
+        Problem::Ssh(error) => crate::failure::ssh_error(error),
         Problem::Other(error) => error.clone(),
     }
 }
@@ -2696,6 +2697,10 @@ mod tests {
         assert_eq!(problem(&short), "3 de 8 bytes recebidos");
         let denied = Problem::Refused(trinect_ssh::SftpRefusal::Denied);
         assert_ne!(problem(&denied), denied.to_string());
+        // A reconnect inside the queue fails with an SSH error, worded by the
+        // app like any other.
+        let timeout = Problem::Ssh(std::sync::Arc::new(trinect_ssh::Error::Timeout("10.0.0.1:22".into())));
+        assert_eq!(problem(&timeout), "tempo esgotado ao conectar em 10.0.0.1:22");
     }
 
     #[test]

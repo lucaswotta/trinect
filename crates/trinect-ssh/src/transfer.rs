@@ -62,7 +62,7 @@ pub enum JobState {
 
 /// Why an attempt failed, with its data, so the app words it in the
 /// language of its interface; `Display` is the English text.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Problem {
     #[error("{0} does not exist on the server")]
     Missing(String),
@@ -72,10 +72,34 @@ pub enum Problem {
     LocalChanged { done: u64, total: u64 },
     #[error("SFTP: the server refused ({0:?})")]
     Refused(SftpRefusal),
-    /// An error of SSH, SFTP or the local disk, as its library words it.
+    /// The SSH error itself, so a reconnect that times out or is refused
+    /// reads in the interface language; shared because it is not `Clone`.
+    #[error("{0}")]
+    Ssh(Arc<Error>),
+    /// An error of the local or remote disk, as the system words it.
     #[error("{0}")]
     Other(String),
 }
+
+/// Two SSH errors are the same failure only when they are the same value:
+/// `Error` holds library errors with no equality.
+impl PartialEq for Problem {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Problem::Missing(a), Problem::Missing(b)) => a == b,
+            (Problem::Incomplete { done, total }, Problem::Incomplete { done: d, total: t })
+            | (Problem::LocalChanged { done, total }, Problem::LocalChanged { done: d, total: t }) => {
+                (done, total) == (d, t)
+            }
+            (Problem::Refused(a), Problem::Refused(b)) => a == b,
+            (Problem::Ssh(a), Problem::Ssh(b)) => Arc::ptr_eq(a, b),
+            (Problem::Other(a), Problem::Other(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Problem {}
 
 impl JobState {
     pub fn is_finished(&self) -> bool {
@@ -251,11 +275,12 @@ enum Failure {
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
+        let retryable = error.is_retryable();
         let problem = match error.sftp_refusal() {
             Some(refusal) => Problem::Refused(refusal),
-            None => Problem::Other(error.to_string()),
+            None => Problem::Ssh(Arc::new(error)),
         };
-        if error.is_retryable() { Failure::Retry(problem) } else { Failure::Fatal(problem) }
+        if retryable { Failure::Retry(problem) } else { Failure::Fatal(problem) }
     }
 }
 
@@ -567,6 +592,16 @@ mod tests {
         queue.clear_finished();
         assert_eq!(queue.jobs().len(), 1);
         assert_eq!(queue.jobs()[0].id, second);
+    }
+
+    #[test]
+    fn an_ssh_failure_keeps_its_variant() {
+        let Failure::Retry(Problem::Ssh(error)) = Failure::from(Error::Timeout("10.0.0.1:22".into())) else {
+            panic!("a timeout is retried with the SSH error itself");
+        };
+        assert!(matches!(*error, Error::Timeout(ref address) if address == "10.0.0.1:22"));
+        let refused = Error::AuthFailed { user: "ops".into(), tried: Vec::new() };
+        assert!(matches!(Failure::from(refused), Failure::Fatal(Problem::Ssh(_))));
     }
 
     #[test]
