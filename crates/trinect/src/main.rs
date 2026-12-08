@@ -655,13 +655,22 @@ impl Trinect {
     /// `catalog.toml` keeps only this person's connections; each team part
     /// goes to its own `local.toml`.
     fn save_catalog(&mut self) {
-        let (Some(dir), Some(file)) = (&self.config_dir, &mut self.catalog_file) else { return };
-        let personal = file.save(&self.catalog.personal());
+        let Some(file) = &mut self.catalog_file else { return };
+        let personal = match file.save(&self.catalog.personal()) {
+            Ok(saved) => {
+                if let Some(merged) = saved.merged {
+                    self.adopt_catalog(merged);
+                }
+                Ok(saved.kept)
+            }
+            Err(error) => Err(error),
+        };
+        let Some(dir) = &self.config_dir else { return };
         let teams = self.catalog.teams.iter().filter(|source| !self.unloaded_teams.contains(&source.id)).map(
             |source| team::save_local(&team::dir(dir, &source.id), &team::part(&self.catalog, &source.id)),
         );
         let teams = teams.collect::<Result<(), String>>();
-        for saved in [personal.map(|saved| self.notify_kept(saved)), teams] {
+        for saved in [personal.map(|kept| self.notify_kept(kept)), teams] {
             if let Err(error) = saved {
                 self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now());
             }
@@ -675,15 +684,44 @@ impl Trinect {
         self.saved_prefs = self.prefs.clone();
         let Some(file) = &mut self.prefs_file else { return };
         match file.save(&self.prefs) {
-            Ok(saved) => self.notify_kept(saved),
+            Ok(saved) => {
+                if let Some(merged) = saved.merged {
+                    self.saved_prefs = merged.clone();
+                    self.prefs = merged;
+                }
+                self.notify_kept(saved.kept);
+            }
             Err(error) => self.notices.error(t!("app-settings-not-saved", error = error), Instant::now()),
         }
     }
 
+    /// Takes the personal catalog merged with what another window wrote,
+    /// with the team parts this window has in memory.
+    fn adopt_catalog(&mut self, mut merged: Catalog) {
+        for source in merged.teams.clone() {
+            if self.catalog.teams.iter().any(|known| known.id == source.id) {
+                team::attach(&mut merged, &source.id, &team::part(&self.catalog, &source.id));
+                continue;
+            }
+            let Some(dir) = &self.config_dir else { continue };
+            match team::load_local(&team::dir(dir, &source.id)) {
+                Ok(part) => team::attach(&mut merged, &source.id, &part),
+                Err(error) => {
+                    self.notices.error(
+                        t!("team-local-unreadable", team = source.name, error = error),
+                        Instant::now(),
+                    );
+                    self.unloaded_teams.push(source.id);
+                }
+            }
+        }
+        self.catalog = merged;
+    }
+
     /// Says where a file that did not load at startup was copied before
     /// the first save wrote over it.
-    fn notify_kept(&mut self, saved: catalog::Saved) {
-        let Some(kept) = saved.kept else { return };
+    fn notify_kept(&mut self, kept: Option<PathBuf>) {
+        let Some(kept) = kept else { return };
         let path = kept.display().to_string();
         let copy = notices::Action { label: t!("app-copy-path"), run: NoticeAction::Copy(path.clone()) };
         self.notices.push(NoticeKind::Warn, t!("app-file-kept", path = path), Some(copy), Instant::now());

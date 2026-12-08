@@ -415,6 +415,64 @@ impl Catalog {
         count
     }
 
+    /// Three-way merge by connection id, group and command list: whatever
+    /// `mine` changed since `base` wins, the rest comes from `theirs`.
+    pub fn rebase(base: &Catalog, mine: &Catalog, theirs: &Catalog) -> Catalog {
+        fn pick<'a, T: PartialEq>(
+            base: Option<&'a T>,
+            mine: Option<&'a T>,
+            theirs: Option<&'a T>,
+        ) -> Option<&'a T> {
+            if mine == base { theirs } else { mine }
+        }
+        fn by_group<V: Clone + PartialEq>(
+            base: &BTreeMap<String, V>,
+            mine: &BTreeMap<String, V>,
+            theirs: &BTreeMap<String, V>,
+        ) -> BTreeMap<String, V> {
+            mine.keys()
+                .chain(theirs.keys())
+                .filter_map(|key| {
+                    let chosen = pick(base.get(key), mine.get(key), theirs.get(key));
+                    chosen.map(|value| (key.clone(), value.clone()))
+                })
+                .collect()
+        }
+        let mut ids: Vec<&str> = theirs.connections.iter().map(|c| c.id.as_str()).collect();
+        ids.extend(mine.connections.iter().map(|c| c.id.as_str()).filter(|id| theirs.get(id).is_none()));
+        let connections = ids
+            .into_iter()
+            .filter_map(|id| pick(base.get(id), mine.get(id), theirs.get(id)).cloned())
+            .collect();
+        let has = |catalog: &Catalog, folder: &String| catalog.folders.contains(folder);
+        let folders = mine
+            .folders
+            .iter()
+            .chain(&theirs.folders)
+            .filter(|folder| {
+                if has(mine, folder) == has(base, folder) { has(theirs, folder) } else { has(mine, folder) }
+            })
+            .cloned()
+            .collect();
+        fn whole<'a, T: PartialEq>(base: &'a T, mine: &'a T, theirs: &'a T) -> &'a T {
+            if mine == base { theirs } else { mine }
+        }
+        let mut merged = Catalog {
+            folders,
+            folder_colors: by_group(&base.folder_colors, &mine.folder_colors, &theirs.folder_colors),
+            folder_credentials: by_group(
+                &base.folder_credentials,
+                &mine.folder_credentials,
+                &theirs.folder_credentials,
+            ),
+            connections,
+            commands: whole(&base.commands, &mine.commands, &theirs.commands).clone(),
+            teams: whole(&base.teams, &mine.teams, &theirs.teams).clone(),
+        };
+        merged.normalize();
+        merged
+    }
+
     /// Every folder and its parents listed once, sorted.
     pub fn normalize(&mut self) {
         for connection in &mut self.connections {
@@ -615,7 +673,10 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(describe)?;
     }
-    let temporary = path.with_extension("toml.tmp");
+    // One per process: two Trinect windows saving at once must not swap
+    // each other's half-written file.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     std::fs::write(&temporary, text).map_err(describe)?;
     std::fs::rename(&temporary, path).map_err(describe)
 }
@@ -625,6 +686,9 @@ pub trait Stored: Clone + Default {
     /// A missing file is the default value.
     fn load(path: &Path) -> Result<Self, String>;
     fn save(&self, path: &Path) -> Result<(), String>;
+    /// Three-way merge for a file another window wrote since this one read
+    /// it: what `mine` changed since `base` wins, the rest is `theirs`.
+    fn rebase(base: &Self, mine: &Self, theirs: &Self) -> Self;
 }
 
 impl Stored for Catalog {
@@ -635,46 +699,84 @@ impl Stored for Catalog {
     fn save(&self, path: &Path) -> Result<(), String> {
         Catalog::save(self, path)
     }
+
+    fn rebase(base: &Self, mine: &Self, theirs: &Self) -> Self {
+        Catalog::rebase(base, mine, theirs)
+    }
 }
 
 /// What a save did besides writing.
-#[derive(Debug, Default)]
-pub struct Saved {
+#[derive(Debug)]
+pub struct Saved<T> {
+    /// Another Trinect window wrote the file since this one read it: both
+    /// sides merged, which is what was written and what the app shows now.
+    pub merged: Option<T>,
     /// The file there had not loaded and was copied here first.
     pub kept: Option<PathBuf>,
 }
 
-/// `catalog.toml` or `preferences.toml` as this process read it.
+/// When and how big a file was, to tell whether someone else wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Stamp { modified: metadata.modified().ok(), len: metadata.len() })
+}
+
+/// `catalog.toml` or `preferences.toml` as this process last read or wrote
+/// it. Each window keeps the whole file in memory, so a save checks first
+/// whether another one wrote it in between.
 #[derive(Debug)]
 pub struct Store<T> {
     path: PathBuf,
+    /// What the file held then, the base of the merge.
+    base: T,
+    stamp: Option<Stamp>,
     /// The file did not load (bad syntax, a value of a later version, no
     /// permission): the app runs on the defaults, and the first save copies
     /// the file aside so those defaults never replace it unseen.
     unreadable: bool,
-    value: std::marker::PhantomData<T>,
 }
 
 impl<T: Stored> Store<T> {
     /// Reads the file; when it does not load, the value is the default and
     /// the error says why.
     pub fn open(path: PathBuf) -> (Self, T, Option<String>) {
+        let stamp = stamp(&path);
         let (value, error) = match T::load(&path) {
             Ok(value) => (value, None),
             Err(error) => (T::default(), Some(error)),
         };
-        let store = Self { path, unreadable: error.is_some(), value: std::marker::PhantomData };
+        let store = Self { path, base: value.clone(), stamp, unreadable: error.is_some() };
         (store, value, error)
     }
 
-    pub fn save(&mut self, value: &T) -> Result<Saved, String> {
-        let mut saved = Saved::default();
+    pub fn save(&mut self, mine: &T) -> Result<Saved<T>, String> {
+        let mut saved = Saved { merged: None, kept: None };
+        // A file gone since is not read as everything deleted: `mine` is
+        // written back.
+        if let Some(now) = stamp(&self.path)
+            && !self.unreadable
+            && Some(now) != self.stamp
+        {
+            match T::load(&self.path) {
+                Ok(theirs) => saved.merged = Some(T::rebase(&self.base, mine, &theirs)),
+                Err(_) => self.unreadable = true,
+            }
+        }
         if self.unreadable {
             // Nothing is written while the copy fails: the file stays as it is.
             saved.kept = keep_aside(&self.path)?;
             self.unreadable = false;
         }
-        value.save(&self.path)?;
+        let written = saved.merged.as_ref().unwrap_or(mine);
+        written.save(&self.path)?;
+        self.base = written.clone();
+        self.stamp = stamp(&self.path);
         Ok(saved)
     }
 }
@@ -926,6 +1028,54 @@ mod tests {
         assert_eq!(Catalog::load(&path).unwrap().connections.len(), 1);
         assert!(store.save(&mine).unwrap().kept.is_none(), "one copy, before the first save");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_saving_the_same_catalog_keep_both_changes() {
+        let dir = std::env::temp_dir().join(format!("trinect-two-windows-{}", std::process::id()));
+        let path = dir.join("catalog.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = Catalog { connections: vec![machine("A", "Rede", &[])], ..Catalog::default() };
+        start.save(&path).unwrap();
+        let (mut first, mut first_catalog, _) = Store::<Catalog>::open(path.clone());
+        let (mut second, mut second_catalog, _) = Store::<Catalog>::open(path.clone());
+        first_catalog.upsert(Connection { id: "x".into(), ..machine("X", "Lab", &[]) });
+        assert!(first.save(&first_catalog).unwrap().merged.is_none());
+        let a = second_catalog.connections[0].id.clone();
+        second_catalog.connections[0].last_used = Some(1_764_500_000);
+        second_catalog.folders.push("Vazio".into());
+        let merged = second.save(&second_catalog).unwrap().merged.expect("the other window wrote it");
+        let on_disk = Catalog::load(&path).unwrap();
+        assert_eq!(merged, on_disk);
+        assert!(on_disk.get("x").is_some(), "the connection of the first window stays");
+        assert_eq!(on_disk.get(&a).unwrap().last_used, Some(1_764_500_000));
+        assert!(
+            on_disk.folders.contains(&"Vazio".to_string()) && on_disk.folders.contains(&"Lab".to_string())
+        );
+        assert!(first.save(&first_catalog).unwrap().merged.is_some(), "and the first one sees the second");
+        assert_eq!(Catalog::load(&path).unwrap().get(&a).unwrap().last_used, Some(1_764_500_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rebase_takes_mine_where_it_changed_and_theirs_elsewhere() {
+        let base = Catalog {
+            connections: vec![machine("A", "", &[]), machine("B", "", &[]), machine("C", "", &[])],
+            ..Catalog::default()
+        };
+        let (a, b, c) =
+            (base.connections[0].id.clone(), base.connections[1].id.clone(), base.connections[2].id.clone());
+        let mut mine = base.clone();
+        mine.remove(&a);
+        mine.connections.iter_mut().find(|x| x.id == b).unwrap().host = "mine".into();
+        let mut theirs = base.clone();
+        theirs.connections.iter_mut().find(|x| x.id == c).unwrap().host = "theirs".into();
+        theirs.folder_colors.insert("Rede".into(), "#3b82f6".into());
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        assert!(merged.get(&a).is_none());
+        assert_eq!(merged.get(&b).unwrap().host, "mine");
+        assert_eq!(merged.get(&c).unwrap().host, "theirs");
+        assert_eq!(merged.folder_colors.len(), 1);
     }
 
     #[test]
