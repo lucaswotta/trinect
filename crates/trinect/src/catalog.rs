@@ -505,8 +505,11 @@ impl Catalog {
             ),
             view_only_folders: {
                 let list = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
-                let (base, mine, theirs) =
-                    (list(&base.view_only_folders), list(&mine.view_only_folders), list(&theirs.view_only_folders));
+                let (base, mine, theirs) = (
+                    list(&base.view_only_folders),
+                    list(&mine.view_only_folders),
+                    list(&theirs.view_only_folders),
+                );
                 by_item(&base, &mine, &theirs).into_iter().collect()
             },
             connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id),
