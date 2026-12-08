@@ -219,9 +219,11 @@ pub struct Session {
     /// Security type in use, e.g. "VNC" or "VeNCrypt X509Vnc".
     pub security: String,
     /// Whether the security type encrypts the whole session with a checked
-    /// server identity (VeNCrypt, or RA2 and RA2-256 with
+    /// server identity (the VeNCrypt X509 subtypes, whose certificate the
+    /// configured CA verified, or RA2 and RA2-256 with
     /// `Config::server_key_check`), so the link is private without an SSH
-    /// tunnel.
+    /// tunnel. The VeNCrypt TLS subtypes accept any certificate and do not
+    /// count.
     pub encrypted: bool,
     pub framebuffer: Arc<Mutex<Framebuffer>>,
     /// Shape of the remote cursor; `None` until the server sends one.
@@ -578,10 +580,10 @@ async fn authenticate(
             Ok((stream, "VNC".into(), false))
         }
         SECURITY_VENCRYPT => {
-            let (stream, subtype) = vencrypt::negotiate(stream, config).await?;
+            let (stream, subtype, verified) = vencrypt::negotiate(stream, config).await?;
             let mut stream = stream;
             check_security_result(&mut stream, minor).await?;
-            Ok((stream, format!("VeNCrypt {subtype}"), true))
+            Ok((stream, format!("VeNCrypt {subtype}"), verified))
         }
         RA2 | RA2NE | RA2_256 | RA2NE_256 => {
             let mut stream = ra2::negotiate(stream, security, config).await?;
