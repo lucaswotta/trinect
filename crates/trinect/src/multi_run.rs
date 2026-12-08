@@ -17,8 +17,24 @@ pub const TIMEOUT: Duration = Duration::from_secs(120);
 const DANGER: &[&str] = &["sudo", "rm", "reboot", "shutdown", "halt", "poweroff", "dd"];
 const SYSTEMCTL_DANGER: &[&str] = &["restart", "stop", "reboot", "poweroff"];
 
+/// What may come right before a command: `\rm` skips an alias and a
+/// backquote opens a command substitution.
 fn separates(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')
+    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '`' | '\\')
+}
+
+/// Each word that starts at a separator: where it starts, the word up to a
+/// space or backquote, and its name without the folders of a path, as
+/// `/usr/bin/rm` runs `rm`.
+fn words(command: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    command.char_indices().filter_map(move |(start, _)| {
+        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
+        if !at_word {
+            return None;
+        }
+        let word = command[start..].split(|c: char| c.is_whitespace() || c == '`').next().unwrap_or("");
+        Some((start, word, word.rsplit('/').next().unwrap_or(word)))
+    })
 }
 
 /// The dangerous words of `command`, in order and once each: a word of
@@ -26,12 +42,7 @@ fn separates(c: char) -> bool {
 /// `systemctl restart`, `stop`, `reboot` or `poweroff`.
 pub fn danger_words(command: &str) -> Vec<String> {
     let mut found: Vec<(usize, String)> = Vec::new();
-    for (start, _) in command.char_indices() {
-        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
-        if !at_word {
-            continue;
-        }
-        let word = command[start..].split(char::is_whitespace).next().unwrap_or("");
+    for (start, _, word) in words(command) {
         let mkfs = word == "mkfs"
             || word
                 .strip_prefix("mkfs.")
@@ -64,10 +75,8 @@ pub fn danger_words(command: &str) -> Vec<String> {
 
 /// `sudo` followed by a space: the review asks for its password.
 pub fn has_sudo(command: &str) -> bool {
-    command.char_indices().any(|(start, _)| {
-        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
-        at_word
-            && command[start..].strip_prefix("sudo").is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    words(command).any(|(start, word, name)| {
+        name == "sudo" && command[start + word.len()..].starts_with(char::is_whitespace)
     })
 }
 
@@ -359,6 +368,22 @@ mod tests {
         assert!(has_sudo("cd /; sudo -n true"));
         assert!(!has_sudo("sudo"));
         assert!(!has_sudo("visudo -c"));
+    }
+
+    #[test]
+    fn a_path_backquote_or_backslash_does_not_hide_the_command() {
+        assert_eq!(words("/usr/bin/rm -rf /srv"), ["rm"]);
+        assert_eq!(words("/sbin/reboot"), ["reboot"]);
+        assert_eq!(words("echo `rm x`"), ["rm"]);
+        assert_eq!(words("`reboot`"), ["reboot"]);
+        assert_eq!(words("\\rm x"), ["rm"]);
+        assert_eq!(words("/sbin/mkfs.ext4 /dev/sdb1"), ["mkfs.ext4"]);
+        assert_eq!(words("/usr/bin/sudo cmd"), ["sudo"]);
+        assert!(words("ls /usr/bin/rmdir").is_empty());
+        assert!(has_sudo("/usr/bin/sudo cmd"));
+        assert!(has_sudo("echo `sudo id`"));
+        assert!(has_sudo("\\sudo id"));
+        assert!(!has_sudo("/usr/bin/visudo -c"));
     }
 
     fn machines(count: usize) -> Runs {
