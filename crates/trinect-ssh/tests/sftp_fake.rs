@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use trinect_ssh::transfer::{Direction, Job, JobState, Request};
 use trinect_ssh::{Config, Connection, Link, Transfers};
 
+type Change = Box<dyn FnOnce(&mut Disk) + Send>;
+
 #[derive(Default)]
 struct Disk {
     /// Contents and permission bits.
@@ -25,7 +27,7 @@ struct Disk {
     /// Each file created by an open, with the permissions it asked for.
     created: Vec<(String, Option<u32>)>,
     /// Runs on the first open of this path, as a file changing under a copy.
-    on_open: Option<(String, Box<dyn FnOnce(&mut Disk) + Send>)>,
+    on_open: Option<(String, Change)>,
 }
 
 impl Disk {
