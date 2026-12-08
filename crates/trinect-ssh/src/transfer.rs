@@ -6,7 +6,7 @@
 //! that part, unless the source changed in between.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -66,6 +66,31 @@ impl JobState {
     }
 }
 
+/// Where a job writes its file until it is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Local(PathBuf),
+    Remote(String),
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Part::Local(path) => write!(f, "{}", path.display()),
+            Part::Remote(path) => f.write_str(path),
+        }
+    }
+}
+
+impl Request {
+    pub fn part(&self) -> Part {
+        match self.direction {
+            Direction::Download => Part::Local(local_part(&self.local)),
+            Direction::Upload => Part::Remote(format!("{}{PART_SUFFIX}", self.remote)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: u64,
@@ -79,6 +104,16 @@ pub struct Job {
     /// different source is discarded.
     source: Option<Stamp>,
     cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// The part a failed or cancelled job leaves for a retry. Only an
+    /// attempt that got as far as truncating it owns it: before that, a
+    /// file of that name is someone else's.
+    pub fn left_part(&self) -> Option<Part> {
+        let stopped = matches!(self.state, JobState::Failed(_) | JobState::Cancelled);
+        (stopped && self.source.is_some()).then(|| self.request.part())
+    }
 }
 
 /// The jobs and their states, without I/O.
@@ -172,13 +207,41 @@ impl Queue {
         }
     }
 
-    pub fn clear_finished(&mut self) {
-        self.jobs.retain(|job| !job.state.is_finished());
+    /// Takes the finished jobs off the list and returns the parts they
+    /// leave, which no retry will use any more, with the id of their job.
+    pub fn clear_finished(&mut self) -> Vec<(u64, Part)> {
+        self.take(|_| true)
     }
 
-    /// Takes one finished job off the list; one still to run stays.
-    pub fn remove(&mut self, id: u64) {
-        self.jobs.retain(|job| job.id != id || !job.state.is_finished());
+    /// Takes one finished job off the list, as [`Queue::clear_finished`];
+    /// one still to run stays.
+    pub fn remove(&mut self, id: u64) -> Vec<(u64, Part)> {
+        self.take(|job| job.id == id)
+    }
+
+    fn take(&mut self, chosen: impl Fn(&Job) -> bool) -> Vec<(u64, Part)> {
+        let (taken, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.jobs)
+            .into_iter()
+            .partition(|job| job.state.is_finished() && chosen(job));
+        self.jobs = kept;
+        // A job left in the list to the same destination still resumes
+        // from that part.
+        let in_use: Vec<Part> = self
+            .jobs
+            .iter()
+            .filter(|job| job.state != JobState::Done)
+            .map(|job| job.request.part())
+            .collect();
+        let mut parts: Vec<(u64, Part)> = Vec::new();
+        for job in taken {
+            if let Some(part) = job.left_part()
+                && !in_use.contains(&part)
+                && !parts.iter().any(|(_, seen)| *seen == part)
+            {
+                parts.push((job.id, part));
+            }
+        }
+        parts
     }
 }
 
@@ -279,6 +342,8 @@ fn local_stamp(metadata: &std::fs::Metadata) -> Stamp {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Notify,
+    /// The id of the job whose attempt runs, 0 between attempts.
+    copying: AtomicU64,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -298,6 +363,8 @@ impl Shared {
 pub struct Transfers {
     shared: Arc<Shared>,
     worker: JoinHandle<()>,
+    link: Arc<Link>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Transfers {
@@ -310,10 +377,11 @@ impl Transfers {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
+            copying: AtomicU64::new(0),
             on_change: Box::new(on_change),
         });
-        let worker = runtime.spawn(work(link, Arc::clone(&shared)));
-        Self { shared, worker }
+        let worker = runtime.spawn(work(Arc::clone(&link), Arc::clone(&shared)));
+        Self { shared, worker, link, runtime: runtime.clone() }
     }
 
     pub fn push(&self, request: Request) -> u64 {
@@ -336,12 +404,50 @@ impl Transfers {
         self.shared.wake.notify_one();
     }
 
+    /// Takes the finished jobs off the list and deletes the parts that
+    /// failed or cancelled ones left, here or on the server.
     pub fn clear_finished(&self) {
-        self.shared.update(Queue::clear_finished);
+        let mut parts = Vec::new();
+        self.shared.update(|queue| parts = queue.clear_finished());
+        self.discard(parts);
     }
 
+    /// Takes a finished job off the list and deletes the part it left.
     pub fn remove(&self, id: u64) {
-        self.shared.update(|queue| queue.remove(id));
+        let mut parts = Vec::new();
+        self.shared.update(|queue| parts = queue.remove(id));
+        self.discard(parts);
+    }
+
+    fn discard(&self, parts: Vec<(u64, Part)>) {
+        if parts.is_empty() {
+            return;
+        }
+        let (link, shared) = (Arc::clone(&self.link), Arc::clone(&self.shared));
+        self.runtime.spawn(async move {
+            // A job cancelled in the middle of a chunk writes its part until
+            // the chunk ends, and Windows refuses to delete an open file.
+            while parts.iter().any(|(id, _)| *id == shared.copying.load(Ordering::Relaxed)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let mut session = None;
+            for (_, part) in parts {
+                let result = match &part {
+                    Part::Local(path) => {
+                        tokio::fs::remove_file(path).await.map_err(|error| error.to_string())
+                    }
+                    Part::Remote(path) => match open(&link, &mut session).await {
+                        Ok(sftp) => sftp.remove(path).await.map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                };
+                // A part that stays only takes room; the user may have
+                // deleted it already.
+                if let Err(error) = result {
+                    log::warn!("{part} was not deleted: {error}");
+                }
+            }
+        });
     }
 }
 
@@ -359,6 +465,7 @@ async fn work(link: Arc<Link>, shared: Arc<Shared>) {
             continue;
         };
         (shared.on_change)();
+        shared.copying.store(job.id, Ordering::Relaxed);
         let mut attempt = 0;
         let state = loop {
             attempt += 1;
@@ -385,6 +492,7 @@ async fn work(link: Arc<Link>, shared: Arc<Shared>) {
                 }
             }
         };
+        shared.copying.store(0, Ordering::Relaxed);
         shared.update(|queue| queue.report(job.id, &job.cancel, state));
     }
 }
@@ -568,6 +676,39 @@ mod tests {
         queue.remove(first);
         queue.remove(second);
         assert_eq!(queue.jobs().iter().map(|job| job.id).collect::<Vec<_>>(), [second]);
+    }
+
+    #[test]
+    fn removing_a_stopped_job_gives_back_the_part_it_wrote() {
+        let mut queue = Queue::default();
+        let stamp = Stamp { size: 10, modified: Some(1) };
+        let upload =
+            Request { direction: Direction::Upload, local: PathBuf::from("a"), remote: "/srv/a".into() };
+        let (started, never, again, done) = (
+            queue.push(request("a")),
+            queue.push(request("b")),
+            queue.push(upload.clone()),
+            queue.push(request("c")),
+        );
+        for id in [started, again, done] {
+            queue.start_next();
+            queue.started(id, 0, stamp);
+        }
+        queue.set_state(started, JobState::Failed("rede".into()));
+        // Cancelled before its first attempt: a `b.part` is not its own.
+        queue.cancel(never);
+        queue.cancel(again);
+        queue.set_state(done, JobState::Done);
+        // The same upload queued again resumes from the part.
+        let retried = queue.push(upload);
+
+        let mut parts = queue.clear_finished();
+        parts.sort_by_key(|(id, _)| *id);
+        assert_eq!(parts, [(started, Part::Local(PathBuf::from("a.part")))]);
+        assert_eq!(queue.jobs().iter().map(|job| job.id).collect::<Vec<_>>(), [retried]);
+
+        queue.cancel(retried);
+        assert_eq!(queue.remove(retried), [], "the retry never started");
     }
 
     #[test]

@@ -48,7 +48,7 @@ sftp-drop-to-upload = Solte para enviar para
     { $dir }
 sftp-transfers = Transferências
 sftp-clear = Limpar
-sftp-clear-hint = Tirar da lista as que terminaram
+sftp-clear-hint = Tirar da lista as que terminaram e apagar o .part das que pararam
 sftp-open-folder = Abrir pasta
 sftp-open-folder-hint = Abrir a pasta no gerenciador de arquivos
 sftp-transfers-empty = Arraste arquivos do computador para a árvore, ou use Baixar no menu de um item.
@@ -120,6 +120,8 @@ sftp-create = Criar
 sftp-rename-apply = Renomear
 sftp-busy-download = download de { $name }
 sftp-busy-upload = envio de { $name }
+sftp-busy-part-local = { $path } incompleto, que fica no computador
+sftp-busy-part-remote = { $path } incompleto, que fica no servidor
 sftp-selected = { $count ->
     [one] 1 selecionado
    *[other] { $count } selecionados
@@ -133,7 +135,7 @@ sftp-path-failed = { $path } não abriu: { $error }
 sftp-path-missing = { $path } não existe no servidor
 sftp-go-home = Ir para a pasta inicial
 sftp-edit-too-large = { $name } tem { $size }; o editor local abre até { $limit }. Baixe o arquivo para abrir.
-sftp-job-remove = Tirar da lista
+sftp-job-remove = Tirar da lista (apaga o .part de uma transferência parada)
 sftp-job-rate = { $progress } · { $speed }/s · faltam { $left }
 sftp-error-missing = não existe no servidor
 sftp-error-denied = sem permissão

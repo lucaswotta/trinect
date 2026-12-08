@@ -489,10 +489,11 @@ impl SftpColumn {
     }
 
     /// The transfers still under way, as "download de app.log", which a
-    /// disconnect would interrupt.
+    /// disconnect would interrupt, and the parts that stopped ones leave
+    /// behind until they are taken off the list.
     pub fn busy(&self) -> Vec<String> {
-        self.transfers
-            .jobs()
+        let jobs = self.transfers.jobs();
+        let running = jobs
             .iter()
             .filter(|job| {
                 matches!(job.state, JobState::Waiting | JobState::Running | JobState::Retrying { .. })
@@ -500,8 +501,15 @@ impl SftpColumn {
             .map(|job| match job.request.direction {
                 Direction::Download => t!("sftp-busy-download", name = job.request.name()),
                 Direction::Upload => t!("sftp-busy-upload", name = job.request.name()),
+            });
+        let parts = jobs.iter().filter_map(|job| {
+            let part = job.left_part()?.to_string();
+            Some(match job.request.direction {
+                Direction::Download => t!("sftp-busy-part-local", path = part),
+                Direction::Upload => t!("sftp-busy-part-remote", path = part),
             })
-            .collect()
+        });
+        running.chain(parts).collect()
     }
 
     /// Reads again the shown folders that a finished upload went into.
