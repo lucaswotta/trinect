@@ -26,6 +26,13 @@ const SECURITY_NONE: u8 = 1;
 const SECURITY_VNC: u8 = 2;
 const SECURITY_VENCRYPT: u8 = 19;
 
+/// Largest remote desktop accepted, per side and in area. 16384 px fits
+/// four 4K monitors side by side; 64 Mpx is 256 MiB of RGBA. The server
+/// picks the size, and without a ceiling a hostile one makes the client
+/// allocate gigabytes and abort.
+const MAX_SCREEN_SIDE: u16 = 16384;
+const MAX_SCREEN_PIXELS: u32 = 1 << 26;
+
 /// 32 bpp, depth 24, little endian, true colour, max 255, shifts 16/8/0.
 const PIXEL_FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
 
@@ -467,6 +474,7 @@ async fn handshake(mut stream: BoxedTransport, config: &Config) -> Result<Handsh
     stream.flush().await?;
     let width = stream.read_u16().await?;
     let height = stream.read_u16().await?;
+    check_screen_size(width, height)?;
     let mut server_format = [0u8; 16];
     stream.read_exact(&mut server_format).await?;
     let name = read_string(&mut stream).await?;
@@ -942,6 +950,7 @@ async fn read_framebuffer_update<R: AsyncRead + Unpin>(
                 }
             }
             enc::DESKTOP_SIZE => {
+                check_screen_size(rect.width, rect.height)?;
                 lock(framebuffer).resize(rect.width, rect.height);
                 outcome.resized = true;
             }
@@ -954,6 +963,7 @@ async fn read_framebuffer_update<R: AsyncRead + Unpin>(
                 // x is the reason and y the status; a non-zero status
                 // answers a resize request this client never sends.
                 if rect.y == 0 {
+                    check_screen_size(rect.width, rect.height)?;
                     let screens = entries.as_chunks::<16>().0.iter().map(parse_screen).collect();
                     let mut fb = lock(framebuffer);
                     if fb.width() != rect.width || fb.height() != rect.height {
@@ -986,6 +996,14 @@ fn parse_screen(entry: &[u8; 16]) -> Screen {
 
 fn lock(framebuffer: &Mutex<Framebuffer>) -> std::sync::MutexGuard<'_, Framebuffer> {
     framebuffer.lock().expect("framebuffer lock poisoned")
+}
+
+fn check_screen_size(width: u16, height: u16) -> Result<(), Error> {
+    let pixels = u32::from(width) * u32::from(height);
+    if width > MAX_SCREEN_SIDE || height > MAX_SCREEN_SIDE || pixels > MAX_SCREEN_PIXELS {
+        return Err(Error::Protocol(format!("remote screen of {width}x{height} is too large")));
+    }
+    Ok(())
 }
 
 fn ensure_inside(framebuffer: &Mutex<Framebuffer>, rect: Rect) -> Result<(), Error> {

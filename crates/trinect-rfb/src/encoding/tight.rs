@@ -183,7 +183,12 @@ fn undo_gradient(data: &[u8], width: usize) -> Vec<u8> {
 }
 
 fn decode_jpeg(jpeg: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Error> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    // The decoder allocates by the JPEG header; capping it at the rectangle
+    // stops a 16384x16384 header from costing 1 GiB before the size check.
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(width)
+        .set_max_height(height);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     let rgba = decoder.decode().map_err(|error| Error::Protocol(format!("Tight JPEG: {error:?}")))?;
     let info = decoder.info().ok_or_else(|| Error::Protocol("Tight JPEG without header".into()))?;
@@ -220,6 +225,16 @@ mod tests {
         let a = [1, 2, 3, 0xff];
         let b = [4, 5, 6, 0xff];
         assert_eq!(rgba, [a, b, b, a].concat());
+    }
+
+    #[test]
+    fn jpeg_larger_than_the_rectangle_is_refused_from_its_header() {
+        // SOI, then a baseline SOF0 of 16384x16384 with one component.
+        let jpeg = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x40, 0, 0x40, 0, 1, 1, 0x11, 0];
+        let Err(Error::Protocol(reason)) = decode_jpeg(&jpeg, 16, 16) else {
+            panic!("oversized JPEG accepted");
+        };
+        assert!(reason.contains("limit"), "{reason}");
     }
 
     #[test]

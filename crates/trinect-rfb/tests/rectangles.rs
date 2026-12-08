@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use trinect_rfb::{Config, Event, Rect, Session, connect};
+use trinect_rfb::{Config, Error, Event, Rect, Session, connect};
 
 async fn read_n(server: &mut DuplexStream, n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
@@ -84,4 +84,53 @@ async fn zero_width_rectangles_are_ignored() {
         let fb = session.framebuffer.lock().unwrap();
         assert_eq!(fb.region_rgba(Rect { x: 1, y: 1, width: 1, height: 1 }), [0, 0, 0xff, 0xff], "{name}");
     }
+}
+
+/// Waits for the session to end and returns why.
+async fn disconnect_reason(events: &mut UnboundedReceiver<Event>) -> Error {
+    loop {
+        if let Event::Disconnected(Some(error)) = next_event(events).await {
+            return error;
+        }
+    }
+}
+
+/// The server picks the framebuffer size; 65535x65535 asked for 17 GB.
+#[tokio::test]
+async fn oversized_server_init_is_refused() {
+    let (client_io, mut server) = duplex(4096);
+    tokio::spawn(async move {
+        handshake(&mut server, u16::MAX, u16::MAX).await;
+        // Keep the stream open until the client gives up.
+        let _ = server.read_u8().await;
+    });
+    let error = connect(client_io, Config::default(), |_| {}).await.err().unwrap();
+    assert!(matches!(&error, Error::Protocol(reason) if reason.contains("65535x65535")), "{error:?}");
+}
+
+#[tokio::test]
+async fn oversized_desktop_size_ends_the_session() {
+    let mut extended = rect_header(0, 0, u16::MAX, u16::MAX, -308);
+    // One screen entry: id, x, y, width, height, flags.
+    extended.extend([1, 0, 0, 0]);
+    extended.extend([0u8; 16]);
+    for (name, rect) in [("DesktopSize", rect_header(0, 0, u16::MAX, u16::MAX, -223)), ("ExtendedDesktopSize", extended)] {
+        let (_session, mut server, mut events) = open(2, 2).await;
+        let mut update = vec![0, 0, 0, 1];
+        update.extend(rect);
+        server.write_all(&update).await.unwrap();
+        let error = disconnect_reason(&mut events).await;
+        assert!(matches!(&error, Error::Protocol(reason) if reason.contains("too large")), "{name}: {error:?}");
+    }
+}
+
+/// The cursor used to allocate width x height x 4 bytes before reading.
+#[tokio::test]
+async fn oversized_cursor_ends_the_session() {
+    let (_session, mut server, mut events) = open(2, 2).await;
+    let mut update = vec![0, 0, 0, 1];
+    update.extend(rect_header(0, 0, u16::MAX, u16::MAX, -239));
+    server.write_all(&update).await.unwrap();
+    let error = disconnect_reason(&mut events).await;
+    assert!(matches!(&error, Error::Protocol(reason) if reason.contains("cursor")), "{error:?}");
 }
