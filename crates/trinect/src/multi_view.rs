@@ -2,6 +2,7 @@
 //! the mockup's `renderMulti`. Nothing is sent before the review.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
 use tokio::runtime::Handle;
@@ -23,6 +24,8 @@ const LIST_HEIGHT: f32 = 252.0;
 const RESULT_HEIGHT: f32 = 300.0;
 /// Room of the danger warning in step 2, so it does not push the buttons.
 const DANGER_ROOM: f32 = 52.0;
+/// Seconds the review lets each machine take, up to an hour for an update.
+const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -49,6 +52,8 @@ pub struct MultiWizard {
     command: String,
     order: Order,
     stop_on_fail: bool,
+    /// Seconds each machine has to end the command.
+    timeout_secs: u64,
     typed: String,
     sudo_password: String,
     no_password: bool,
@@ -85,6 +90,7 @@ impl MultiWizard {
             command: String::new(),
             order: Order::Serial,
             stop_on_fail: true,
+            timeout_secs: multi_run::TIMEOUT.as_secs(),
             typed: String::new(),
             sudo_password: String::new(),
             no_password: false,
@@ -302,7 +308,7 @@ impl MultiWizard {
         self.abandoned = watch::Sender::new(false);
         let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
         let (command, prefs) = (self.command.trim().to_string(), prefs.clone());
-        let login = move |index: usize| {
+        let login = move |index: usize, output| {
             let (connection, jump) = machines[index].clone();
             let (command, prefs, prompt, sudo) =
                 (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
@@ -314,14 +320,14 @@ impl MultiWizard {
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                multi_run::login(&config, prompt, command, sudo).await
+                multi_run::login(&config, prompt, command, sudo, output).await
             }
         };
         let plan = Plan {
             order: self.order,
             stop_on_fail: self.stop_on_fail && self.order == Order::Serial,
             limit: multi_run::MAX_PARALLEL,
-            timeout: multi_run::TIMEOUT,
+            timeout: Duration::from_secs(self.timeout_secs),
         };
         let repaint = ctx.clone();
         let runs = self.runs.clone();
@@ -559,6 +565,9 @@ impl MultiWizard {
                     Order::Parallel => t!("multi-parallel-hint", max = multi_run::MAX_PARALLEL),
                 };
                 components::note(ui, &hint);
+                ui.end_row();
+                ui.label(t!("multi-timeout"));
+                ui.add(egui::DragValue::new(&mut self.timeout_secs).range(TIMEOUT_RANGE).suffix(" s"));
                 ui.end_row();
             });
         if !danger.is_empty() {

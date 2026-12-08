@@ -97,7 +97,9 @@ impl Connection {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => break,
                 Some(ChannelMsg::Failure | ChannelMsg::Close) | None => {
-                    return Err(Error::Refused("o subsistema SFTP".to_string()));
+                    // A protocol name, like "exec" and "shell": the app
+                    // puts it inside a sentence in the interface language.
+                    return Err(Error::Refused("SFTP".to_string()));
                 }
                 Some(_) => {}
             }

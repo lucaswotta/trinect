@@ -36,7 +36,9 @@ impl ChangedKey {
     /// Removes the recorded keys of the host and returns how many lines
     /// went; the next connection then asks about the new key.
     pub fn forget(&self) -> Result<usize, String> {
-        let error = |error: trinect_ssh::Error| format!("{}: {error}", self.known_hosts.display());
+        let error = |error: trinect_ssh::Error| {
+            format!("{}: {}", self.known_hosts.display(), crate::failure::ssh_error(&error))
+        };
         let stale = stale_entries(known_hosts::list(&self.known_hosts).map_err(error)?, self);
         // From the last line up: `remove` finds an entry by its line, which
         // a removal above would shift.

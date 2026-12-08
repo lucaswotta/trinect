@@ -1,6 +1,7 @@
 //! A command run on its own channel, apart from any terminal.
 
 use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Mutex};
 
 use russh::{ChannelMsg, Pty};
 
@@ -29,6 +30,17 @@ impl Connection {
     /// closed instead of answering again. The channel then has a PTY so sudo
     /// can ask, with echo off so the password never shows in the output.
     pub async fn exec(&self, command: &str, sudo_password: Option<&str>) -> Result<Exec, Error> {
+        self.exec_into(command, sudo_password, &ExecOutput::default()).await
+    }
+
+    /// `exec`, writing the output into `output` as it comes, so a caller
+    /// that drops the future at its timeout still has what arrived.
+    pub async fn exec_into(
+        &self,
+        command: &str,
+        sudo_password: Option<&str>,
+        output: &ExecOutput,
+    ) -> Result<Exec, Error> {
         let mut channel = self.handle.channel_open_session().await?;
         let marker = sudo_password.map(|_| marker());
         let command = match &marker {
@@ -39,7 +51,6 @@ impl Connection {
             channel.request_pty(false, "dumb", 200, 24, 0, 0, &[(Pty::ECHO, 0)]).await?;
         }
         channel.exec(true, command).await?;
-        let mut output = Output::default();
         let mut code = None;
         let mut asked = 0;
         // Output not yet written, as it may hold the start of a marker.
@@ -77,7 +88,28 @@ impl Connection {
             }
         }
         output.push(&pending);
-        Ok(output.into_exec(code))
+        Ok(output.exec(code))
+    }
+}
+
+/// The output of a running command, shared with whoever waits on it.
+#[derive(Clone, Default)]
+pub struct ExecOutput(Arc<Mutex<Output>>);
+
+impl ExecOutput {
+    pub fn push(&self, data: &[u8]) {
+        self.lock().push(data);
+    }
+
+    /// What came so far, as `exec` would give it with `code`.
+    pub fn exec(&self, code: Option<u32>) -> Exec {
+        let mut output = self.lock();
+        output.trim();
+        Exec { code, output: output.bytes.clone(), cut: output.cut }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Output> {
+        self.0.lock().expect("exec output lock poisoned")
     }
 }
 
@@ -100,11 +132,6 @@ impl Output {
         let extra = self.bytes.len().saturating_sub(OUTPUT_LIMIT);
         self.bytes.drain(..extra);
         self.cut += extra;
-    }
-
-    fn into_exec(mut self, code: Option<u32>) -> Exec {
-        self.trim();
-        Exec { code, output: self.bytes, cut: self.cut }
     }
 }
 
@@ -150,12 +177,12 @@ mod tests {
 
     #[test]
     fn the_output_keeps_its_last_bytes() {
-        let mut output = Output::default();
+        let output = ExecOutput::default();
         for _ in 0..5 {
             output.push(&[b'a'; OUTPUT_LIMIT]);
         }
         output.push(b"fim");
-        let exec = output.into_exec(Some(0));
+        let exec = output.exec(Some(0));
         assert_eq!(exec.output.len(), OUTPUT_LIMIT);
         assert!(exec.output.ends_with(b"afim"));
         assert_eq!(exec.cut, 4 * OUTPUT_LIMIT + 3);

@@ -30,6 +30,7 @@ use self::view::TabView;
 use crate::bar;
 use crate::catalog::SavedCommand;
 use crate::components;
+use crate::failure::ssh_error;
 use crate::i18n::t;
 use crate::icons::Icon;
 use crate::menu;
@@ -261,9 +262,9 @@ async fn run(
     let connection = link.connection().await;
     let opened = match &connection {
         Ok(connection) => {
-            connection.shell(TERM, size, &[(SHELL_TAG, &shared.tag)]).await.map_err(|error| error.to_string())
+            connection.shell(TERM, size, &[(SHELL_TAG, &shared.tag)]).await.map_err(|error| ssh_error(&error))
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(ssh_error(error)),
     };
     let (mut reader, writer) = match opened {
         Ok(shell) => shell,

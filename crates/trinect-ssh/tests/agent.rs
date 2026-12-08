@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use common::*;
-use trinect_ssh::{Config, Connection, Error};
+use trinect_ssh::{Attempt, Config, Connection, Error};
 
 struct Agent(Child);
 
@@ -42,7 +42,7 @@ async fn agent_keys_and_the_configured_credentials() {
     // An empty agent is not an error by itself: the next method is tried.
     let error = Connection::open(&config, accept_all()).await.err().unwrap();
     let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
-    assert_eq!(tried, &["agent sem chave aceita"]);
+    assert_eq!(tried, &[Attempt::AgentKeysRefused]);
     let with_password = Config { password: Some(PASSWORD.into()), ..config.clone() };
     Connection::open(&with_password, accept_all()).await.unwrap();
 
@@ -83,5 +83,5 @@ async fn agent_keys_and_the_configured_credentials() {
     // With only the agent, the cause names the server's limit.
     let error = Connection::open(&strict_config, accept_all()).await.err().unwrap();
     let Error::AuthFailed { tried, .. } = &error else { panic!("{error}") };
-    assert!(tried.last().unwrap().contains("MaxAuthTries"), "{tried:?}");
+    assert_eq!(tried.last(), Some(&Attempt::EndedByServer), "{tried:?}");
 }
