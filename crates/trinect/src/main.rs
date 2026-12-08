@@ -264,6 +264,12 @@ struct Columns {
     maximized: Option<(usize, [bool; 3])>,
 }
 
+/// The release key matters only while the screen is shown and may take
+/// the keyboard: in view-only nothing is captured.
+fn takes_keyboard(view: Option<&VncView>, minimized: bool) -> bool {
+    view.is_some_and(|view| !view.view_only) && !minimized
+}
+
 /// Applies a maximize asked in a column bar; showing or minimizing a
 /// column by hand ends the maximized layout, as `toggleCol` of the mockup.
 fn settle_maximized(columns: &mut Columns, before: [bool; 3], request: Option<usize>) {
@@ -3363,9 +3369,8 @@ impl Trinect {
         let keys = shortcuts::current(ui.ctx());
         let (sidebar, cycle) = (keys.text(shortcuts::Action::Sidebar), keys.text(shortcuts::Action::Cycle));
         let hint = match self.sessions.active_mut() {
-            // The release key matters only while the screen is shown.
             Some((_, Tab { state: TabState::Open(session), .. }))
-                if session.vnc.is_some() && !session.columns.vnc =>
+                if takes_keyboard(session.vnc.as_ref().map(|(_, view)| &**view), session.columns.vnc) =>
             {
                 Some(t!("status-session-hint-vnc", key = release_key, sidebar = sidebar, cycle = cycle))
             }
@@ -6014,6 +6019,16 @@ mod tests {
             form: None,
             state: TabState::Open(Box::new(session)),
         })
+    }
+
+    #[test]
+    fn the_release_key_hint_needs_a_screen_that_takes_the_keyboard() {
+        let mut view = VncView::new(egui::Key::F12);
+        assert!(takes_keyboard(Some(&view), false));
+        assert!(!takes_keyboard(Some(&view), true), "minimized screen");
+        assert!(!takes_keyboard(None, false), "no screen");
+        view.view_only = true;
+        assert!(!takes_keyboard(Some(&view), false), "view-only captures nothing");
     }
 
     #[test]
