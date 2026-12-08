@@ -130,7 +130,9 @@ async fn run_with_drop(transfers: &Transfers, id: u64) -> (Job, bool) {
                 docker(&["pause", &container()]);
                 paused_at = Some(Instant::now());
             }
-            Some(at) if !unpaused && at.elapsed() > Duration::from_secs(8) => {
+            // Longer than the six unanswered keepalives 5 s apart that a
+            // connection survives, so the link does drop.
+            Some(at) if !unpaused && at.elapsed() > Duration::from_secs(40) => {
                 docker(&["unpause", &container()]);
                 unpaused = true;
             }
