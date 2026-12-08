@@ -114,10 +114,10 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
-    /// A script in place of a shell: `yes N` writes N bytes, `sudo -p P x`
-    /// asks for the password with the prompt P and then prints `x`, and
-    /// `sudo -p P nopasswd x` prints `x` without asking, staying open a while
-    /// to show any input it gets.
+    /// A script in place of a shell: `yes N` writes N bytes, `sudo x` asks
+    /// for the password with the prompt of a leading `export SUDO_PROMPT=P; `
+    /// and then prints `x`, and `sudo nopasswd x` prints `x` without asking,
+    /// staying open a while to show any input it gets.
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -126,6 +126,13 @@ impl server::Handler for TestServer {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).into_owned();
+        let (prompt, command) = match command.strip_prefix("export SUDO_PROMPT=") {
+            Some(rest) => {
+                let (prompt, command) = rest.split_once("; ").unwrap();
+                (prompt.to_string(), command.to_string())
+            }
+            None => ("Password: ".to_string(), command),
+        };
         let handle = session.handle();
         if let Some(size) = command.strip_prefix("yes ") {
             let size: usize = size.parse().unwrap();
@@ -138,8 +145,7 @@ impl server::Handler for TestServer {
                 }
                 finish(&handle, channel, 0).await;
             });
-        } else if let Some(rest) = command.strip_prefix("sudo -p ") {
-            let (prompt, rest) = rest.split_once(' ').unwrap();
+        } else if let Some(rest) = command.strip_prefix("sudo ") {
             if let Some(print) = rest.strip_prefix("nopasswd ") {
                 self.sudo.insert(channel, Sudo::Running);
                 session.data(channel, print.as_bytes().to_vec())?;

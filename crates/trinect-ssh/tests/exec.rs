@@ -59,3 +59,12 @@ async fn a_large_output_keeps_only_its_end() {
     assert_eq!(exec.output.len(), OUTPUT_LIMIT);
     assert_eq!(exec.cut, 100_000);
 }
+
+#[tokio::test]
+async fn sudo_as_an_argument_is_left_alone() {
+    let exec = run("sudo grep sudo /var/log/auth.log", Some(PASSWORD)).await;
+    let output = text(&exec);
+    assert_eq!(exec.code, Some(0), "{output}");
+    assert!(output.ends_with("grep sudo /var/log/auth.log"), "{output}");
+    assert!(!output.contains("-p"), "{output}");
+}

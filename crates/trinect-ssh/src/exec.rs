@@ -22,7 +22,8 @@ pub struct Exec {
 
 impl Connection {
     /// Runs `command` and waits for it to end. With `sudo_password`, every
-    /// `sudo` of the command gets a prompt of its own, a random marker that
+    /// `sudo` the command starts gets a prompt of its own through
+    /// `SUDO_PROMPT`, a random marker that
     /// no output of the command can imitate, and the password goes only to
     /// that marker; a second prompt means it was refused, and the channel is
     /// closed instead of answering again. The channel then has a PTY so sudo
@@ -114,32 +115,14 @@ fn marker() -> String {
     format!("TRINECT-SUDO-{:016x}:", RandomState::new().hash_one(std::process::id()))
 }
 
-fn separates(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '\'' | '"' | '`')
-}
-
-/// `command` with `-p <marker>` after each `sudo` that starts a word, also
-/// inside quotes as in `sh -c 'sudo id'`, and is followed by a space.
-/// sudo uses that prompt in place of PAM's usual "Password:"; a PAM module
-/// with a prompt of its own gets no answer and the command times out.
+/// `command` behind an export of `SUDO_PROMPT`, which every sudo it starts
+/// uses in place of PAM's usual "Password:", also inside `sh -c`. The
+/// command itself is left as typed: rewriting each `sudo` would also touch
+/// the ones that are arguments or quoted text, as in `grep sudo log`. A PAM
+/// module with a prompt of its own gets no answer and the command times out.
+/// `export X=Y;` is understood by sh, bash, zsh and fish.
 fn with_prompt(command: &str, marker: &str) -> String {
-    let mut rewritten = String::with_capacity(command.len());
-    let mut copied = 0;
-    for (start, _) in command.char_indices() {
-        let at_word = start == 0 || command[..start].chars().next_back().is_some_and(separates);
-        let after = start + "sudo".len();
-        if at_word
-            && command[start..].starts_with("sudo")
-            && command[after..].starts_with(char::is_whitespace)
-        {
-            rewritten.push_str(&command[copied..after]);
-            rewritten.push_str(" -p ");
-            rewritten.push_str(marker);
-            copied = after;
-        }
-    }
-    rewritten.push_str(&command[copied..]);
-    rewritten
+    format!("export SUDO_PROMPT={marker}; {command}")
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -151,15 +134,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_sudo_gets_the_marker_as_its_prompt() {
+    fn the_command_is_left_as_typed() {
         let m = "TRINECT-SUDO-1:";
-        assert_eq!(with_prompt("sudo apt update", m), "sudo -p TRINECT-SUDO-1: apt update");
-        assert_eq!(
-            with_prompt("cd /; sudo -n true && sh -c 'sudo id'", m),
-            "cd /; sudo -p TRINECT-SUDO-1: -n true && sh -c 'sudo -p TRINECT-SUDO-1: id'"
-        );
-        for untouched in ["visudo -c", "sudo", "echo pseudo x", "sudoedit /etc/hosts"] {
-            assert_eq!(with_prompt(untouched, m), untouched);
+        for command in ["sudo grep sudo /var/log/auth.log", "echo \"sudo apt\"", "sh -c 'sudo id'"] {
+            assert_eq!(with_prompt(command, m), format!("export SUDO_PROMPT={m}; {command}"));
         }
     }
 
