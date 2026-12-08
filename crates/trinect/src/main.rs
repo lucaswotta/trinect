@@ -655,6 +655,7 @@ impl Trinect {
     /// `catalog.toml` keeps only this person's connections; each team part
     /// goes to its own `local.toml`.
     fn save_catalog(&mut self) {
+        self.undo.settle(&self.catalog);
         let Some(file) = &mut self.catalog_file else { return };
         let personal = match file.save(&self.catalog.personal()) {
             Ok(saved) => {
@@ -1851,10 +1852,18 @@ impl Trinect {
     }
 
     fn undo_catalog(&mut self, ctx: &egui::Context) {
-        let _ = ctx;
-        match self.undo.undo() {
-            Some(step) => {
-                self.catalog = step.before;
+        match self.undo.undo(&self.catalog) {
+            Some(restored) => {
+                // A connection the step created leaves with its passwords.
+                let created = self
+                    .catalog
+                    .connections
+                    .iter()
+                    .filter(|connection| restored.get(&connection.id).is_none())
+                    .map(|connection| connection.id.clone())
+                    .collect();
+                self.catalog = restored;
+                self.purge(ctx, created);
                 self.save_catalog();
                 self.notices.push(NoticeKind::Info, t!("app-undone"), None, Instant::now());
             }
