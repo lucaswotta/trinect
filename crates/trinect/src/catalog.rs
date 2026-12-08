@@ -341,6 +341,15 @@ pub fn new_id() -> String {
     format!("{nanos:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// What `Catalog::import` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Imported {
+    /// Connections in the file.
+    pub count: usize,
+    /// Of those, the ones that replaced a different version here.
+    pub replaced: usize,
+}
+
 /// Trims a folder path typed by the user: no empty levels, no spaces
 /// around the separators.
 pub fn clean_folder(folder: &str) -> String {
@@ -400,19 +409,35 @@ impl Catalog {
         write_atomically(path, &self.to_toml())
     }
 
-    /// Adds the imported connections; one whose id is already here replaces
-    /// it. Returns how many came in.
-    pub fn import(&mut self, other: Catalog) -> usize {
-        let count = other.connections.len();
+    /// Adds the imported connections; one whose id is already here is
+    /// replaced by the file's version, and counted so the user is told.
+    /// Group colors, group credentials and saved commands come too where
+    /// this catalog has none of its own.
+    pub fn import(&mut self, other: Catalog) -> Imported {
+        let mut imported = Imported { count: other.connections.len(), replaced: 0 };
         self.folders.extend(other.folders);
+        for (folder, color) in other.folder_colors {
+            self.folder_colors.entry(folder).or_insert(color);
+        }
+        for (folder, credential) in other.folder_credentials {
+            self.folder_credentials.entry(folder).or_insert(credential);
+        }
+        for command in other.commands {
+            if !self.commands.iter().any(|current| current.name == command.name) {
+                self.commands.push(command);
+            }
+        }
         for connection in other.connections {
             match self.connections.iter_mut().find(|current| current.id == connection.id) {
-                Some(current) => *current = connection,
+                Some(current) => {
+                    imported.replaced += usize::from(*current != connection);
+                    *current = connection;
+                }
                 None => self.connections.push(connection),
             }
         }
         self.normalize();
-        count
+        imported
     }
 
     /// Three-way merge by connection id, group and command list: whatever
@@ -972,18 +997,28 @@ mod tests {
             folder_colors: BTreeMap::new(),
             connections: vec![first.clone()],
         };
+        catalog.folder_colors.insert("Filial 117".into(), "#000000".into());
         let renamed = Connection { name: "Estação 301 novo".into(), ..first };
+        let command = SavedCommand { name: "uptime".into(), command: "uptime".into(), ..Default::default() };
         let other = Catalog {
             folder_credentials: BTreeMap::new(),
-            commands: vec![],
+            commands: vec![command.clone()],
             teams: vec![],
-            folders: vec![],
-            folder_colors: BTreeMap::new(),
+            folders: vec!["Vazia".into()],
+            folder_colors: BTreeMap::from([
+                ("Filial 117".into(), "#ffffff".into()),
+                ("Vazia".into(), "#3b82f6".into()),
+            ]),
             connections: vec![renamed, machine("Estação 302", "Filial 117", &[])],
         };
-        assert_eq!(catalog.import(other), 2);
+        assert_eq!(catalog.import(other), Imported { count: 2, replaced: 1 });
         let names: Vec<_> = catalog.connections.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Estação 301 novo", "Estação 302"]);
+        assert_eq!(catalog.folder_colors["Filial 117"], "#000000", "the color here stays");
+        assert_eq!(catalog.folder_colors["Vazia"], "#3b82f6");
+        assert_eq!(catalog.commands, [command]);
+        let same = catalog.clone();
+        assert_eq!(catalog.import(same).replaced, 0, "an identical connection is no replacement");
     }
 
     #[test]

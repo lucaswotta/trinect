@@ -43,6 +43,10 @@ app-imported = { $count ->
     [one] 1 connection imported from { $path }; the password is asked on connecting
    *[other] { $count } connections imported from { $path }; passwords are asked on connecting
 }
+app-imported-replaced = { $count ->
+    [one] 1 connection of this catalog was replaced by the file's version
+   *[other] { $count } connections of this catalog were replaced by the file's version
+}
 app-import-failed = import failed: { $path }: { $error }
 app-quick-connect = Quick connection
 app-connect = Connect

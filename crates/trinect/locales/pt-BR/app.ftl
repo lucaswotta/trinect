@@ -43,6 +43,10 @@ app-imported = { $count ->
     [1] 1 conexão importada de { $path }; a senha é pedida ao conectar
    *[other] { $count } conexões importadas de { $path }; as senhas são pedidas ao conectar
 }
+app-imported-replaced = { $count ->
+    [1] 1 conexão deste catálogo foi substituída pela versão do arquivo
+   *[other] { $count } conexões deste catálogo foram substituídas pela versão do arquivo
+}
 app-import-failed = importação falhou: { $path }: { $error }
 app-quick-connect = Conexão rápida
 app-connect = Conectar

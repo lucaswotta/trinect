@@ -2223,9 +2223,15 @@ impl Trinect {
                 .and_then(|text| Catalog::from_toml(&text))
             {
                 Ok(imported) => {
-                    let count = self.catalog.import(imported);
+                    self.remember(ctx, Vec::new());
+                    let imported = self.catalog.import(imported);
                     self.save_catalog();
-                    (NoticeKind::Ok, t!("app-imported", count = count, path = path.trim()))
+                    let mut text = t!("app-imported", count = imported.count, path = path.trim());
+                    if imported.replaced > 0 {
+                        text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
+                    }
+                    self.notify_undo(text);
+                    return;
                 }
                 Err(error) => (NoticeKind::Error, t!("app-import-failed", path = path.trim(), error = error)),
             },
