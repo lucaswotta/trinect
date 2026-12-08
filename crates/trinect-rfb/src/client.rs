@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::auth::vnc_auth_response;
+use crate::auth::{ms_logon_ii_response, vnc_auth_response};
 use crate::encoding::cursor::{self, Cursor};
 use crate::encoding::hextile;
 use crate::encoding::tight::{Tight, TightRect};
@@ -25,6 +26,8 @@ use crate::vencrypt::{self, TlsConfig};
 const SECURITY_NONE: u8 = 1;
 const SECURITY_VNC: u8 = 2;
 const SECURITY_VENCRYPT: u8 = 19;
+/// UltraVNC's MS-Logon II: a Windows account instead of the VNC password.
+const SECURITY_MS_LOGON_II: u8 = 113;
 
 /// Largest remote desktop accepted, per side and in area. 16384 px fits
 /// four 4K monitors side by side; 64 Mpx is 256 MiB of RGBA. The server
@@ -158,7 +161,8 @@ impl std::fmt::Debug for ServerKeyCheck {
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub password: Option<String>,
-    /// User name for the VeNCrypt Plain subtypes and RSA-AES (RA2).
+    /// User name for the VeNCrypt Plain subtypes, RSA-AES (RA2) and
+    /// MS-Logon II.
     pub username: Option<String>,
     /// Keep other viewers connected instead of asking the server to drop them.
     pub shared: bool,
@@ -591,7 +595,7 @@ pub fn accepted_minor(greeting: &[u8]) -> Option<u8> {
 
 /// Whether the client can authenticate with this security type.
 pub fn is_supported_security(kind: u32) -> bool {
-    [SECURITY_NONE, SECURITY_VNC, SECURITY_VENCRYPT, RA2, RA2NE, RA2_256, RA2NE_256]
+    [SECURITY_NONE, SECURITY_VNC, SECURITY_VENCRYPT, RA2, RA2NE, RA2_256, RA2NE_256, SECURITY_MS_LOGON_II]
         .into_iter()
         .any(|known| u32::from(known) == kind)
 }
@@ -658,6 +662,11 @@ async fn authenticate(
             check_security_result(&mut stream, minor).await?;
             Ok((stream, format!("VeNCrypt {subtype}"), verified))
         }
+        SECURITY_MS_LOGON_II => {
+            ms_logon_ii(&mut stream, config).await?;
+            check_security_result(&mut stream, minor).await?;
+            Ok((stream, "MS-Logon II".into(), false))
+        }
         RA2 | RA2NE | RA2_256 | RA2NE_256 => {
             let mut stream = ra2::negotiate(stream, security, config).await?;
             check_security_result(&mut stream, minor).await?;
@@ -705,7 +714,7 @@ fn refusal(offered: Vec<u32>, config: &Config) -> Error {
 fn preference(config: &Config) -> Vec<u8> {
     let has_ca = config.tls.ca_pem.is_some();
     let has_password = config.password.is_some();
-    let mut order = Vec::with_capacity(7);
+    let mut order = Vec::with_capacity(8);
     if has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -716,7 +725,7 @@ fn preference(config: &Config) -> Vec<u8> {
     if !has_password {
         order.extend([RA2_256, RA2]);
     }
-    order.extend([RA2NE_256, RA2NE, SECURITY_VNC]);
+    order.extend([RA2NE_256, RA2NE, SECURITY_VNC, SECURITY_MS_LOGON_II]);
     if !has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -733,6 +742,29 @@ pub(crate) async fn vnc_auth<S: AsyncRead + AsyncWrite + Unpin>(
     stream.read_exact(&mut challenge).await?;
     stream.write_all(&vnc_auth_response(password, &challenge)).await?;
     stream.flush().await?;
+    Ok(())
+}
+
+async fn ms_logon_ii<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &Config,
+) -> Result<(), Error> {
+    let generator = stream.read_u64().await?;
+    let modulus = stream.read_u64().await?;
+    let server_public = stream.read_u64().await?;
+    let username = config.username.as_deref().ok_or(Error::UsernameRequired)?;
+    let password = config.password.as_deref().ok_or(Error::PasswordRequired)?;
+    if modulus < 2 {
+        return Err(Error::Protocol(format!("MS-Logon II modulus {modulus}")));
+    }
+    // The thread's generator is not `Send`, so it is gone before the write.
+    let response = {
+        let mut rng = rand::rng();
+        let private = rng.random::<u64>();
+        let mut fill = |field: &mut [u8]| rng.fill(field);
+        ms_logon_ii_response(generator, modulus, server_public, private, username, password, &mut fill)
+    };
+    stream.write_all(&response).await?;
     Ok(())
 }
 

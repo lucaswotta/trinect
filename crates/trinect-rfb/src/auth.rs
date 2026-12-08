@@ -20,9 +20,80 @@ pub fn vnc_auth_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
     response
 }
 
+/// The client's answer in UltraVNC's MS-Logon II (security type 113),
+/// which carries a Windows account: an 8-byte Diffie-Hellman exchange
+/// whose shared secret is the DES key, and IV, that encrypts the user name
+/// (256 bytes) and the password (64 bytes) in CBC mode. Both fields end in
+/// a NUL and the rest is random. The 64-bit exchange only keeps the
+/// password from a passive listener; the session itself is not encrypted.
+///
+/// `generator`, `modulus` and `server_public` are the server's three
+/// big-endian values; `private` is the client's secret exponent.
+pub fn ms_logon_ii_response(
+    generator: u64,
+    modulus: u64,
+    server_public: u64,
+    private: u64,
+    username: &str,
+    password: &str,
+    fill: &mut dyn FnMut(&mut [u8]),
+) -> Vec<u8> {
+    let public = pow_mod(generator, private, modulus);
+    let secret = pow_mod(server_public, private, modulus).to_be_bytes();
+    let mut response = public.to_be_bytes().to_vec();
+    for (value, size) in [(username, 256), (password, 64)] {
+        let mut field = vec![0u8; size];
+        fill(&mut field);
+        let bytes = &value.as_bytes()[..value.len().min(size - 1)];
+        field[..bytes.len()].copy_from_slice(bytes);
+        field[bytes.len()] = 0;
+        des_cbc_encrypt(&secret, &mut field);
+        response.extend_from_slice(&field);
+    }
+    response
+}
+
+/// `base` to the `exponent` modulo `modulus`, which must not be zero.
+pub fn pow_mod(base: u64, mut exponent: u64, modulus: u64) -> u64 {
+    let modulus = u128::from(modulus);
+    let mut base = u128::from(base) % modulus;
+    let mut result = 1 % modulus;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = result * base % modulus;
+        }
+        base = base * base % modulus;
+        exponent >>= 1;
+    }
+    result as u64
+}
+
+/// DES-CBC with `key` as both key and IV, the key bits reversed as in VNC
+/// authentication. `data` is a whole number of blocks.
+fn des_cbc_encrypt(key: &[u8; 8], data: &mut [u8]) {
+    let cipher = Des::new_from_slice(&key.map(u8::reverse_bits)).expect("DES key is always 8 bytes");
+    let mut previous = *key;
+    for block in data.as_chunks_mut::<8>().0 {
+        for (byte, chained) in block.iter_mut().zip(previous) {
+            *byte ^= chained;
+        }
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+        previous = *block;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pow_mod_matches_small_cases() {
+        assert_eq!(pow_mod(5, 3, 13), 125 % 13);
+        assert_eq!(pow_mod(2, 64, u64::MAX), 1);
+        assert_eq!(pow_mod(7, 0, 1), 0);
+        let prime = u64::MAX - 58;
+        assert_eq!(pow_mod(3, prime - 1, prime), 1, "Fermat");
+    }
 
     #[test]
     fn key_uses_bit_reversed_password_bytes() {

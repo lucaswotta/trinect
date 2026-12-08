@@ -176,7 +176,8 @@ pub struct VncSettings {
     /// Only applies when the connection has an SSH login.
     pub tunnel: bool,
     /// Login for servers that ask for one, such as RealVNC with system
-    /// authentication over RSA-AES; empty sends only the password.
+    /// authentication over RSA-AES or UltraVNC with MS-Logon II; empty
+    /// sends only the password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
     /// PEM file with the CA that signs the server certificate, for the
