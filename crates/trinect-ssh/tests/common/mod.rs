@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +32,19 @@ pub fn public_key(name: &str) -> PublicKey {
 #[derive(Clone)]
 pub struct TestServer {
     authorized: Vec<PublicKey>,
+    /// Whether the PTY of each channel echoes its input, as a terminal does
+    /// unless the client turned `ECHO` off.
+    echo: HashMap<ChannelId, bool>,
+    /// The channels of a fake `sudo` and the prompt each one showed.
+    sudo: HashMap<ChannelId, Sudo>,
+}
+
+#[derive(Clone)]
+enum Sudo {
+    /// Waits for the password after showing this prompt.
+    Asking(String),
+    /// Runs without asking, like `NOPASSWD`; any input shows as `stdin:`.
+    Running,
 }
 
 impl server::Handler for TestServer {
@@ -91,11 +105,57 @@ impl server::Handler for TestServer {
         rows: u32,
         _width: u32,
         _height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.echo.insert(channel, !modes.contains(&(Pty::ECHO, 0)));
+        session.channel_success(channel)?;
+        session.data(channel, format!("pty {term} {cols}x{rows}\r\n").into_bytes())?;
+        Ok(())
+    }
+
+    /// A script in place of a shell: `yes N` writes N bytes, `sudo -p P x`
+    /// asks for the password with the prompt P and then prints `x`, and
+    /// `sudo -p P nopasswd x` prints `x` without asking, staying open a while
+    /// to show any input it gets.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, format!("pty {term} {cols}x{rows}\r\n").into_bytes())?;
+        let command = String::from_utf8_lossy(data).into_owned();
+        let handle = session.handle();
+        if let Some(size) = command.strip_prefix("yes ") {
+            let size: usize = size.parse().unwrap();
+            tokio::spawn(async move {
+                let mut left = size;
+                while left > 0 {
+                    let chunk = left.min(32 * 1024);
+                    handle.data(channel, vec![b'y'; chunk]).await.unwrap();
+                    left -= chunk;
+                }
+                finish(&handle, channel, 0).await;
+            });
+        } else if let Some(rest) = command.strip_prefix("sudo -p ") {
+            let (prompt, rest) = rest.split_once(' ').unwrap();
+            if let Some(print) = rest.strip_prefix("nopasswd ") {
+                self.sudo.insert(channel, Sudo::Running);
+                session.data(channel, print.as_bytes().to_vec())?;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    finish(&handle, channel, 0).await;
+                });
+            } else {
+                self.sudo.insert(channel, Sudo::Asking(format!("{prompt}\n{rest}")));
+                session.data(channel, prompt.as_bytes().to_vec())?;
+            }
+        } else {
+            session.data(channel, command.into_bytes())?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+        }
         Ok(())
     }
 
@@ -123,6 +183,25 @@ impl server::Handler for TestServer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(sudo) = self.sudo.get(&channel).cloned() {
+            if self.echo.get(&channel).copied().unwrap_or(false) {
+                session.data(channel, data.to_vec())?;
+            }
+            match sudo {
+                Sudo::Running => session.data(channel, [b"stdin:", data].concat())?,
+                Sudo::Asking(script) => {
+                    let (prompt, print) = script.split_once('\n').unwrap();
+                    if data == format!("{PASSWORD}\n").as_bytes() {
+                        session.data(channel, format!("\r\n{print}").into_bytes())?;
+                        session.exit_status_request(channel, 0)?;
+                        session.close(channel)?;
+                    } else {
+                        session.data(channel, format!("\r\nSorry, try again.\r\n{prompt}").into_bytes())?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if data == b"exit\r" {
             session.exit_status_request(channel, 3)?;
             session.close(channel)?;
@@ -164,6 +243,11 @@ impl server::Handler for TestServer {
     }
 }
 
+async fn finish(handle: &server::Handle, channel: ChannelId, code: u32) {
+    let _ = handle.exit_status_request(channel, code).await;
+    let _ = handle.close(channel).await;
+}
+
 /// Direct-tcpip channels to this port never get an answer.
 pub const HANGING_PORT: u16 = 1;
 
@@ -181,6 +265,8 @@ pub async fn start_server(host_key: &str, methods: &[MethodKind]) -> u16 {
             .iter()
             .map(|name| public_key(name))
             .collect(),
+        echo: HashMap::new(),
+        sudo: HashMap::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
