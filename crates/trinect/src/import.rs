@@ -137,14 +137,33 @@ pub fn read_csv(path: &Path) -> Result<CsvTable, String> {
     read_text(path).map(|text| parse_csv(&text))
 }
 
-/// UTF-8, or UTF-16 LE with its mark, as `reg export` writes.
+/// UTF-8, UTF-16 LE with its mark, as `reg export` writes, or else
+/// Windows-1252, the code page Excel in Portuguese saves "CSV" in and
+/// MobaXterm writes its ini with.
 fn read_text(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         return Ok(String::from_utf16_lossy(&units));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|error| windows_1252(error.as_bytes())))
+}
+
+/// 0x80 to 0x9F of Windows-1252; the five bytes it leaves unassigned keep
+/// their Latin-1 control, as browsers decode them.
+const WINDOWS_1252_HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}',
+    '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+fn windows_1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9f => WINDOWS_1252_HIGH[usize::from(byte - 0x80)],
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 fn split_host_port(text: &str) -> (String, Option<u16>) {
@@ -998,6 +1017,25 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!((entries[0].name.as_str(), entries[0].protocol.clone()), ("x", Protocol::Ssh));
         assert!(csv_entries(&table, &[Field::Name, Field::Ignore]).is_empty());
+    }
+
+    #[test]
+    fn csv_saved_by_excel_in_windows_1252_keeps_its_accents() {
+        let dir = std::env::temp_dir().join(format!("trinect-cp1252-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("maquinas.csv");
+        // "Estação 301" and "Sala – Recepção" as Excel writes them.
+        std::fs::write(
+            &path,
+            b"Nome;Host;Grupo\r\nEsta\xe7\xe3o 301;192.0.2.10;Sala \x96 Recep\xe7\xe3o\r\n",
+        )
+        .unwrap();
+        let entries = read(Source::Csv, &path).unwrap();
+        assert_eq!((entries[0].name.as_str(), entries[0].group.as_str()), ("Estação 301", "Sala – Recepção"));
+        // UTF-8 stays as it is.
+        std::fs::write(&path, "Nome;Host\nEstação 302;192.0.2.11\n").unwrap();
+        assert_eq!(read(Source::Csv, &path).unwrap()[0].name, "Estação 302");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn existing() -> Catalog {
