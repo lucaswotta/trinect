@@ -1,0 +1,54 @@
+# cargo deny check: run by ci.yml and release.yml.
+
+[graph]
+# The targets the release builds; crates of other systems stay out.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[advisories]
+# Every exception names the advisory, why it does not reach Trinect and
+# the date it was reviewed. RUSTSEC-2023-0071 (Marvin, in `rsa`) lists
+# 0.10.0, the version in the lock, as patched (2026-12-08).
+ignore = [
+    # quick-xml 0.38 comes through zbus_xml, from the AT-SPI accessibility
+    # stack of egui-winit, and parses D-Bus introspection data of the local
+    # session, never data from a remote host. The fix is in 0.41, which
+    # zbus_xml does not accept yet. Reviewed 2026-12-08.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 parses only local D-Bus introspection data" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 parses only local D-Bus introspection data" },
+    # Unmaintained, no replacement yet. chrono formats the local date of a
+    # kept screen; ttf-parser reads the fonts embedded in the binary and
+    # the monospace fonts installed on the system. Neither reads data from
+    # a remote host. Reviewed 2026-12-08.
+    { id = "RUSTSEC-2026-0543", reason = "chrono only formats the local clock" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser only reads embedded and system fonts" },
+]
+
+[licenses]
+# Licenses whose terms the packages meet by shipping THIRD-PARTY-LICENSES.html
+# (about.toml accepts the same list). A crate with another license fails
+# the check until it is reviewed and added here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of a crate cost build time and size, not correctness.
+multiple-versions = "warn"
+# The workspace crates name each other by path, without a version.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
