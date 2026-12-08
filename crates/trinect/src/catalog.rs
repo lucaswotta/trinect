@@ -179,6 +179,11 @@ pub struct VncSettings {
     /// authentication over RSA-AES; empty sends only the password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
+    /// PEM file with the CA that signs the server certificate, for the
+    /// VeNCrypt X509 subtypes; empty uses only the subtypes that do not
+    /// check the server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_file: String,
     /// Opens the session in "Só ver" (`Some(true)`) or with control
     /// (`Some(false)`); `None` follows the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,7 +192,13 @@ pub struct VncSettings {
 
 impl Default for VncSettings {
     fn default() -> Self {
-        Self { port: DEFAULT_VNC_PORT, tunnel: true, user: String::new(), view_only: None }
+        Self {
+            port: DEFAULT_VNC_PORT,
+            tunnel: true,
+            user: String::new(),
+            ca_file: String::new(),
+            view_only: None,
+        }
     }
 }
 

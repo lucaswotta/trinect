@@ -5506,6 +5506,16 @@ fn vnc_key_status(
     known_hosts::check(path, host, port, &key)
 }
 
+/// The CA file of the connection, read at every opening so a renewed CA is
+/// picked up without editing the connection.
+fn read_ca(path: Option<&Path>) -> Result<Option<Vec<u8>>, failure::Failed> {
+    let Some(path) = path else { return Ok(None) };
+    std::fs::read(path).map(Some).map_err(|error| {
+        let detail = format!("{}: {error}", path.display());
+        failure::Failed::new(failure::Reason::Other, t!("vnc-error-invalid-ca", detail = detail))
+    })
+}
+
 /// Opens the RFB session, through the SSH tunnel when there is a link. An
 /// RSA-AES key not yet trusted is asked about outside the connect timeout,
 /// and the session is opened again once it is accepted.
@@ -5525,7 +5535,7 @@ pub(crate) async fn open_vnc(
         jpeg_quality: options.jpeg_quality,
         compress_level: options.compress_level,
         update_interval: options.update_interval,
-        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: None },
+        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
         ..Config::default()
     };
@@ -5629,6 +5639,18 @@ mod tests {
             }),
             on_changed: Box::new(move |key| *changed.lock().unwrap() = Some(key)),
         }
+    }
+
+    #[test]
+    fn vnc_ca_file_that_cannot_be_read_names_the_field() {
+        assert_eq!(read_ca(None).unwrap(), None);
+        let missing = std::env::temp_dir().join(format!("trinect-no-ca-{}.pem", std::process::id()));
+        let failed = read_ca(Some(&missing)).unwrap_err();
+        assert!(failed.message.contains("Editar > VNC"), "{}", failed.message);
+        let path = std::env::temp_dir().join(format!("trinect-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, b"pem").unwrap();
+        assert_eq!(read_ca(Some(&path)).unwrap().as_deref(), Some(&b"pem"[..]));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
