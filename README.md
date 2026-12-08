@@ -93,7 +93,7 @@ O instalador e o executável do Windows não são assinados: o SmartScreen avisa
 
 ### Compilar
 
-Requer Rust 1.89 ou mais novo e, no Linux, as bibliotecas de desenvolvimento de Wayland, X11 e OpenGL (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` no Debian).
+Requer Rust 1.95 ou mais novo e, no Linux, as bibliotecas de desenvolvimento de Wayland, X11 e OpenGL (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` no Debian).
 
 ```bash
 cargo build --release
