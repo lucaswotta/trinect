@@ -331,7 +331,7 @@ pub async fn fetch(
 /// The server's shell expands it, so `$(date +%F)` or a `*` reach the log
 /// of the day.
 fn list_command(remote: &str) -> String {
-    format!("for f in {remote}; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; true")
+    format!("for f in {remote}; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; true") // shell
 }
 
 /// The local folder of one machine: `<group>/<name>` in `base`, each part
