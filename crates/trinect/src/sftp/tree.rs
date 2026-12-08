@@ -487,7 +487,11 @@ mod tests {
         );
         dirs.insert("/vazia".to_string(), Listing::Loaded(Vec::new()));
         let expanded = HashSet::from(["/logs".to_string(), "/vazia".to_string()]);
-        flatten("/", &dirs, &View { expanded: &expanded, sort: (Sort::Name, true), show_hidden: false, filter })
+        flatten(
+            "/",
+            &dirs,
+            &View { expanded: &expanded, sort: (Sort::Name, true), show_hidden: false, filter },
+        )
     }
 
     fn paths(rows: &[Row]) -> Vec<&str> {
@@ -545,7 +549,10 @@ mod tests {
         assert_eq!(paths(&filtered(Some(("/", "B.L")))), ["/b.log"]);
         assert_eq!(paths(&filtered(Some(("/", "*.log")))), ["/b.log"]);
         // Inside another folder the filter does not apply.
-        assert_eq!(paths(&filtered(Some(("/logs", "app-1*")))), ["/logs", "/logs/app-10.log", "/vazia", "-", "/a.txt", "/b.log"]);
+        assert_eq!(
+            paths(&filtered(Some(("/logs", "app-1*")))),
+            ["/logs", "/logs/app-10.log", "/vazia", "-", "/a.txt", "/b.log"]
+        );
         assert_eq!(paths(&filtered(Some(("/", "nada")))), ["-"]);
     }
 
@@ -561,7 +568,10 @@ mod tests {
         (file.uid, file.gid) = (Some(1000), Some(1000));
         // A group the file does not name keeps its number.
         assert_eq!(Sort::Owner.text(&file, &owners), "ops:1000");
-        assert_eq!((owners.uid("ops"), owners.uid(" 33 "), owners.uid("ninguem")), (Some(1000), Some(33), None));
+        assert_eq!(
+            (owners.uid("ops"), owners.uid(" 33 "), owners.uid("ninguem")),
+            (Some(1000), Some(33), None)
+        );
         assert_eq!(owners.gid("adm"), Some(4));
         // Without the files, the numbers.
         assert_eq!(Sort::Owner.text(&file, &Owners::default()), "1000:1000");

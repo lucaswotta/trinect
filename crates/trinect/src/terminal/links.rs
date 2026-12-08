@@ -197,7 +197,9 @@ mod tests {
     fn hyperlinks_open_only_web_schemes() {
         assert_eq!(hyperlink("HTTPS://intranet/a"), Some(Target::Url("HTTPS://intranet/a".into())));
         assert_eq!(hyperlink("ftp://x.lan/f"), Some(Target::Url("ftp://x.lan/f".into())));
-        for uri in ["file:///C:/Windows/System32/calc.exe", "ms-msdt:/id", "search-ms:query=x", "vscode://x", ""] {
+        for uri in
+            ["file:///C:/Windows/System32/calc.exe", "ms-msdt:/id", "search-ms:query=x", "vscode://x", ""]
+        {
             assert_eq!(hyperlink(uri), None, "{uri}");
         }
     }

@@ -778,7 +778,8 @@ impl SftpColumn {
         // same name downloaded meanwhile then finds it taken.
         if let Err(error) = std::fs::create_dir_all(&target) {
             let path = target.display().to_string();
-            self.error = Some(t!("sftp-create-local-failed", path = path.as_str(), error = error.to_string()));
+            self.error =
+                Some(t!("sftp-create-local-failed", path = path.as_str(), error = error.to_string()));
             return;
         }
         let path = entry.path.clone();
@@ -908,7 +909,13 @@ impl SftpColumn {
         let mut close = false;
         let size = egui::vec2(style::DIALOG_L, ctx.content_rect().height());
         components::dialog_fixed(ctx, egui::Id::unique("sftp-viewer"), size, |ui| {
-            close |= components::dialog_header(ui, Icon::Eye, sftp::file_name(&viewer.path), Some(&viewer.path), true);
+            close |= components::dialog_header(
+                ui,
+                Icon::Eye,
+                sftp::file_name(&viewer.path),
+                Some(&viewer.path),
+                true,
+            );
             components::dialog_body(ui, |ui| {
                 if viewer.cut {
                     components::note(ui, &t!("sftp-view-cut", size = human_size(VIEW_MAX_BYTES)));
@@ -2659,7 +2666,10 @@ mod tests {
 
     #[test]
     fn the_shell_is_the_oldest_process_with_its_tag() {
-        assert_eq!(shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"), Some("/home/ops/app".into()));
+        assert_eq!(
+            shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"),
+            Some("/home/ops/app".into())
+        );
         assert_eq!(shell_cwd(""), None);
     }
 
@@ -2674,7 +2684,8 @@ mod tests {
             .env(crate::terminal::SHELL_TAG, &tag)
             .spawn()
             .unwrap();
-        let output = std::process::Command::new("sh").arg("-c").arg(shell_cwd_command(&tag)).output().unwrap();
+        let output =
+            std::process::Command::new("sh").arg("-c").arg(shell_cwd_command(&tag)).output().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
