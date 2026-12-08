@@ -222,6 +222,19 @@ struct OpenSession {
     ssh_failed: Option<SshFailed>,
 }
 
+impl OpenSession {
+    /// The screen alone coming back would leave the shells and the file
+    /// list that went down with the host, as after a reboot.
+    fn host_back(&mut self) {
+        if let Some(terminal) = &mut self.terminal {
+            terminal.reopen_lost();
+        }
+        if let Some(sftp) = &mut self.sftp {
+            sftp.refresh();
+        }
+    }
+}
+
 /// The SSH login that did not open in a session that has its screen.
 struct SshFailed {
     reason: String,
@@ -1348,11 +1361,7 @@ impl Trinect {
                 view.status = None;
                 view.retry = None;
                 view.gave_up = false;
-                // The host is back: shells that went down with it, as in a
-                // reboot, open again.
-                if let Some(terminal) = &mut session.terminal {
-                    terminal.reopen_lost();
-                }
+                session.host_back();
             }
             Event::Disconnected(_) | Event::FramebufferUpdated | Event::Bell => {}
         }
@@ -3767,16 +3776,7 @@ fn session_ui(
     {
         match lost_banner(ui, tab, vnc, view, &status) {
             Some(LostClick::Stop) => stop = true,
-            // The screen alone coming back would leave the shells and the
-            // file list that went down with the host, as after a reboot.
-            Some(LostClick::Reconnect) => {
-                if let Some(terminal) = &mut session.terminal {
-                    terminal.reopen_lost();
-                }
-                if let Some(sftp) = &mut session.sftp {
-                    sftp.refresh();
-                }
-            }
+            Some(LostClick::Reconnect) => session.host_back(),
             None => {}
         }
     }
@@ -5873,6 +5873,32 @@ mod tests {
         let alone = open_session_tab(&mut app, true, false);
         app.session_event(&ctx, alone, Event::Disconnected(None));
         assert!(matches!(app.sessions.get_mut(alone).unwrap().state, TabState::Failed(_)));
+    }
+
+    #[test]
+    fn the_host_coming_back_reopens_the_shells_and_reads_the_files_again() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, true, true);
+        // A port nobody listens on: SFTP fails as on a host that rebooted.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = trinect_ssh::Config { port, ..trinect_ssh::Config::new("127.0.0.1", "ops").unwrap() };
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        let sftp = SftpColumn::new(link, app.runtime.handle().clone(), &ctx);
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else { unreachable!() };
+        let sftp = session.sftp.insert(sftp);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sftp.error().is_none() {
+            assert!(Instant::now() < deadline, "SFTP did not fail");
+            std::thread::sleep(Duration::from_millis(10));
+            sftp.poll();
+        }
+
+        // The screen coming back by itself, as with automatic reconnection.
+        session.host_back();
+        let terminal = session.terminal.as_ref().unwrap();
+        assert!(terminal.reopening(), "the tabs that lost their shell open again");
+        assert!(session.sftp.as_ref().unwrap().error().is_none(), "SFTP starts again");
     }
 
     /// A configuration folder with an editable team `n2` whose shared file,

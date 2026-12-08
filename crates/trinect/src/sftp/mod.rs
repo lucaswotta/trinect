@@ -371,6 +371,11 @@ impl SftpColumn {
         self.path = Some(path);
     }
 
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// Reads the open folders again, keeping what is expanded.
     pub fn refresh(&mut self) {
         if self.root.is_none() {
