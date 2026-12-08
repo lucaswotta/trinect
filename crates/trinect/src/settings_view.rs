@@ -13,8 +13,8 @@ use crate::fonts::MonoFont;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::{
-    LAYOUT_WIDTH_MAX, Language, Layout, Preferences, RELEASE_KEYS, SCROLLBACK_LINES, ThumbnailQuality,
-    UI_SCALES, release_key_label,
+    LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
+    ThumbnailQuality, UI_SCALES, release_key_label,
 };
 use crate::session_layout;
 use crate::shortcuts::{self, Action, Check, Shortcuts};
@@ -49,6 +49,8 @@ pub struct SettingsView {
     shortcut_query: String,
     /// Text of the history field, kept while it is not a number.
     scrollback_text: Option<String>,
+    /// Text of the "Abrir todas" limit field, kept while it is not a number.
+    open_many_text: Option<String>,
     /// Width and height fields of the default layout, as typed.
     layout_text: [Option<String>; 4],
     /// Result of the last theme export or import: `true` when it worked.
@@ -406,6 +408,17 @@ impl SettingsView {
             components::form_label(ui, &t!("settings-reconnect"));
             components::checkbox(ui, &mut prefs.auto_reconnect, t!("settings-auto-reconnect-hint"));
             ui.end_row();
+            components::form_label(ui, &t!("settings-open-many"));
+            ui.horizontal(|ui| {
+                let mut above = prefs.open_many_ask_above as f32;
+                let range = *OPEN_MANY_ASK.start() as f32..=*OPEN_MANY_ASK.end() as f32;
+                if number_field(ui, &mut self.open_many_text, &mut above, range, FIELD_NUMBER) {
+                    prefs.open_many_ask_above = above as usize;
+                }
+                ui.label(t!("settings-open-many-unit"));
+            });
+            ui.end_row();
+            components::form_hint(ui, &t!("settings-open-many-hint", batch = crate::open_queue::BATCH));
         });
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

@@ -212,6 +212,9 @@ pub struct CatalogView {
     pub home: Home,
     /// The port check of this frame, set by the app before `show`.
     pub checks: CheckView,
+    /// Opening more connections at once asks first, from the preferences;
+    /// 0 never asks.
+    pub open_many_ask_above: usize,
     pub state_filter: StateFilter,
     /// Where each tile was drawn last frame, in the order the keys walk.
     tile_rects: Vec<(String, Rect)>,

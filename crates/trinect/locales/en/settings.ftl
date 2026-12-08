@@ -40,6 +40,9 @@ settings-server-default = server default
 settings-compression-hint = 0 fastest, 9 smallest
 settings-auto-reconnect = Automatic reconnection
 settings-auto-reconnect-hint = retry the VNC screen when the network drops
+settings-open-many = Open all
+settings-open-many-unit = connections without asking
+settings-open-many-hint = Above this, "Open all" asks first with the count. 0 never asks. Sessions open in batches of { $batch }.
 
 settings-thumbnail-quality = Wall screens
 settings-thumbnail-params = JPEG { $jpeg }, compression { $compression }, up to { $width } px wide

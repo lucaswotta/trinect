@@ -131,6 +131,8 @@ app-deleted = { $count ->
 }
 app-undo = Undo
 app-undone = Undone.
+open-many-progress = Opening { $started } of { $total } connections
+open-many-stop = Stop
 app-nothing-to-undo = Nothing to undo.
 
 ## Session failure (failure.rs, main.rs)

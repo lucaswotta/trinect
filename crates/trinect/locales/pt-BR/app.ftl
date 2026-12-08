@@ -131,6 +131,8 @@ app-deleted = { $count ->
 }
 app-undo = Desfazer
 app-undone = Desfeito.
+open-many-progress = Abrindo { $started } de { $total } conexões
+open-many-stop = Parar
 app-nothing-to-undo = Nada para desfazer.
 
 ## Falha da sessão (failure.rs, main.rs)

@@ -26,6 +26,9 @@ pub struct Preferences {
     /// Tight and ZRLE compression 0..=9; `None` leaves it to the server.
     pub compress_level: Option<u8>,
     pub auto_reconnect: bool,
+    /// "Abrir todas" with more connections than this asks first; 0 never
+    /// asks.
+    pub open_many_ask_above: usize,
     /// Checks the state of every connection every `port_check::EVERY`;
     /// off, only "Verificar tudo" and the group menu check.
     pub periodic_check: bool,
@@ -116,6 +119,7 @@ pub const UI_SCALES: [u16; 4] = [90, 100, 110, 125];
 
 pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 pub const SCROLLBACK_LINES: std::ops::RangeInclusive<usize> = 0..=100_000;
+pub const OPEN_MANY_ASK: std::ops::RangeInclusive<usize> = 0..=1000;
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -127,6 +131,7 @@ impl Default for Preferences {
             jpeg_quality: None,
             compress_level: None,
             auto_reconnect: true,
+            open_many_ask_above: 10,
             periodic_check: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
@@ -383,6 +388,7 @@ mod tests {
             jpeg_quality: Some(6),
             compress_level: Some(2),
             auto_reconnect: false,
+            open_many_ask_above: 25,
             periodic_check: true,
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),

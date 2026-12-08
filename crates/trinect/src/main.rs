@@ -26,6 +26,7 @@ mod migrate;
 mod multi_run;
 mod multi_view;
 mod notices;
+mod open_queue;
 mod opener;
 mod port_check;
 mod ports;
@@ -356,6 +357,8 @@ enum NoticeAction {
     RestoreLayout(prefs::Layout),
     /// Copies a path the notice named.
     Copy(String),
+    /// "Parar" of "Abrir todas": the connections still waiting stay closed.
+    StopOpening,
 }
 
 struct ConfirmCommand {
@@ -423,6 +426,11 @@ struct Trinect {
     /// The blocked connection of a changed host key.
     key_changed: Option<KeyChanged>,
     login_prompt: Option<credentials::LoginPrompt>,
+    /// The connections of "Abrir todas" not opened yet.
+    open_queue: open_queue::OpenQueue,
+    /// The progress last shown of `open_queue`, so the notice changes only
+    /// when it moves.
+    open_progress_shown: Option<(usize, usize)>,
     /// A session whose disconnect would stop transfers, asked first
     /// (`closeSession` of the mockup), with what it would stop.
     close_prompt: Option<(TabId, Vec<String>)>,
@@ -538,6 +546,8 @@ impl Trinect {
             host_key_questions: VecDeque::new(),
             key_changed: None,
             login_prompt: None,
+            open_queue: open_queue::OpenQueue::default(),
+            open_progress_shown: None,
             close_prompt: None,
             close_no_ask: std::collections::HashSet::new(),
             focus_before_dialog: None,
@@ -722,6 +732,34 @@ impl Trinect {
 
     fn open_connection(&mut self, ctx: &egui::Context, id: &str) {
         self.open_connection_only(ctx, id, None);
+    }
+
+    /// Opens what "Abrir todas" left waiting, up to `open_queue::BATCH`
+    /// sessions connecting at once, and shows the progress with "Parar".
+    fn pump_open_queue(&mut self, ctx: &egui::Context) {
+        // After the first batch the screen stays where the user put it.
+        let keep = self.open_queue.underway().then(|| self.sessions.active());
+        // A login asked for waits for its answer, which a second would replace.
+        while self.login_prompt.is_none() {
+            let connecting =
+                self.sessions.iter().filter(|(_, tab)| matches!(tab.state, TabState::Connecting(_))).count();
+            let Some(id) = self.open_queue.next(connecting) else { break };
+            self.open_connection(ctx, &id);
+        }
+        match keep {
+            Some(Some(tab)) => self.sessions.activate(tab),
+            Some(None) => self.sessions.show_catalog(),
+            None => {}
+        }
+        let progress = self.open_queue.progress();
+        if progress != self.open_progress_shown
+            && let Some((started, total)) = progress
+        {
+            let stop = notices::Action { label: t!("open-many-stop"), run: NoticeAction::StopOpening };
+            let text = t!("open-many-progress", started = started, total = total);
+            self.notices.push(NoticeKind::Info, text, Some(stop), Instant::now());
+        }
+        self.open_progress_shown = progress;
     }
 
     fn open_connection_only(&mut self, ctx: &egui::Context, id: &str, only: Option<Services>) {
@@ -1327,9 +1365,8 @@ impl Trinect {
             }
             CatalogAction::OpenOnly(id, services) => self.open_connection_only(ctx, &id, Some(services)),
             CatalogAction::OpenMany(ids) => {
-                for id in ids {
-                    self.open_connection(ctx, &id);
-                }
+                self.open_queue.push(ids);
+                self.pump_open_queue(ctx);
             }
             CatalogAction::QuickConnect(target) => self.quick = Some(ConnectForm::quick(&target)),
             CatalogAction::New => {
@@ -3151,6 +3188,7 @@ impl Trinect {
             }
             Some(NoticeAction::RestoreLayout(old)) => self.prefs.layout = old,
             Some(NoticeAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(NoticeAction::StopOpening) => self.open_queue.stop(),
             None => {}
         }
     }
@@ -3225,6 +3263,9 @@ impl eframe::App for Trinect {
         self.check_tick(&ctx);
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
+        self.pump_open_queue(&ctx);
+        // The catalog and the sidebar beside a session both open groups.
+        self.catalog_view.open_many_ask_above = self.prefs.open_many_ask_above;
         self.sync_language();
         self.sync_theme(&ctx);
         shortcuts::set_current(&ctx, shortcuts::Shortcuts::from_prefs(&self.prefs.shortcuts));
