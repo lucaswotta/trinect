@@ -654,6 +654,9 @@ fn draw(
         } else if selection.is_some_and(|range| range.contains(point)) {
             bg = theme.selection;
         }
+        if !cell.flags.contains(Flags::HIDDEN) {
+            fg = palette::readable(fg, bg);
+        }
         let area = cell_rect(point, width);
         if point == cursor.point {
             under_cursor = Some((cell.c, bg, area));

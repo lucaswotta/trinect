@@ -93,6 +93,49 @@ impl TerminalColors {
     }
 }
 
+/// The contrast WCAG asks of normal text (AA).
+const MIN_CONTRAST: f32 = 4.5;
+
+/// `fg`, moved toward black or white just enough to reach
+/// [`MIN_CONTRAST`] on `bg`. A program picks ANSI pairs, such as `ls`
+/// with blue on green for a folder open to all, without knowing the theme,
+/// and a dark theme may leave them unreadable.
+pub fn readable(fg: Color32, bg: Color32) -> Color32 {
+    if contrast(fg, bg) >= MIN_CONTRAST {
+        return fg;
+    }
+    let target = if contrast(Color32::WHITE, bg) >= contrast(Color32::BLACK, bg) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    // The least blend that reaches the contrast keeps the hue in sight.
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0;
+        if contrast(fg.lerp_to_gamma(target, middle), bg) >= MIN_CONTRAST {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    fg.lerp_to_gamma(target, high)
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Relative luminance as WCAG defines it.
+fn luminance(color: Color32) -> f32 {
+    let linear = |channel: u8| {
+        let value = f32::from(channel) / 255.0;
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
 fn dim(color: Rgb) -> Rgb {
     let scale = |channel: u8| (u16::from(channel) * 2 / 3) as u8;
     rgb(scale(color.r), scale(color.g), scale(color.b))
@@ -132,5 +175,23 @@ mod tests {
             theme.resolve(&colors, Color::Named(NamedColor::Background), Flags::empty()),
             Color32::from_rgb(1, 2, 3)
         );
+    }
+
+    #[test]
+    fn unreadable_pairs_get_enough_contrast() {
+        // `ls` on a folder open to all: blue on green.
+        let (blue, green) = (Color32::from_rgb(0x00, 0x37, 0xda), Color32::from_rgb(0x13, 0xa1, 0x0e));
+        assert!(contrast(blue, green) < MIN_CONTRAST);
+        let fixed = readable(blue, green);
+        assert!(contrast(fixed, green) >= MIN_CONTRAST, "{fixed:?}");
+        // Dark text on a light background goes darker, not lighter.
+        let yellow = Color32::from_rgb(0xf9, 0xf1, 0xa5);
+        let gray = Color32::from_rgb(0x9a, 0x9a, 0x9a);
+        let fixed = readable(gray, yellow);
+        assert!(contrast(fixed, yellow) >= MIN_CONTRAST);
+        assert!(fixed.r() < gray.r());
+        // A readable pair is left as the program chose it.
+        let white = Color32::from_rgb(0xcc, 0xcc, 0xcc);
+        assert_eq!(readable(white, Color32::BLACK), white);
     }
 }
