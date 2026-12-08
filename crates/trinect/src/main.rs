@@ -5505,7 +5505,17 @@ async fn open_session(
     let vnc = if target.services.vnc {
         let events_tx = tx.clone();
         let repaint = ctx.clone();
+        let shown = vnc_view::Shown::default();
+        let view_shown = shown.clone();
         let on_event = move |event| {
+            // A new frame changes nothing but the screen, which the view
+            // reads from the framebuffer when it is drawn again.
+            if matches!(event, Event::FramebufferUpdated) {
+                if let Some(viewport) = shown.viewport(&repaint) {
+                    repaint.request_repaint_of(viewport);
+                }
+                return;
+            }
             let _ = events_tx.send(Message::Session(tab, event));
             repaint.request_repaint();
         };
@@ -5519,7 +5529,11 @@ async fn open_session(
             }),
         };
         match open_vnc(&target, link, options, on_event, trust).await {
-            Ok(session) => Some((session, Box::new(VncView::new(release_key)))),
+            Ok(session) => {
+                let mut view = Box::new(VncView::new(release_key));
+                view.shown = view_shown;
+                Some((session, view))
+            }
             // The login worked: the terminal and SFTP open without the
             // screen, which a server without VNC never had.
             Err(error) if ssh.is_some() && services.uses_ssh_login() => {
