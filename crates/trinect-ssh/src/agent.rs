@@ -1,5 +1,7 @@
 //! Connection to the system SSH agent.
 
+use russh::keys::PublicKey;
+use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 
 pub type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
@@ -26,4 +28,18 @@ pub async fn connect() -> Result<Agent, String> {
         Ok(agent) => Ok(agent.dynamic()),
         Err(pageant) => Err(format!("OpenSSH agent: {openssh}; Pageant: {pageant}")),
     }
+}
+
+/// The agent and its plain keys; certificates are left out.
+pub async fn identities() -> Result<(Agent, Vec<PublicKey>), String> {
+    let mut agent = connect().await?;
+    let identities = agent.request_identities().await.map_err(|error| error.to_string())?;
+    let keys = identities
+        .into_iter()
+        .filter_map(|identity| match identity {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    Ok((agent, keys))
 }

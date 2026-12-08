@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse, Msg};
-use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, MethodKind, MethodSet};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -112,8 +112,10 @@ impl Error {
     }
 }
 
-/// Credentials are tried in this order: agent, key file, password (also
-/// answered to keyboard-interactive prompts, which PAM-only servers use).
+/// Credentials are tried in this order: the agent's copy of the key file,
+/// the key file, the password (also answered to keyboard-interactive
+/// prompts, which PAM-only servers use), then the other agent keys; with
+/// neither key file nor password, the agent keys alone.
 #[derive(Clone)]
 pub struct Config {
     pub host: String,
@@ -185,7 +187,7 @@ struct ClientHandler {
 
 impl ClientHandler {
     /// A system file that cannot be read trusts nothing.
-    fn trusted_by_system(&self, key: &russh::keys::PublicKey) -> bool {
+    fn trusted_by_system(&self, key: &PublicKey) -> bool {
         self.system_known_hosts.as_deref().is_some_and(|path| {
             matches!(known_hosts::check(path, &self.host, self.port, key), Ok(HostKeyStatus::Known))
         })
@@ -360,18 +362,40 @@ impl Connection {
     }
 }
 
+/// Every refused key counts against the server's limit (`MaxAuthTries`, 6
+/// in OpenSSH), and an agent may hold more keys than that. With a key file
+/// or a password set, only the agent's copy of that key goes before them,
+/// as `IdentitiesOnly` does, and the other agent keys come last.
 async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Result<(), Error> {
     let user = config.user.as_str();
     let mut tried = Vec::new();
     let mut methods = MethodSet::client_supported();
+    let configured = config.key_file.is_some() || config.password.is_some();
 
+    let mut agent = None;
     if config.use_agent {
-        match agent_auth(handle, user, &mut methods).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => tried.push("agent sem chave aceita".to_string()),
+        match agent::identities().await {
+            Ok(found) => agent = Some(found),
             Err(reason) => tried.push(format!("agent indisponível ({reason})")),
         }
     }
+    if let Some((client, keys)) = &mut agent {
+        let first: Vec<PublicKey> = match &config.key_file {
+            Some(path) => public_key_of(path)
+                .and_then(|wanted| {
+                    let index = keys.iter().position(|key| key.key_data() == wanted.key_data())?;
+                    Some(keys.remove(index))
+                })
+                .into_iter()
+                .collect(),
+            None if configured => Vec::new(),
+            None => std::mem::take(keys),
+        };
+        if agent_auth(handle, user, client, first, &mut methods).await {
+            return Ok(());
+        }
+    }
+    ended_by_server(handle, user, &mut tried)?;
 
     if let Some(path) = &config.key_file {
         let key = match russh::keys::load_secret_key(path, config.key_passphrase.as_deref()) {
@@ -386,6 +410,7 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
             return Ok(());
         }
         tried.push(format!("chave {} recusada", path.display()));
+        ended_by_server(handle, user, &mut tried)?;
     }
 
     if let Some(password) = &config.password {
@@ -394,19 +419,51 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, config: &Config) -> Re
                 return Ok(());
             }
             tried.push("senha recusada".to_string());
+            ended_by_server(handle, user, &mut tried)?;
         }
         if methods.contains(&MethodKind::KeyboardInteractive) {
             if keyboard_interactive(handle, user, password).await? {
                 return Ok(());
             }
             tried.push("keyboard-interactive recusado".to_string());
+            ended_by_server(handle, user, &mut tried)?;
         }
+    }
+
+    if let Some((mut client, keys)) = agent {
+        if agent_auth(handle, user, &mut client, keys, &mut methods).await {
+            return Ok(());
+        }
+        tried.push("agent sem chave aceita".to_string());
+        ended_by_server(handle, user, &mut tried)?;
     }
 
     if tried.is_empty() {
         tried.push("nenhuma credencial informada".to_string());
     }
     Err(Error::AuthFailed { user: user.to_string(), tried })
+}
+
+/// A server that drops the connection after too many refused attempts
+/// leaves nothing to try; saying so beats the send error that would follow.
+fn ended_by_server(handle: &Handle<ClientHandler>, user: &str, tried: &mut Vec<String>) -> Result<(), Error> {
+    if !handle.is_closed() {
+        return Ok(());
+    }
+    tried.push("o servidor encerrou a conexão: tentativas demais (MaxAuthTries)".to_string());
+    Err(Error::AuthFailed { user: user.to_string(), tried: std::mem::take(tried) })
+}
+
+/// The public half of a key file: its `.pub`, else the private file, whose
+/// OpenSSH format keeps the public key readable without the passphrase.
+fn public_key_of(path: &std::path::Path) -> Option<PublicKey> {
+    let mut public = path.as_os_str().to_owned();
+    public.push(".pub");
+    if let Ok(key) = russh::keys::load_public_key(&public) {
+        return Some(key);
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    russh::keys::PrivateKey::from_openssh(text.trim()).ok().map(|key| key.public_key().clone())
 }
 
 fn accepted(result: AuthResult, methods: &mut MethodSet) -> bool {
@@ -431,31 +488,28 @@ async fn rsa_hash(
     Ok(handle.best_supported_rsa_hash().await?.flatten())
 }
 
-/// `Err` only when the agent cannot be reached; a refused key is `Ok(false)`.
+/// Whether one of `keys` was accepted.
 async fn agent_auth(
     handle: &mut Handle<ClientHandler>,
     user: &str,
+    agent: &mut agent::Agent,
+    keys: Vec<PublicKey>,
     methods: &mut MethodSet,
-) -> Result<bool, String> {
-    let mut agent = agent::connect().await?;
-    let identities = agent.request_identities().await.map_err(|error| error.to_string())?;
-    for identity in identities {
-        let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity else {
-            continue;
-        };
-        if !methods.contains(&MethodKind::PublicKey) {
+) -> bool {
+    for key in keys {
+        if !methods.contains(&MethodKind::PublicKey) || handle.is_closed() {
             break;
         }
-        let hash = rsa_hash(handle, key.algorithm()).await.map_err(|error| error.to_string())?;
+        let Ok(hash) = rsa_hash(handle, key.algorithm()).await else { break };
         // An agent that refuses to sign (locked, or the key needs a touch)
         // moves on to the next identity.
-        if let Ok(result) = handle.authenticate_publickey_with(user, key, hash, &mut agent).await
+        if let Ok(result) = handle.authenticate_publickey_with(user, key, hash, agent).await
             && accepted(result, methods)
         {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 /// Answers every hidden prompt with the password and visible ones with an

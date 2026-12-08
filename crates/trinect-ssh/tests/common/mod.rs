@@ -169,9 +169,20 @@ pub const HANGING_PORT: u16 = 1;
 
 /// Serves SSH on a local port with `host_key` and the given methods.
 pub async fn start_server(host_key: &str, methods: &[MethodKind]) -> u16 {
+    start_server_with_limit(host_key, methods, server::Config::default().max_auth_attempts).await
+}
+
+/// As `start_server`, dropping the connection after `max_auth_attempts`
+/// refused attempts, as OpenSSH's `MaxAuthTries`.
+pub async fn start_server_with_limit(
+    host_key: &str,
+    methods: &[MethodKind],
+    max_auth_attempts: usize,
+) -> u16 {
     let config = Arc::new(server::Config {
         keys: vec![russh::keys::load_secret_key(fixture(host_key), None).unwrap()],
         methods: MethodSet::from(methods),
+        max_auth_attempts,
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..server::Config::default()
