@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, R
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::auth::{ms_logon_ii_response, vnc_auth_response};
+use crate::auth::{ard_response, ms_logon_ii_response, vnc_auth_response};
 use crate::encoding::cursor::{self, Cursor};
 use crate::encoding::hextile;
 use crate::encoding::tight::{Tight, TightRect};
@@ -26,6 +26,12 @@ use crate::vencrypt::{self, TlsConfig};
 const SECURITY_NONE: u8 = 1;
 const SECURITY_VNC: u8 = 2;
 const SECURITY_VENCRYPT: u8 = 19;
+/// Apple Remote Desktop: a macOS user account instead of the VNC password.
+const SECURITY_ARD: u8 = 30;
+/// Longest Apple Remote Desktop key taken, in bytes. macOS sends 128; the
+/// cost of the exponentiation grows with the cube of the length, and
+/// without a ceiling a server could hold the handshake for minutes.
+const MAX_ARD_KEY: usize = 512;
 /// UltraVNC's MS-Logon II: a Windows account instead of the VNC password.
 const SECURITY_MS_LOGON_II: u8 = 113;
 
@@ -63,7 +69,7 @@ pub enum Error {
     #[error("authentication failed: {}", if .0.is_empty() { "wrong password" } else { .0.as_str() })]
     AuthFailed(String),
     /// RSA-AES carries the user name and the password in at most 255 bytes
-    /// each; MS-Logon II in 255 and 63.
+    /// each; MS-Logon II in 255 and 63; Apple Remote Desktop in 63 each.
     #[error("the user name or the password is longer than the security type carries")]
     CredentialTooLong,
     #[error("TLS: {0}")]
@@ -605,9 +611,19 @@ pub fn accepted_minor(greeting: &[u8]) -> Option<u8> {
 
 /// Whether the client can authenticate with this security type.
 pub fn is_supported_security(kind: u32) -> bool {
-    [SECURITY_NONE, SECURITY_VNC, SECURITY_VENCRYPT, RA2, RA2NE, RA2_256, RA2NE_256, SECURITY_MS_LOGON_II]
-        .into_iter()
-        .any(|known| u32::from(known) == kind)
+    [
+        SECURITY_NONE,
+        SECURITY_VNC,
+        SECURITY_VENCRYPT,
+        RA2,
+        RA2NE,
+        RA2_256,
+        RA2NE_256,
+        SECURITY_MS_LOGON_II,
+        SECURITY_ARD,
+    ]
+    .into_iter()
+    .any(|known| u32::from(known) == kind)
 }
 
 /// RealVNC's types whose protocol is not published: the two-step RSA-AES
@@ -677,6 +693,11 @@ async fn authenticate(
             check_security_result(&mut stream, minor).await?;
             Ok((stream, "MS-Logon II".into(), false))
         }
+        SECURITY_ARD => {
+            ard(&mut stream, config).await?;
+            check_security_result(&mut stream, minor).await?;
+            Ok((stream, "Apple Remote Desktop".into(), false))
+        }
         RA2 | RA2NE | RA2_256 | RA2NE_256 => {
             let mut stream = ra2::negotiate(stream, security, config).await?;
             check_security_result(&mut stream, minor).await?;
@@ -725,11 +746,13 @@ fn refusal(offered: Vec<u32>, config: &Config, encrypted_only: bool) -> Error {
 /// RSA-AES encrypts without a CA, the AES-256 type first, but always asks
 /// for the password: with one configured it goes before None, so a server
 /// that also allows None still gets an encrypted session; without one None
-/// is the way in.
+/// is the way in. Apple Remote Desktop, which macOS offers next to the VNC
+/// password, goes before it when a user name is configured: the account
+/// travels encrypted and the VNC password does not.
 fn preference(config: &Config) -> Vec<u8> {
     let has_ca = config.tls.ca_pem.is_some();
     let has_password = config.password.is_some();
-    let mut order = Vec::with_capacity(8);
+    let mut order = Vec::with_capacity(9);
     if has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -740,7 +763,12 @@ fn preference(config: &Config) -> Vec<u8> {
     if !has_password {
         order.extend([RA2_256, RA2]);
     }
-    order.extend([RA2NE_256, RA2NE, SECURITY_VNC, SECURITY_MS_LOGON_II]);
+    order.extend([RA2NE_256, RA2NE]);
+    match config.username.is_some() {
+        true => order.extend([SECURITY_ARD, SECURITY_VNC]),
+        false => order.extend([SECURITY_VNC, SECURITY_ARD]),
+    }
+    order.push(SECURITY_MS_LOGON_II);
     if !has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -778,6 +806,30 @@ async fn ms_logon_ii<S: AsyncRead + AsyncWrite + Unpin>(
         let private = rng.random::<u64>();
         let mut fill = |field: &mut [u8]| rng.fill(field);
         ms_logon_ii_response(generator, modulus, server_public, private, username, password, &mut fill)?
+    };
+    stream.write_all(&response).await?;
+    Ok(())
+}
+
+async fn ard<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, config: &Config) -> Result<(), Error> {
+    let generator = stream.read_u16().await?;
+    let key_length = usize::from(stream.read_u16().await?);
+    if key_length == 0 || key_length > MAX_ARD_KEY {
+        return Err(Error::Protocol(format!("Apple Remote Desktop key of {key_length} bytes")));
+    }
+    let mut prime = vec![0u8; key_length];
+    stream.read_exact(&mut prime).await?;
+    let mut server_public = vec![0u8; key_length];
+    stream.read_exact(&mut server_public).await?;
+    let username = config.username.as_deref().ok_or(Error::UsernameRequired)?;
+    let password = config.password.as_deref().ok_or(Error::PasswordRequired)?;
+    // The thread's generator is not `Send`, so it is gone before the write.
+    let response = {
+        let mut rng = rand::rng();
+        let mut private = vec![0u8; key_length];
+        rng.fill(&mut private[..]);
+        let mut fill = |field: &mut [u8]| rng.fill(field);
+        ard_response(generator, &prime, &server_public, &private, username, password, &mut fill)?
     };
     stream.write_all(&response).await?;
     Ok(())
