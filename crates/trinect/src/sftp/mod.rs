@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -1599,10 +1599,11 @@ impl SftpColumn {
         let galley = painter.layout_job(job);
         painter.galley(egui::pos2(x, y - galley.size().y / 2.0), galley, color.color32());
         let response = response.on_hover_text(format!(
-            "{}\n{} {}",
+            "{}\n{} {}\n{}",
             entry.path,
             entry.mode.map(mode_string).unwrap_or_default(),
-            self.owners.label(entry).unwrap_or_default()
+            self.owners.label(entry).unwrap_or_default(),
+            date_utc(entry.modified)
         ));
         let modifiers = ui.input(|input| input.modifiers);
         if response.clicked() || response.secondary_clicked() || response.drag_started() {
@@ -2641,15 +2642,26 @@ fn human_size_in(locale: crate::i18n::Locale, bytes: u64) -> String {
     }
 }
 
-/// `AAAA-MM-DD HH:MM` in UTC.
+/// `AAAA-MM-DD HH:MM` in the local time zone, as the file manager shows
+/// local files.
 fn date(modified: Option<u32>) -> String {
-    match modified {
-        Some(seconds) => {
-            let time = UNIX_EPOCH + Duration::from_secs(u64::from(seconds));
-            crate::terminal::log::utc(time)[..16].to_string()
-        }
-        None => String::new(),
-    }
+    date_in(modified, &chrono::Local)
+}
+
+/// `AAAA-MM-DD HH:MM UTC`, for the hint: the server's logs may be in UTC.
+fn date_utc(modified: Option<u32>) -> String {
+    let date = date_in(modified, &chrono::Utc);
+    if date.is_empty() { date } else { format!("{date} UTC") }
+}
+
+fn date_in<Zone: chrono::TimeZone>(modified: Option<u32>, zone: &Zone) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    modified
+        .and_then(|seconds| chrono::DateTime::from_timestamp(i64::from(seconds), 0))
+        .map(|time| time.with_timezone(zone).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn mode_string(mode: u32) -> String {
@@ -2717,7 +2729,13 @@ mod tests {
         assert_eq!(human_size_in(crate::i18n::Locale::En, 1536), "1.5 KB");
         assert_eq!(human_size_in(crate::i18n::Locale::PtBr, 1536), "1,5 KB");
         assert_eq!(mode_string(0o754), "rwxr-xr--");
-        assert_eq!(date(Some(0)), "1970-01-01 00:00");
+        assert_eq!(date_utc(Some(0)), "1970-01-01 00:00 UTC");
+        assert_eq!(date_utc(None), "");
+        // Shown in the local zone; a server in UTC used to look 3 hours
+        // ahead in Brasília.
+        let brasilia = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        assert_eq!(date_in(Some(0), &brasilia), "1969-12-31 21:00");
+        assert_eq!(date_in(None, &brasilia), "");
     }
 
     #[test]
