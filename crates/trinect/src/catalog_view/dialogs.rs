@@ -35,7 +35,17 @@ pub(super) enum Dialog {
     Many {
         ids: Vec<String>,
     },
+    /// "Verificar tudo" over more connections than `CHECK_ALL_ASK_ABOVE`.
+    CheckAll {
+        count: usize,
+        screens: bool,
+    },
 }
+
+/// "Verificar tudo" opens a connection to every machine: past this many it
+/// asks first, as a click by mistake on a large catalog costs minutes of
+/// network on all of them.
+pub(super) const CHECK_ALL_ASK_ABOVE: usize = 20;
 
 /// The panel and page colors of the light and dark themes, where a group
 /// color shows as a marker (`groupColorCheck` of the mockup).
@@ -93,6 +103,14 @@ impl CatalogView {
         Some(open_action(ids))
     }
 
+    pub(super) fn check_all_or_ask(&mut self, count: usize, screens: bool) -> Option<CatalogAction> {
+        if count > CHECK_ALL_ASK_ABOVE {
+            self.open_dialog(Dialog::CheckAll { count, screens });
+            return None;
+        }
+        Some(check_all_action(screens))
+    }
+
     fn any_down(&self, ids: &[String]) -> bool {
         ids.iter().any(|id| self.checks.state(id) == Some(CheckState::Down))
     }
@@ -117,6 +135,7 @@ impl CatalogView {
                 self.down_ui(ctx, catalog, ids, rechecking, still, fresh, action)
             }
             Dialog::Many { ids } => self.many_ui(ctx, ids, fresh, action),
+            Dialog::CheckAll { count, screens } => check_all_ui(ctx, count, screens, fresh, action),
         };
     }
 
@@ -321,6 +340,52 @@ impl CatalogView {
             None => Some(Dialog::Down { ids, rechecking, still }),
         }
     }
+}
+
+fn check_all_action(screens: bool) -> CatalogAction {
+    if screens { CatalogAction::CheckScreens(None) } else { CatalogAction::CheckAll }
+}
+
+fn check_all_ui(
+    ctx: &egui::Context,
+    count: usize,
+    screens: bool,
+    fresh: bool,
+    action: &mut Option<CatalogAction>,
+) -> Option<Dialog> {
+    let mut check = false;
+    let mut cancelled = false;
+    let modal = components::dialog(ctx, egui::Id::unique("catalog-check-all"), style::DIALOG_S, |ui| {
+        let title = t!("catalog-check-all-title", count = count);
+        components::dialog_header(ui, Icon::Refresh, &title, None, false);
+        components::dialog_body(ui, |ui| {
+            ui.label(t!("catalog-check-all-text", count = count, max = crate::port_check::MAX_PARALLEL));
+            if screens {
+                ui.label(t!("catalog-check-screens-text"));
+            }
+        });
+        components::dialog_footer(
+            ui,
+            |ui| {
+                let cancel = ui.add(btn(t!("app-cancel")));
+                if fresh && ui.is_visible() {
+                    cancel.request_focus();
+                }
+                cancelled = cancel.clicked();
+            },
+            |ui| {
+                check = ui.add(btn(t!("catalog-check-all-yes", count = count)).primary()).clicked();
+            },
+        );
+    });
+    if check {
+        *action = Some(check_all_action(screens));
+        return None;
+    }
+    if cancelled || closed(&modal, false) {
+        return None;
+    }
+    Some(Dialog::CheckAll { count, screens })
 }
 
 enum Down {
@@ -791,6 +856,20 @@ mod tests {
         assert!(view.dialog.is_none());
         assert!(view.open_or_ask(vec!["a".into(), "b".into()]).is_none());
         assert!(matches!(&view.dialog, Some(Dialog::Down { ids, .. }) if ids.len() == 2));
+    }
+
+    #[test]
+    fn checking_a_large_catalog_asks_first() {
+        let mut view = CatalogView::default();
+        let small = view.check_all_or_ask(CHECK_ALL_ASK_ABOVE, false);
+        assert!(matches!(small, Some(CatalogAction::CheckAll)));
+        assert!(view.dialog.is_none());
+        assert!(view.check_all_or_ask(CHECK_ALL_ASK_ABOVE + 1, false).is_none());
+        assert!(
+            matches!(view.dialog, Some(Dialog::CheckAll { count, screens: false }) if count == CHECK_ALL_ASK_ABOVE + 1)
+        );
+        let small = view.check_all_or_ask(CHECK_ALL_ASK_ABOVE, true);
+        assert!(matches!(small, Some(CatalogAction::CheckScreens(None))));
     }
 
     #[test]

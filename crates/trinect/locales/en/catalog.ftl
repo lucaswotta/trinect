@@ -353,12 +353,18 @@ catalog-state-down-short = down
 catalog-state-unchecked-short = not checked
 catalog-check-all = Check all
 catalog-check-all-hint = Tests the ports of every connection, up to { $max } at a time
+catalog-check-all-title = Check { $count } connections?
+catalog-check-all-text = Opens and closes a TCP connection to each machine of the catalog, up to { $max } at a time. No data is sent.
+catalog-check-all-yes = Check { $count }
+catalog-check-screens = Check all and update the pictures
+catalog-check-screen = Check and update the picture
+catalog-check-group-screens = Check and update the pictures ({ $count })
+catalog-check-screens-text = Each VNC screen that answers opens a read-only session to keep the picture of its card. A screen that fails keeps its previous picture.
 catalog-check-group = Check state
 catalog-check-group-hint = Tests the ports of each connection in this group, up to { $max } at a time
 catalog-check-progress = Checking { $done } of { $total }, up to { $max } at a time
 catalog-check-cancel = Cancel
-catalog-checked-at = Checked at { $time }, again every { $minutes } min
-catalog-checked-at-manual = Checked at { $time }
+catalog-checked-at = Checked at { $time }
 catalog-sum-up = { $count } up
 catalog-sum-ssh = { $count } SSH only
 catalog-sum-down = { $count } down
@@ -367,7 +373,14 @@ catalog-connect-before = Connect to{" "}
 catalog-connect-after = {" "}without saving
 catalog-connect-key = Enter
 catalog-empty-filter = No connection in this state. Change the state filter to see the others.
-catalog-see-all = See all connections
+catalog-found-elsewhere = { $count ->
+    [one] 1 connection with this text is outside this filter, in another group or state.
+   *[other] { $count } connections with this text are outside this filter, in other groups or states.
+}
+catalog-see-elsewhere = { $count ->
+    [one] See 1 in the whole catalog
+   *[other] See { $count } in the whole catalog
+}
 catalog-services-hint = What the three bars mean
 catalog-services-legend = Three bars, always in the order SFTP · VNC · SSH. Full: the connection has the service. Outline: it has not.
 catalog-services-all = SFTP, VNC and SSH
@@ -402,7 +415,6 @@ catalog-term-hint = Name, host, group or tag
 catalog-term-drop = Take this term out
 catalog-groups-drop-hint = Drop here to take out of the group
 catalog-group-rename-hint = Double click or F2 renames
-catalog-group-no-direct = This group only has subgroups: check one of them.
 catalog-group-name-hint = Group name
 catalog-group-name-slash = The group name cannot have a /.
 catalog-group-exists = The group { $name } already exists.

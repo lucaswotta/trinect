@@ -411,8 +411,11 @@ struct KeyChanged {
 
 struct Trinect {
     runtime: Runtime,
-    /// The TCP test of each machine, on open, every 5 minutes and on request.
+    /// The TCP test of each machine, on request.
     checker: port_check::Checker,
+    /// Input held for the next frame, after a click or Tab that moves the
+    /// focus.
+    deferred_input: Vec<egui::Event>,
     sessions: Tabs<Tab>,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
@@ -551,6 +554,7 @@ impl Trinect {
         Self {
             runtime,
             checker: port_check::Checker::default(),
+            deferred_input: Vec::new(),
             sessions: Tabs::default(),
             shown: None,
             ctrl: CtrlHold::default(),
@@ -1774,8 +1778,15 @@ impl Trinect {
                 self.group_credential =
                     Some(connection_form::GroupCredentialForm::new(&self.catalog, &group));
             }
-            CatalogAction::CheckAll => self.check(port_check::Scope::All),
-            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder)),
+            CatalogAction::CheckAll => self.check(port_check::Scope::All, false),
+            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder), false),
+            CatalogAction::CheckScreens(folder) => {
+                self.check(folder.map_or(port_check::Scope::All, port_check::Scope::Group), true)
+            }
+            CatalogAction::CheckScreen(id) => {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.check(port_check::Scope::One { id, name }, true)
+            }
             CatalogAction::Wall(ids) => self.ask_wall(&ids),
             CatalogAction::Multi(folder) => {
                 let source = multi_view::Source::Group(folder);
@@ -2896,55 +2907,43 @@ impl Trinect {
         }
     }
 
-    /// Starts a round by hand; one round at a time.
-    fn check(&mut self, scope: port_check::Scope) {
+    /// Starts a round by hand; one round at a time. With `screens` it also
+    /// takes a picture of each VNC screen that answers.
+    fn check(&mut self, scope: port_check::Scope, screens: bool) {
         if let Some(round) = &self.checker.round {
             let what = scope_text(&round.scope);
             self.notices.push(NoticeKind::Warn, t!("app-check-busy", what = what), None, Instant::now());
             return;
         }
-        let connections: Vec<&Connection> = self
-            .catalog
-            .connections
-            .iter()
-            .filter(|connection| match &scope {
-                port_check::Scope::All => true,
-                port_check::Scope::Group(folder) => connection.folder == *folder,
-            })
-            .collect();
+        let connections: Vec<&Connection> =
+            self.catalog.connections.iter().filter(|connection| scope.covers(connection)).collect();
         if !self.checker.start(
             self.runtime.handle(),
             &connections,
             &self.catalog.connections,
             &self.prefs,
             scope,
+            screens,
         ) {
             self.notices.push(NoticeKind::Warn, t!("app-check-empty"), None, Instant::now());
         }
     }
 
-    /// Takes the results that arrived and, with the periodic check on,
-    /// starts the automatic round when due; an automatic round over a
-    /// running one is skipped.
+    /// Takes the results that arrived. Rounds start only on request: an
+    /// automatic one would open connections to every machine of a large
+    /// catalog without the user asking.
     fn check_tick(&mut self, ctx: &egui::Context) {
         self.checker.poll();
-        let now = Instant::now();
-        let periodic = self.prefs.periodic_check;
-        if self.checker.automatic_due(periodic, now) {
-            let connections: Vec<&Connection> = self.catalog.connections.iter().collect();
-            self.checker.start(
-                self.runtime.handle(),
-                &connections,
-                &self.catalog.connections,
-                &self.prefs,
-                port_check::Scope::All,
-            );
+        for (id, snapshot) in self.checker.take_screens() {
+            if let Err(error) = self.gallery.save(&id, &snapshot) {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or(id);
+                let text = t!("app-snapshot-error", name = name, error = error.to_string());
+                self.notices.push(NoticeKind::Error, text, None, Instant::now());
+            }
         }
-        self.catalog_view.checks = self.checker.view(periodic);
+        self.catalog_view.checks = self.checker.view();
         if self.checker.is_running() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if periodic {
-            ctx.request_repaint_after(self.checker.schedule.wait(now));
         }
     }
 
@@ -3457,6 +3456,18 @@ impl Trinect {
 }
 
 impl eframe::App for Trinect {
+    /// Keys typed in the frame of a click reach the field the click
+    /// focuses, a frame later.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let mut events = std::mem::take(&mut self.deferred_input);
+        events.append(&mut raw_input.events);
+        self.deferred_input = keyboard::defer_after_focus_move(&mut events);
+        raw_input.events = events;
+        if !self.deferred_input.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Connections deleted and still undoable leave the vault now.
     fn on_exit(&mut self) {
         for id in self.undo.pending_deletes() {
@@ -5379,6 +5390,7 @@ fn scope_text(scope: &port_check::Scope) -> String {
         port_check::Scope::Group(folder) => {
             t!("app-check-scope-group", group = folder.replace(catalog::FOLDER_SEPARATOR, " / "))
         }
+        port_check::Scope::One { name, .. } => t!("app-check-scope-group", group = name.as_str()),
     }
 }
 

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
@@ -148,46 +149,140 @@ pub struct Shown {
     pub taken: u64,
 }
 
-/// The pictures read so far, as textures, read once per connection.
+/// What the gallery has for a connection this frame.
+pub enum Picture<'a> {
+    Ready(&'a Shown),
+    /// Being read off the interface thread; the tile waits without text.
+    Loading,
+    /// No picture, or one that could not be read.
+    Missing,
+}
+
+/// Textures kept at once: past it the least recently drawn are dropped and
+/// read again when they scroll back. A 640x480 picture is 1.2 MB of RGBA.
+/// Textures drawn in this frame or the one before stay past it, since a
+/// large screen shows more cards than this and dropping a card on screen
+/// made the grid read its pictures again every frame.
+pub const KEPT_TEXTURES: usize = 100;
+
+enum Slot {
+    /// Waits for the reader with this ticket; an older answer is stale.
+    Loading(u64),
+    Missing,
+    Ready {
+        shown: Shown,
+        used: u64,
+        /// The egui pass it was last drawn in.
+        pass: u64,
+    },
+}
+
+/// What the reader thread sends back: the picture as an image, ready for
+/// a texture, or `None`.
+type Loaded = (String, u64, Option<(ColorImage, u64)>);
+/// A connection id, its ticket and the largest texture side.
+type Request = (String, u64, usize);
+
+/// The pictures of the grid as textures. Files are read and decoded on a
+/// thread of their own, since hundreds of them in one frame froze the
+/// window, and past [`KEPT_TEXTURES`] only the ones on screen stay in
+/// memory.
 pub struct Gallery {
     dir: Option<PathBuf>,
-    shown: HashMap<String, Option<Shown>>,
+    slots: HashMap<String, Slot>,
+    capacity: usize,
+    /// Counts the pictures drawn, to know which was drawn longest ago.
+    uses: u64,
+    tickets: u64,
+    reader: Option<(Sender<Request>, Receiver<Loaded>)>,
 }
 
 impl Gallery {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir, shown: HashMap::new() }
+        Self::with_capacity(dir, KEPT_TEXTURES)
     }
 
-    pub fn get(&mut self, ctx: &egui::Context, id: &str) -> Option<&Shown> {
-        let dir = self.dir.as_deref();
-        self.shown
-            .entry(id.to_string())
-            .or_insert_with(|| {
-                let dir = dir?;
-                let max_side = ctx.input(|input| input.max_texture_side);
-                let snapshot = match load(dir, id) {
-                    Ok(Some(snapshot)) if snapshot.width.max(snapshot.height) <= max_side => snapshot,
-                    Ok(None) => return None,
-                    // A broken file is dropped; the next session close writes it again.
-                    // So is one past the GPU limit, which an older version
-                    // could write and wgpu panics on.
-                    _ => {
-                        remove(dir, id).ok();
-                        return None;
+    fn with_capacity(dir: Option<PathBuf>, capacity: usize) -> Self {
+        Self { dir, slots: HashMap::new(), capacity, uses: 0, tickets: 0, reader: None }
+    }
+
+    pub fn get(&mut self, ctx: &egui::Context, id: &str) -> Picture<'_> {
+        self.receive(ctx);
+        let Some(dir) = self.dir.clone() else { return Picture::Missing };
+        if !self.slots.contains_key(id) {
+            self.tickets += 1;
+            let ticket = self.tickets;
+            let max_side = ctx.input(|input| input.max_texture_side);
+            let (requests, _) = self.reader.get_or_insert_with(|| spawn_reader(dir, ctx.clone()));
+            if requests.send((id.to_string(), ticket, max_side)).is_err() {
+                return Picture::Missing;
+            }
+            self.slots.insert(id.to_string(), Slot::Loading(ticket));
+        }
+        self.uses += 1;
+        match self.slots.get_mut(id) {
+            Some(Slot::Ready { shown, used, pass }) => {
+                *used = self.uses;
+                *pass = ctx.cumulative_pass_nr();
+                Picture::Ready(shown)
+            }
+            Some(Slot::Loading(_)) => Picture::Loading,
+            _ => Picture::Missing,
+        }
+    }
+
+    /// Turns what the reader sent into textures and drops the textures
+    /// drawn longest ago past the capacity.
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some((_, answers)) = &self.reader else { return };
+        while let Ok((id, ticket, image)) = answers.try_recv() {
+            if !matches!(self.slots.get(&id), Some(Slot::Loading(waiting)) if *waiting == ticket) {
+                continue;
+            }
+            self.uses += 1;
+            let slot = match image {
+                Some((image, taken)) => {
+                    let texture = ctx.load_texture(format!("snapshot-{id}"), image, TextureOptions::LINEAR);
+                    Slot::Ready {
+                        shown: Shown { texture, taken },
+                        used: self.uses,
+                        pass: ctx.cumulative_pass_nr(),
                     }
-                };
-                let image =
-                    ColorImage::from_rgba_unmultiplied([snapshot.width, snapshot.height], &snapshot.rgba);
-                let texture = ctx.load_texture(format!("snapshot-{id}"), image, TextureOptions::LINEAR);
-                Some(Shown { texture, taken: snapshot.taken })
-            })
-            .as_ref()
+                }
+                None => Slot::Missing,
+            };
+            self.slots.insert(id, slot);
+        }
+        // At the start of a frame its cards were last drawn in the frame
+        // before, so both count as on screen.
+        let on_screen = ctx.cumulative_pass_nr().saturating_sub(1);
+        let mut kept = 0;
+        let mut off_screen: Vec<(u64, String)> = Vec::new();
+        for (id, slot) in &self.slots {
+            if let Slot::Ready { used, pass, .. } = slot {
+                kept += 1;
+                if *pass < on_screen {
+                    off_screen.push((*used, id.clone()));
+                }
+            }
+        }
+        if kept > self.capacity {
+            off_screen.sort_unstable();
+            for (_, id) in off_screen.iter().take(kept - self.capacity) {
+                self.slots.remove(id);
+            }
+        }
+    }
+
+    /// Connections whose picture was asked for and not dropped since.
+    #[cfg(test)]
+    pub fn asked(&self) -> usize {
+        self.slots.len()
     }
 
     /// Keeps a new picture and drops the texture of the old one.
     pub fn save(&mut self, id: &str, snapshot: &Snapshot) -> io::Result<()> {
-        self.shown.remove(id);
+        self.slots.remove(id);
         match &self.dir {
             Some(dir) => save(dir, id, snapshot),
             None => Ok(()),
@@ -195,12 +290,45 @@ impl Gallery {
     }
 
     pub fn remove(&mut self, id: &str) -> io::Result<()> {
-        self.shown.remove(id);
+        self.slots.remove(id);
         match &self.dir {
             Some(dir) => remove(dir, id),
             None => Ok(()),
         }
     }
+}
+
+/// One thread reads the pictures in the order asked and wakes the window
+/// as each one is ready.
+fn spawn_reader(dir: PathBuf, ctx: egui::Context) -> (Sender<Request>, Receiver<Loaded>) {
+    let (requests, asked) = mpsc::channel::<Request>();
+    let (answer, answers) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("snapshot-reader".into())
+        .spawn(move || {
+            for (id, ticket, max_side) in asked {
+                let image = match load(&dir, &id) {
+                    Ok(Some(snapshot)) if snapshot.width.max(snapshot.height) <= max_side => {
+                        let size = [snapshot.width, snapshot.height];
+                        Some((ColorImage::from_rgba_unmultiplied(size, &snapshot.rgba), snapshot.taken))
+                    }
+                    Ok(None) => None,
+                    // A broken file is dropped; the next session close writes it again.
+                    // So is one past the GPU limit, which an older version
+                    // could write and wgpu panics on.
+                    _ => {
+                        remove(&dir, &id).ok();
+                        None
+                    }
+                };
+                if answer.send((id, ticket, image)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        })
+        .expect("spawn the snapshot reader");
+    (requests, answers)
 }
 
 #[cfg(test)]
@@ -216,6 +344,111 @@ mod tests {
     fn picture() -> Snapshot {
         let rgba = (0..4 * 3).flat_map(|i| [i as u8 * 10, 20, 30, 255]).collect();
         Snapshot { width: 4, height: 3, rgba, taken: 1_764_500_000 }
+    }
+
+    /// Asks until the reader answers; the taken time of the picture.
+    fn settle(gallery: &mut Gallery, ctx: &egui::Context, id: &str) -> Option<u64> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match gallery.get(ctx, id) {
+                Picture::Ready(shown) => return Some(shown.taken),
+                Picture::Missing => return None,
+                Picture::Loading => {
+                    assert!(std::time::Instant::now() < deadline, "the reader did not answer");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn next_frame(ctx: &egui::Context) {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+
+    fn ready(gallery: &Gallery) -> Vec<&str> {
+        let mut ids: Vec<&str> = gallery
+            .slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Ready { .. }))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The grid froze reading every picture in one frame: the first ask
+    /// only queues the file, and the picture comes on a later frame.
+    #[test]
+    fn gallery_reads_off_the_interface_thread() {
+        let dir = temp_dir("async");
+        save(&dir, "a", &picture()).unwrap();
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::new(Some(dir.clone()));
+        assert!(matches!(gallery.get(&ctx, "a"), Picture::Loading));
+        assert_eq!(settle(&mut gallery, &ctx, "a"), Some(picture().taken));
+        assert_eq!(settle(&mut gallery, &ctx, "none"), None);
+        assert!(matches!(Gallery::new(None).get(&ctx, "a"), Picture::Missing));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gallery_drops_the_textures_drawn_longest_ago() {
+        let dir = temp_dir("capacity");
+        for id in ["a", "b", "c"] {
+            save(&dir, id, &picture()).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::with_capacity(Some(dir.clone()), 2);
+        for id in ["a", "b", "a", "c"] {
+            settle(&mut gallery, &ctx, id);
+            next_frame(&ctx);
+        }
+        gallery.get(&ctx, "a");
+        assert_eq!(ready(&gallery), ["a", "c"]);
+        assert_eq!(settle(&mut gallery, &ctx, "b"), Some(picture().taken), "read again when drawn again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A large screen showed more cards than the capacity, and dropping the
+    /// ones on screen made the grid read them again every frame.
+    #[test]
+    fn gallery_keeps_every_texture_on_screen() {
+        let dir = temp_dir("on-screen");
+        let ids = ["a", "b", "c"];
+        for id in ids {
+            save(&dir, id, &picture()).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::with_capacity(Some(dir.clone()), 2);
+        for id in ids {
+            settle(&mut gallery, &ctx, id);
+        }
+        for _ in 0..3 {
+            next_frame(&ctx);
+            for id in ids {
+                assert!(matches!(gallery.get(&ctx, id), Picture::Ready(_)), "{id} was read again");
+            }
+        }
+        assert_eq!(ready(&gallery), ids);
+        next_frame(&ctx);
+        next_frame(&ctx);
+        gallery.get(&ctx, "c");
+        assert_eq!(ready(&gallery), ["b", "c"], "off screen, the capacity holds again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A picture saved while the old one was being read wins.
+    #[test]
+    fn answer_for_a_replaced_picture_is_dropped() {
+        let dir = temp_dir("stale");
+        save(&dir, "a", &picture()).unwrap();
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::new(Some(dir.clone()));
+        assert!(matches!(gallery.get(&ctx, "a"), Picture::Loading));
+        let newer = Snapshot { taken: picture().taken + 60, ..picture() };
+        gallery.save("a", &newer).unwrap();
+        assert_eq!(settle(&mut gallery, &ctx, "a"), Some(newer.taken));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -252,7 +485,7 @@ mod tests {
         fs::write(dir.join("bad.png"), b"not a png").unwrap();
         assert!(load(&dir, "bad").is_err());
         let mut gallery = Gallery::new(Some(dir.clone()));
-        assert!(gallery.get(&egui::Context::default(), "bad").is_none());
+        assert!(settle(&mut gallery, &egui::Context::default(), "bad").is_none());
         assert!(!dir.join("bad.png").exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -266,7 +499,7 @@ mod tests {
         let max_side = ctx.input(|input| input.max_texture_side);
         assert!(max_side < 4096);
         let mut gallery = Gallery::new(Some(dir.clone()));
-        assert!(gallery.get(&ctx, "tall").is_none());
+        assert!(settle(&mut gallery, &ctx, "tall").is_none());
         assert!(!dir.join("tall.png").exists());
         fs::remove_dir_all(dir).unwrap();
     }
