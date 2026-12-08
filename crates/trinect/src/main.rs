@@ -429,6 +429,8 @@ struct Trinect {
     prefs_file: Option<catalog::Store<Preferences>>,
     prefs: Preferences,
     saved_prefs: Preferences,
+    /// The preferences whose save failed, not tried again every frame.
+    prefs_failed: Option<Preferences>,
     catalog_view: CatalogView,
     /// Last screen of each VNC connection, drawn by the catalog grid.
     gallery: snapshot::Gallery,
@@ -563,6 +565,7 @@ impl Trinect {
             catalog_file,
             prefs_file,
             saved_prefs: prefs.clone(),
+            prefs_failed: None,
             language: prefs.language,
             themes: None,
             settings: None,
@@ -742,20 +745,35 @@ impl Trinect {
     }
 
     fn save_prefs_if_changed(&mut self) {
-        if self.prefs == self.saved_prefs {
-            return;
+        // A failure is already in the status bar.
+        if prefs_pending(&self.prefs, &self.saved_prefs, self.prefs_failed.as_ref()) {
+            let _ = self.save_prefs();
         }
-        self.saved_prefs = self.prefs.clone();
-        let Some(file) = &mut self.prefs_file else { return };
+    }
+
+    /// `saved_prefs` moves only once the file has them: after a failure
+    /// the same preferences go again on the next change or on exit.
+    fn save_prefs(&mut self) -> Result<(), String> {
+        let Some(file) = &mut self.prefs_file else {
+            self.saved_prefs = self.prefs.clone();
+            return Ok(());
+        };
         match file.save(&self.prefs) {
             Ok(saved) => {
+                self.prefs_failed = None;
+                self.saved_prefs = self.prefs.clone();
                 if let Some(merged) = saved.merged {
                     self.saved_prefs = merged.clone();
                     self.prefs = merged;
                 }
                 self.notify_kept(saved.kept);
+                Ok(())
             }
-            Err(error) => self.notices.error(t!("app-settings-not-saved", error = error), Instant::now()),
+            Err(error) => {
+                self.prefs_failed = Some(self.prefs.clone());
+                self.notices.error(t!("app-settings-not-saved", error = error.as_str()), Instant::now());
+                Err(error)
+            }
         }
     }
 
@@ -3497,6 +3515,11 @@ impl eframe::App for Trinect {
 
     /// Connections deleted and still undoable leave the vault now.
     fn on_exit(&mut self) {
+        if self.prefs != self.saved_prefs
+            && let Err(error) = self.save_prefs()
+        {
+            eprintln!("{error}");
+        }
         for id in self.undo.pending_deletes() {
             if let Err(error) = vault::delete_all(&id) {
                 eprintln!("{error}");
@@ -3723,6 +3746,13 @@ fn default_export_path() -> String {
         .map(|dirs| dirs.home_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     dir.join(EXPORT_FILE).display().to_string()
+}
+
+/// Whether the preferences differ from the file, apart from the ones whose
+/// save just failed: those wait for another change or the exit rather than
+/// an error every frame.
+fn prefs_pending(prefs: &Preferences, saved: &Preferences, failed: Option<&Preferences>) -> bool {
+    prefs != saved && failed != Some(prefs)
 }
 
 /// Opens a host clicked in the terminal as a quick connection in a new
@@ -5769,6 +5799,21 @@ pub(crate) async fn open_vnc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_that_failed_to_save_go_again_on_the_next_change() {
+        let saved = Preferences::default();
+        let mut failed = saved.clone();
+        failed.terminal_font_size += 1.0;
+        assert!(prefs_pending(&failed, &saved, None));
+        // The same failed state waits; it is not `saved`, so exit saves it.
+        assert!(!prefs_pending(&failed, &saved, Some(&failed)));
+        assert_ne!(failed, saved);
+        let mut changed = failed.clone();
+        changed.terminal_font_size += 1.0;
+        assert!(prefs_pending(&changed, &saved, Some(&failed)));
+        assert!(!prefs_pending(&saved, &saved, Some(&failed)));
+    }
 
     #[test]
     fn host_key_questions_of_ended_logins_are_dropped() {
