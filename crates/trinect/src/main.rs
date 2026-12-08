@@ -76,7 +76,7 @@ use crate::icons::Icon;
 use crate::notices::{Kind as NoticeKind, Notices};
 use crate::prefs::{Language, Preferences};
 use crate::settings_view::SettingsView;
-use crate::sftp::SftpColumn;
+use crate::sftp::{SftpColumn, StartPin};
 use crate::tabs::{CtrlHold, TabId, Tabs};
 use crate::target::{Secrets, Target};
 use crate::terminal::{TerminalColumn, TerminalSettings};
@@ -461,6 +461,9 @@ struct Trinect {
     /// The blocked connection of a changed host key.
     key_changed: Option<KeyChanged>,
     login_prompt: Option<credentials::LoginPrompt>,
+    /// A folder picked in the SFTP tree of a session, with the id of its
+    /// connection, to keep in the catalog.
+    sftp_pin: Option<(String, StartPin)>,
     /// The connections of "Abrir todas" not opened yet.
     open_queue: open_queue::OpenQueue,
     /// The progress last shown of `open_queue`, so the notice changes only
@@ -594,6 +597,7 @@ impl Trinect {
             host_key_questions: VecDeque::new(),
             key_changed: None,
             login_prompt: None,
+            sftp_pin: None,
             open_queue: open_queue::OpenQueue::default(),
             open_progress_shown: None,
             close_prompt: None,
@@ -856,6 +860,17 @@ impl Trinect {
         let Some(form) = self.sessions.get_mut(id).and_then(|tab| tab.form.take()) else { return };
         self.quick = Some(form);
         self.quick_tab = Some(id);
+    }
+
+    fn save_sftp_pin(&mut self) {
+        let Some((id, pin)) = self.sftp_pin.take() else { return };
+        let Some(connection) = self.catalog.get(&id).cloned() else { return };
+        let dir = match &pin {
+            StartPin::Connection(start) | StartPin::Group(_, start) => start.dir.clone(),
+        };
+        pin_sftp_start(&mut self.catalog, connection, pin);
+        self.save_catalog();
+        self.notices.push(NoticeKind::Ok, t!("sftp-start-saved", dir = dir), None, Instant::now());
     }
 
     fn open_connection(&mut self, ctx: &egui::Context, id: &str) {
@@ -1269,6 +1284,14 @@ impl Trinect {
                     let saved = tab.connection.as_ref().and_then(|id| self.catalog.get(id));
                     if let (Some(connection), Some((_, view))) = (saved, session.vnc.as_mut()) {
                         view.view_only = self.catalog.opens_view_only(connection);
+                    }
+                    if let Some(sftp) = &mut session.sftp {
+                        // A team connection is not saved from here.
+                        let personal = saved.filter(|connection| team::team_id(&connection.folder).is_none());
+                        sftp.set_start(
+                            saved.and_then(|connection| self.catalog.sftp_start(connection)).cloned(),
+                            personal.map(|connection| connection.folder.clone()),
+                        );
                     }
                     let pinned = tab.connection.as_ref().and_then(|id| self.prefs.pinned_layouts.get(id));
                     if let Some(pinned) = pinned {
@@ -3236,6 +3259,11 @@ impl Trinect {
         }
         let SessionClick { head, action, stop, saved } =
             session_ui(ui, id, session, &meta, grab, self.prefs.release_key(), &terminal);
+        if let (Some(connection), Some(pin)) =
+            (&tab.connection, session.sftp.as_mut().and_then(SftpColumn::take_start_pin))
+        {
+            self.sftp_pin = Some((connection.clone(), pin));
+        }
         if let (Some(connection), Some(pinned)) =
             (&tab.connection, &meta.group.as_ref().and(Some(meta.pinned)))
             && *pinned
@@ -3534,7 +3562,10 @@ impl eframe::App for Trinect {
         match self.sessions.active() {
             None if self.wall_shown && self.wall.is_some() => self.wall_ui(ui, &mut click, numbers),
             None => self.home_ui(ui, &mut click, numbers),
-            Some(id) => self.session_tab_ui(ui, id, &mut click, numbers),
+            Some(id) => {
+                self.session_tab_ui(ui, id, &mut click, numbers);
+                self.save_sftp_pin();
+            }
         }
         self.dialogs_ui(&ctx);
         if let Some(click) = click {
@@ -3785,6 +3816,21 @@ fn pinned_layout(columns: &Columns) -> prefs::PinnedLayout {
             sftp_height: heights[0],
             ssh_height: heights[2],
         },
+    }
+}
+
+/// Keeps the folder picked in the SFTP tree for the next sessions of the
+/// connection or of its group; the group's replaces the connection's own,
+/// which would otherwise keep winning over it.
+fn pin_sftp_start(catalog: &mut Catalog, connection: Connection, pin: StartPin) {
+    match pin {
+        StartPin::Connection(start) => {
+            catalog.upsert(Connection { sftp_start: Some(start), ..connection });
+        }
+        StartPin::Group(group, start) => {
+            catalog.folder_sftp.insert(group, start);
+            catalog.upsert(Connection { sftp_start: None, ..connection });
+        }
     }
 }
 
@@ -5769,6 +5815,20 @@ pub(crate) async fn open_vnc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_kept_for_the_group_takes_the_place_of_the_connection_own() {
+        let start =
+            |dir: &str| catalog::SftpStart { dir: dir.into(), sort: Default::default(), ascending: true };
+        let connection = Connection { folder: "Filiais".into(), ..Connection::new() };
+        let mut catalog = Catalog { connections: vec![connection.clone()], ..Catalog::default() };
+        pin_sftp_start(&mut catalog, connection.clone(), StartPin::Connection(start("/opt")));
+        assert_eq!(catalog.connections[0].sftp_start, Some(start("/opt")));
+        let saved = catalog.connections[0].clone();
+        pin_sftp_start(&mut catalog, saved, StartPin::Group("Filiais".into(), start("/var/log")));
+        assert_eq!(catalog.connections[0].sftp_start, None);
+        assert_eq!(catalog.sftp_start(&catalog.connections[0]).map(|s| s.dir.as_str()), Some("/var/log"));
+    }
 
     #[test]
     fn host_key_questions_of_ended_logins_are_dropped() {

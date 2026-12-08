@@ -18,8 +18,10 @@ use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
-use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, Sort, chain};
+pub use tree::Sort;
+use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, chain};
 
+use crate::catalog::SftpStart;
 use crate::components;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
@@ -178,6 +180,8 @@ struct Rate {
 
 /// What a row of the tree asks for, applied after the tree is drawn.
 enum Action {
+    /// Keeps the folder for the next sessions, through the app.
+    PinStart(StartPin),
     Select(String),
     /// Ctrl+click: the item joins or leaves the selection.
     ToggleSelect(String),
@@ -280,6 +284,21 @@ pub struct SftpColumn {
     edits: Vec<Edit>,
     /// Uploads already seen done, whose folders were read again.
     uploaded: HashSet<u64>,
+    /// The folder of the catalog the tree opens in, instead of the home.
+    start: Option<SftpStart>,
+    /// The group of the catalog connection, `""` for none; `None` for a
+    /// session outside the catalog, which has nowhere to keep a start.
+    catalog_group: Option<String>,
+    /// A folder picked to open the next sessions in, for the app to save.
+    start_pin: Option<StartPin>,
+}
+
+/// "Abrir aqui ao conectar": the folder kept for the connection, or for
+/// its group (with the group's name).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartPin {
+    Connection(SftpStart),
+    Group(String, SftpStart),
 }
 
 impl SftpColumn {
@@ -340,6 +359,9 @@ impl SftpColumn {
             edit_dir,
             edits: Vec::new(),
             uploaded: HashSet::new(),
+            start: None,
+            catalog_group: None,
+            start_pin: None,
         };
         column.open_home();
         column
@@ -676,7 +698,10 @@ impl SftpColumn {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
                     self.root = Some("/".into());
-                    self.go(path);
+                    match self.start.clone() {
+                        Some(start) => self.go(start.dir),
+                        None => self.go(path),
+                    }
                 }
             }
             Reply::Resolved(entry) => {
@@ -948,6 +973,26 @@ impl SftpColumn {
     }
 
     /// The command "Acompanhar log" asked for, taken once.
+    /// Opens the tree in `start` of the catalog connection in `group`
+    /// (`None` outside the catalog). The terminal is not followed then:
+    /// its shell starts in the home folder and would take the tree there.
+    pub fn set_start(&mut self, start: Option<SftpStart>, group: Option<String>) {
+        if let Some(start) = &start {
+            self.follow_terminal = false;
+            self.sort = (start.sort, start.ascending);
+            if let Some(column) = COLUMNS.iter().position(|sort| *sort == start.sort) {
+                self.columns[column] = true;
+            }
+        }
+        self.start = start;
+        self.catalog_group = group;
+    }
+
+    /// A folder picked to open the next sessions in.
+    pub fn take_start_pin(&mut self) -> Option<StartPin> {
+        self.start_pin.take()
+    }
+
     pub fn take_terminal_command(&mut self) -> Option<String> {
         self.terminal_command.take()
     }
@@ -1797,6 +1842,16 @@ impl SftpColumn {
                     name: String::new(),
                 }));
             }
+            if let Some(group) = &self.catalog_group {
+                let start = SftpStart { dir: entry.path.clone(), sort: self.sort.0, ascending: self.sort.1 };
+                if menu::item(ui, &t!("sftp-menu-start-here"), menu::Item::new(Icon::Folder)).clicked() {
+                    actions.push(Action::PinStart(StartPin::Connection(start.clone())));
+                }
+                let label = t!("sftp-menu-start-here-group", group = group.as_str());
+                if !group.is_empty() && menu::item(ui, &label, menu::Item::new(Icon::Folder)).clicked() {
+                    actions.push(Action::PinStart(StartPin::Group(group.clone(), start)));
+                }
+            }
         }
         let download = t!("sftp-download-in", dir = home_short(&self.download_dir));
         if menu::item(ui, &download, menu::Item::new(Icon::Download)).clicked() {
@@ -1840,6 +1895,7 @@ impl SftpColumn {
                 self.selection.extend(&rows, &path);
             }
             Action::ClearSelection => self.selection.clear(),
+            Action::PinStart(pin) => self.start_pin = Some(pin),
             Action::Toggle(path) => {
                 if !self.expanded.remove(&path) {
                     self.expanded.insert(path.clone());
@@ -2874,6 +2930,25 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(read(child.id()), None);
+    }
+
+    #[test]
+    fn the_tree_opens_in_the_start_folder_of_the_catalog() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        let start = SftpStart { dir: "/var/log".into(), sort: Sort::Modified, ascending: false };
+        column.set_start(Some(start.clone()), Some("Filiais".into()));
+        column.reply(Reply::Home("/home/ops".into()));
+        assert_eq!(column.path.as_deref(), Some("/var/log"));
+        assert_eq!(column.home.as_deref(), Some("/home/ops"));
+        assert_eq!(column.sort, (Sort::Modified, false));
+        assert!(column.columns[1], "the date the tree is sorted by is shown");
+        assert!(!column.follow_terminal, "the shell would take the tree home");
+
+        column.apply(&ctx, Action::PinStart(StartPin::Group("Filiais".into(), start.clone())));
+        assert_eq!(column.take_start_pin(), Some(StartPin::Group("Filiais".into(), start)));
+        assert_eq!(column.take_start_pin(), None);
     }
 
     #[test]
