@@ -1,7 +1,7 @@
 //! The connection catalog: folders, tags and services per host, stored as
 //! TOML without any secret. Passwords live in the system vault (`vault`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,10 @@ pub struct Catalog {
     /// by `normalize`.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Groups whose sessions open in "Só ver", and so do those of their
+    /// subgroups; a connection may say otherwise (`VncSettings::view_only`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub view_only_folders: BTreeSet<String>,
     /// Color picked for a group, as "#rrggbb"; groups without one take a
     /// color of the theme.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -171,11 +175,15 @@ pub struct VncSettings {
     /// authentication over RSA-AES; empty sends only the password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
+    /// Opens the session in "Só ver" (`Some(true)`) or with control
+    /// (`Some(false)`); `None` follows the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_only: Option<bool>,
 }
 
 impl Default for VncSettings {
     fn default() -> Self {
-        Self { port: DEFAULT_VNC_PORT, tunnel: true, user: String::new() }
+        Self { port: DEFAULT_VNC_PORT, tunnel: true, user: String::new(), view_only: None }
     }
 }
 
@@ -522,6 +530,17 @@ impl Catalog {
         personal
     }
 
+    /// `folder` or one of its parents opens its sessions in "Só ver".
+    pub fn folder_view_only(&self, folder: &str) -> bool {
+        self.view_only_folders.iter().any(|group| is_within(folder, group))
+    }
+
+    /// A session of `connection` opens in "Só ver": by its own choice or,
+    /// without one, by that of its groups.
+    pub fn opens_view_only(&self, connection: &Connection) -> bool {
+        connection.vnc.view_only.unwrap_or_else(|| self.folder_view_only(&connection.folder))
+    }
+
     pub fn get(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|connection| connection.id == id)
     }
@@ -557,6 +576,8 @@ impl Catalog {
             .into_iter()
             .map(|(folder, credential)| (rename(&folder), credential))
             .collect();
+        self.view_only_folders =
+            std::mem::take(&mut self.view_only_folders).iter().map(|folder| rename(folder)).collect();
         self.normalize();
     }
 
@@ -586,6 +607,7 @@ impl Catalog {
         self.folders.retain(|current| !is_within(current, folder));
         self.folder_colors.retain(|current, _| !is_within(current, folder));
         self.folder_credentials.retain(|current, _| !is_within(current, folder));
+        self.view_only_folders.retain(|current| !is_within(current, folder));
         self.normalize();
         moved
     }
@@ -627,6 +649,7 @@ mod tests {
     fn toml_round_trip_keeps_everything_and_no_secret() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec!["Vazia".into()],
@@ -662,6 +685,7 @@ mod tests {
     fn renaming_a_group_carries_subgroups_connections_and_colors() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec!["Filiais/Filial 117".into(), "Filiais 2".into()],
@@ -708,6 +732,7 @@ mod tests {
     fn folders_hold_their_subfolders() {
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec![],
@@ -775,6 +800,7 @@ mod tests {
         let first = machine("Estação 301", "Filial 117", &[]);
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec![],
@@ -784,6 +810,7 @@ mod tests {
         let renamed = Connection { name: "Estação 301 novo".into(), ..first };
         let other = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec![],
@@ -809,6 +836,7 @@ mod tests {
         assert_eq!(Catalog::load(&path).unwrap(), Catalog::default());
         let mut catalog = Catalog {
             folder_credentials: BTreeMap::new(),
+            view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
             folders: vec![],
@@ -913,5 +941,42 @@ mod tests {
         assert!(scoped.applies_to("Filiais") && scoped.applies_to("Filiais/Filial 117"));
         assert!(!scoped.applies_to("Filiais2") && !scoped.applies_to(""));
         assert!(!all.needs_confirm() && scoped.needs_confirm());
+    }
+
+    #[test]
+    fn view_only_follows_the_group_unless_the_connection_says_otherwise() {
+        let mut catalog = Catalog {
+            connections: vec![
+                machine("Caixa", "Filiais/Filial 117/Caixas", &[]),
+                Connection {
+                    vnc: VncSettings { view_only: Some(false), ..Default::default() },
+                    ..machine("Gerência", "Filiais/Filial 117", &[])
+                },
+                machine("Servidor", "Filiais2", &[]),
+                Connection {
+                    vnc: VncSettings { view_only: Some(true), ..Default::default() },
+                    ..machine("Avulsa", "", &[])
+                },
+            ],
+            ..Catalog::default()
+        };
+        catalog.view_only_folders.insert("Filiais".into());
+        catalog.normalize();
+        let opens = |catalog: &Catalog, name: &str| {
+            catalog.opens_view_only(catalog.connections.iter().find(|c| c.name == name).unwrap())
+        };
+        assert!(opens(&catalog, "Caixa"), "a subgroup takes the group's choice");
+        assert!(!opens(&catalog, "Gerência"), "the connection overrides its group");
+        assert!(!opens(&catalog, "Servidor"), "a sibling with the same prefix is apart");
+        assert!(opens(&catalog, "Avulsa"));
+
+        let text = catalog.to_toml();
+        assert!(text.contains("view_only_folders") && text.contains("view_only = false"));
+        assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
+
+        catalog.rename_folder("Filiais", "Lojas");
+        assert!(catalog.view_only_folders.contains("Lojas") && opens(&catalog, "Caixa"));
+        catalog.delete_folder("Lojas", "");
+        assert!(catalog.view_only_folders.is_empty() && !opens(&catalog, "Caixa"));
     }
 }

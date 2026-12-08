@@ -1083,6 +1083,10 @@ impl Trinect {
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
                     let mut session = session;
                     session.columns.defaults = self.prefs.layout;
+                    let saved = tab.connection.as_ref().and_then(|id| self.catalog.get(id));
+                    if let (Some(connection), Some((_, view))) = (saved, session.vnc.as_mut()) {
+                        view.view_only = self.catalog.opens_view_only(connection);
+                    }
                     let pinned = tab.connection.as_ref().and_then(|id| self.prefs.pinned_layouts.get(id));
                     if let Some(pinned) = pinned {
                         let services = session.services;
@@ -1461,6 +1465,18 @@ impl Trinect {
                 };
                 self.save_catalog();
                 self.notify_undo(t!("catalog-color-changed", group = label));
+            }
+            CatalogAction::GroupViewOnly(folder, on) => {
+                // An empty path would hold every connection, not a group.
+                if folder.is_empty() {
+                    return;
+                }
+                if on {
+                    self.catalog.view_only_folders.insert(folder);
+                } else {
+                    self.catalog.view_only_folders.remove(&folder);
+                }
+                self.save_catalog();
             }
             CatalogAction::Tags(ids, add, remove) => {
                 self.remember(ctx, Vec::new());

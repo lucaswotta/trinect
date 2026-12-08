@@ -1218,6 +1218,22 @@ impl ConnectionForm {
                 );
                 ui.end_row();
             }
+            components::form_label(ui, &t!("editor-view-only"));
+            let modes = [
+                (None, t!("editor-view-only-group")),
+                (None, t!("editor-view-only-control")),
+                (None, t!("editor-view-only-on")),
+            ];
+            let view_only = &mut self.draft.connection.vnc.view_only;
+            let chosen = match view_only {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            };
+            if let Some(index) = components::segmented(ui, &modes, chosen, &t!("editor-view-only")) {
+                *view_only = [None, Some(false), Some(true)][index];
+            }
+            ui.end_row();
         });
     }
 
