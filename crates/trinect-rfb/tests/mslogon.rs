@@ -148,11 +148,8 @@ async fn ms_logon_ii_outside_a_private_link_sends_nothing() {
             let _ = server.read_to_end(&mut sent).await;
             sent
         });
-        let config = Config {
-            username: Some("ana".into()),
-            password: Some("segredo".into()),
-            ..Config::default()
-        };
+        let config =
+            Config { username: Some("ana".into()), password: Some("segredo".into()), ..Config::default() };
         let result = connect(client_io, config, |_| {}).await;
         assert!(matches!(result, Err(Error::MsLogonWithoutPrivateLink)), "{:?}", result.err());
         assert_eq!(server.await.unwrap(), b"", "the client wrote after the type list");
