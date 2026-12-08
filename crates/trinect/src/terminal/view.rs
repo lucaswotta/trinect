@@ -824,6 +824,28 @@ fn decorate(painter: &egui::Painter, area: Rect, flags: Flags, color: Color32) {
 mod tests {
     use super::*;
 
+    /// A screen of 40 by 3 that has been sent `output`.
+    fn screen(output: &[u8]) -> Term<Proxy> {
+        use alacritty_terminal::vte::ansi::Processor;
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = Proxy { commands: commands.downgrade(), title: Default::default() };
+        let size = GridSize { cols: 40, rows: 3 };
+        let mut term = Term::new(alacritty_terminal::term::Config::default(), &size, proxy);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, output);
+        term
+    }
+
+    #[test]
+    fn osc8_links_open_only_web_schemes() {
+        let at = |column| Point::new(Line(0), Column(column));
+        let term = screen(b"\x1b]8;;https://example.com/a\x1b\\site\x1b]8;;\x1b\\");
+        let (range, target) = link_at(&term, at(1)).expect("an https hyperlink");
+        assert_eq!((range, target), (at(0)..=at(3), Target::Url("https://example.com/a".into())));
+        // The text says one thing, the hidden URI opens a local file.
+        let term = screen(b"\x1b]8;;file:///etc/passwd\x1b\\notes\x1b]8;;\x1b\\");
+        assert_eq!(link_at(&term, at(1)), None);
+    }
+
     #[test]
     fn search_text_is_literal() {
         assert_eq!(escape_regex("192.0.2.10"), r"192\.0\.2\.10");
