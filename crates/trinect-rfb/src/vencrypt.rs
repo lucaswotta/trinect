@@ -65,10 +65,14 @@ fn subtype_name(code: u32) -> &'static str {
 /// strongest inner authentication the configured credentials allow. Plain
 /// sends the password as is, so it runs only inside X509, where the CA
 /// proves who receives it; under TLS anyone in the path can present a
-/// certificate of their own.
-fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> {
+/// certificate of their own. `x509_only` leaves the TLS subtypes out.
+fn choose(offered: &[u32], config: &Config, x509_only: bool) -> Result<(bool, InnerAuth), Error> {
     let has_ca = config.tls.ca_pem.is_some();
-    let families: &[bool] = if has_ca { &[true, false] } else { &[false] };
+    let families: &[bool] = match (has_ca, x509_only) {
+        (true, true) => &[true],
+        (true, false) => &[true, false],
+        (false, _) => &[false],
+    };
     let mut auths = Vec::new();
     if config.username.is_some() && config.password.is_some() {
         auths.push(InnerAuth::Plain);
@@ -87,7 +91,10 @@ fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> 
     let wants_credentials =
         offered.iter().any(|code| *code == TLS_VNC || (has_ca && matches!(*code, X509_VNC | X509_PLAIN)));
     let only_x509 = offered.iter().all(|code| matches!(*code, X509_NONE | X509_VNC | X509_PLAIN));
-    Err(if only_x509 && !has_ca {
+    let any_x509 = offered.iter().any(|code| matches!(*code, X509_NONE | X509_VNC | X509_PLAIN));
+    Err(if x509_only && !any_x509 {
+        Error::EncryptionWithdrawn(offered.to_vec())
+    } else if only_x509 && !has_ca {
         Error::CaRequired
     } else if wants_credentials {
         Error::PasswordRequired
@@ -104,6 +111,7 @@ fn choose(offered: &[u32], config: &Config) -> Result<(bool, InnerAuth), Error> 
 pub(crate) async fn negotiate(
     mut stream: Box<dyn Transport>,
     config: &Config,
+    x509_only: bool,
 ) -> Result<(Box<dyn Transport>, &'static str, bool), Error> {
     let major = stream.read_u8().await?;
     let minor = stream.read_u8().await?;
@@ -120,7 +128,7 @@ pub(crate) async fn negotiate(
     for _ in 0..count {
         offered.push(stream.read_u32().await?);
     }
-    let (x509, auth) = choose(&offered, config)?;
+    let (x509, auth) = choose(&offered, config, x509_only)?;
     let chosen = subtype(x509, auth);
     stream.write_u32(chosen).await?;
     stream.flush().await?;
@@ -257,7 +265,8 @@ mod tests {
     #[test]
     fn prefers_x509_with_ca_and_strongest_auth() {
         let all = [TLS_NONE, TLS_VNC, TLS_PLAIN, X509_NONE, X509_VNC, X509_PLAIN];
-        let chosen = |config: &Config| choose(&all, config).map(|(x509, auth)| subtype(x509, auth)).ok();
+        let chosen =
+            |config: &Config| choose(&all, config, false).map(|(x509, auth)| subtype(x509, auth)).ok();
         assert_eq!(chosen(&config(None, Some("p"), true)), Some(X509_VNC));
         assert_eq!(chosen(&config(Some("u"), Some("p"), true)), Some(X509_PLAIN));
         assert_eq!(chosen(&config(None, Some("p"), false)), Some(TLS_VNC));
@@ -266,10 +275,16 @@ mod tests {
 
     #[test]
     fn explains_missing_ca_or_password() {
-        assert!(matches!(choose(&[X509_VNC], &config(None, Some("p"), false)), Err(Error::CaRequired)));
-        assert!(matches!(choose(&[TLS_VNC], &config(None, None, false)), Err(Error::PasswordRequired)));
         assert!(matches!(
-            choose(&[TLS_PLAIN], &config(Some("u"), Some("p"), true)),
+            choose(&[X509_VNC], &config(None, Some("p"), false), false),
+            Err(Error::CaRequired)
+        ));
+        assert!(matches!(
+            choose(&[TLS_VNC], &config(None, None, false), false),
+            Err(Error::PasswordRequired)
+        ));
+        assert!(matches!(
+            choose(&[TLS_PLAIN], &config(Some("u"), Some("p"), true), false),
             Err(Error::PlainWithoutCa)
         ));
     }
@@ -278,11 +293,19 @@ mod tests {
     fn plain_runs_only_inside_x509() {
         let both = config(Some("u"), Some("p"), false);
         let chosen = |offered: &[u32], config: &Config| {
-            choose(offered, config).map(|(x509, auth)| subtype(x509, auth)).ok()
+            choose(offered, config, false).map(|(x509, auth)| subtype(x509, auth)).ok()
         };
         assert_eq!(chosen(&[TLS_PLAIN, TLS_VNC, TLS_NONE], &both), Some(TLS_VNC));
         assert_eq!(chosen(&[TLS_PLAIN, TLS_NONE], &both), Some(TLS_NONE));
-        assert!(matches!(choose(&[TLS_PLAIN], &both), Err(Error::PlainWithoutCa)));
+        assert!(matches!(choose(&[TLS_PLAIN], &both, false), Err(Error::PlainWithoutCa)));
         assert_eq!(chosen(&[TLS_PLAIN, X509_PLAIN], &config(Some("u"), Some("p"), true)), Some(X509_PLAIN));
+    }
+
+    #[test]
+    fn x509_only_leaves_the_tls_subtypes_out() {
+        let config = config(None, Some("p"), true);
+        assert!(matches!(choose(&[TLS_VNC, TLS_NONE], &config, true), Err(Error::EncryptionWithdrawn(_))));
+        let chosen = choose(&[TLS_VNC, X509_NONE], &config, true).map(|(x509, auth)| subtype(x509, auth));
+        assert_eq!(chosen.ok(), Some(X509_NONE));
     }
 }

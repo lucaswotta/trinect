@@ -103,6 +103,11 @@ pub enum Error {
     /// server's place to get the VncAuth response.
     #[error("the server no longer offers RSA-AES (offered {0:?})")]
     RsaAesWithdrawn(Vec<u32>),
+    /// The session opened encrypted and, on reconnecting, the server
+    /// offered no type that encrypts with a checked identity; nothing was
+    /// sent.
+    #[error("on reconnecting the server no longer offers encrypted security (offered {0:?})")]
+    EncryptionWithdrawn(Vec<u32>),
 }
 
 impl Error {
@@ -245,7 +250,13 @@ pub enum Event {
         /// Wait before the attempt starts.
         delay: Duration,
     },
-    Reconnected,
+    /// The link is back. A reconnect never takes security weaker than the
+    /// first connection's, but the type may differ, so the session's
+    /// `security` and `encrypted` are replaced by these.
+    Reconnected {
+        security: String,
+        encrypted: bool,
+    },
     /// `max_failures` attempts in a row failed; nothing more is tried until
     /// `Session::retry`.
     GaveUp {
@@ -329,7 +340,7 @@ where
     S: Transport + 'static,
     F: Fn(Event) + Send + Sync + 'static,
 {
-    let handshake = handshake(Box::new(stream), &config).await?;
+    let handshake = handshake(Box::new(stream), &config, false).await?;
     Ok(start(handshake, None, config, ReconnectPolicy::default(), Arc::new(on_event)))
 }
 
@@ -352,7 +363,7 @@ where
         let attempt = dial();
         Box::pin(async move { attempt.await.map(|stream| Box::new(stream) as BoxedTransport) })
     });
-    let handshake = handshake(dialer().await?, &config).await?;
+    let handshake = handshake(dialer().await?, &config, false).await?;
     Ok(start(handshake, Some(dialer), config, policy, Arc::new(on_event)))
 }
 
@@ -442,6 +453,10 @@ async fn supervise(
     on_event: EventSink,
 ) {
     let mut backoff = Backoff { policy, failures: 0, attempts: 0 };
+    // Whoever cuts the link could answer the next dial with a weaker type
+    // and read the screen or get the password; a session that opened
+    // encrypted only comes back encrypted.
+    let encrypted_only = current.encrypted;
     loop {
         // Dropping the session closes the input channel, which ends the
         // connection after the queued input is written.
@@ -499,7 +514,7 @@ async fn supervise(
             while control.input.try_recv().is_ok() {}
             let attempt_result = tokio::select! {
                 result = tokio::time::timeout(policy.attempt_timeout, async {
-                    handshake(dial().await?, &config).await
+                    handshake(dial().await?, &config, encrypted_only).await
                 }) => result,
                 _ = &mut control.shutdown => return,
             };
@@ -514,13 +529,22 @@ async fn supervise(
             }
             backoff.failures += 1;
         };
-        on_event(Event::Reconnected);
+        on_event(Event::Reconnected { security: current.security.clone(), encrypted: current.encrypted });
     }
 }
 
-async fn handshake(mut stream: BoxedTransport, config: &Config) -> Result<Handshake, Error> {
+/// `encrypted_only` accepts only the types that encrypt with a checked
+/// server identity, refusing the others before any credential is sent.
+async fn handshake(
+    mut stream: BoxedTransport,
+    config: &Config,
+    encrypted_only: bool,
+) -> Result<Handshake, Error> {
     let minor = negotiate_version(&mut stream).await?;
-    let (mut stream, security, encrypted) = authenticate(stream, minor, config).await?;
+    let (mut stream, security, encrypted) = authenticate(stream, minor, config, encrypted_only).await?;
+    if encrypted_only && !encrypted {
+        return Err(Error::EncryptionWithdrawn(Vec::new()));
+    }
 
     stream.write_u8(u8::from(config.shared)).await?;
     stream.flush().await?;
@@ -584,7 +608,9 @@ async fn authenticate(
     mut stream: BoxedTransport,
     minor: u8,
     config: &Config,
+    encrypted_only: bool,
 ) -> Result<(BoxedTransport, String, bool), Error> {
+    let allowed = |kind: u8| allowed(kind, config, encrypted_only);
     let security = if minor == 3 {
         let chosen = stream.read_u32().await?;
         if chosen == 0 {
@@ -599,19 +625,18 @@ async fn authenticate(
         let mut offered = vec![0u8; usize::from(count)];
         stream.read_exact(&mut offered).await?;
         let usable = |kind: &u8| offered.contains(kind);
-        let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind, config)).find(usable)
-        else {
+        let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind)).find(usable) else {
             let offered = offered.iter().copied().map(u32::from).collect();
             return Err(match preference(config).iter().any(usable) {
-                true => refusal(offered),
+                true => refusal(offered, config),
                 false => Error::NoSupportedSecurity(offered),
             });
         };
         stream.write_u8(chosen).await?;
         chosen
     };
-    if !allowed(security, config) {
-        return Err(refusal(vec![u32::from(security)]));
+    if !allowed(security) {
+        return Err(refusal(vec![u32::from(security)], config));
     }
 
     match security {
@@ -628,7 +653,7 @@ async fn authenticate(
             Ok((stream, "VNC".into(), false))
         }
         SECURITY_VENCRYPT => {
-            let (stream, subtype, verified) = vencrypt::negotiate(stream, config).await?;
+            let (stream, subtype, verified) = vencrypt::negotiate(stream, config, encrypted_only).await?;
             let mut stream = stream;
             check_security_result(&mut stream, minor).await?;
             Ok((stream, format!("VeNCrypt {subtype}"), verified))
@@ -643,15 +668,28 @@ async fn authenticate(
     }
 }
 
-/// Whether `config` lets the client authenticate with `kind`, a type it
-/// supports.
-fn allowed(kind: u8, config: &Config) -> bool {
-    !config.require_rsa_aes || matches!(kind, RA2 | RA2NE | RA2_256 | RA2NE_256)
+/// Whether the client may authenticate with `kind`, a type it supports.
+/// With `encrypted_only`, only the types that can encrypt with a checked
+/// identity pass: RSA-AES with a key check and VeNCrypt with a CA, which
+/// then uses only its X509 subtypes.
+fn allowed(kind: u8, config: &Config, encrypted_only: bool) -> bool {
+    let rsa_aes = matches!(kind, RA2 | RA2NE | RA2_256 | RA2NE_256);
+    let encrypts = match kind {
+        RA2 | RA2_256 => config.server_key_check.is_some(),
+        SECURITY_VENCRYPT => config.tls.ca_pem.is_some(),
+        _ => false,
+    };
+    (!config.require_rsa_aes || rsa_aes) && (!encrypted_only || encrypts)
 }
 
 /// Why the server's supported types were all turned down by `allowed`.
-fn refusal(offered: Vec<u32>) -> Error {
-    Error::RsaAesWithdrawn(offered)
+fn refusal(offered: Vec<u32>, config: &Config) -> Error {
+    let rsa_aes = offered.iter().any(|&kind| matches!(kind, 5 | 6 | 129 | 130));
+    if config.require_rsa_aes && !rsa_aes {
+        Error::RsaAesWithdrawn(offered)
+    } else {
+        Error::EncryptionWithdrawn(offered)
+    }
 }
 
 /// Security types the client accepts, best first.

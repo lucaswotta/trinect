@@ -26,6 +26,7 @@ vnc-error-anonymous-tls = the server asks for anonymous TLS for { $subtype }, wh
 vnc-error-timeout = the VNC server stopped responding
 vnc-error-protocol = the VNC server sent data outside the protocol ({ $detail })
 vnc-error-rsa-aes-withdrawn = the server, whose RSA-AES key is saved, no longer offers RSA-AES (it offered types { $types }); someone may be answering in its place, and no password was sent. If the change on the server was intended, remove its key under Settings > Saved host keys
+vnc-error-encryption-withdrawn = on reconnecting, the server no longer offered the encrypted security the session opened with; someone may be answering in its place. The session was closed without sending the password
 # wall
 wall-batch = Open in the wall
 wall-batch-hint = Watch the screens live, up to { $max }

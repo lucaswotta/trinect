@@ -138,7 +138,7 @@ async fn reconnects_within_two_seconds_after_the_network_returns() {
     let reconnected = loop {
         match events.recv().await.expect("session alive") {
             Event::Reconnecting { delay, .. } => pending = (Instant::now(), delay),
-            Event::Reconnected => break Instant::now(),
+            Event::Reconnected { .. } => break Instant::now(),
             _ => {}
         }
     };

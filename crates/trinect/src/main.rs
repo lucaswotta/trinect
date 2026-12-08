@@ -1308,7 +1308,7 @@ impl Trinect {
             return self.fail(id, failure::Stage::Lost, reason);
         }
         let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) else { return };
-        let Some((_, view)) = &mut session.vnc else { return };
+        let Some((rfb, view)) = &mut session.vnc else { return };
         match event {
             Event::CutText(text) => view.remote_clipboard(ctx, text),
             Event::CutTextTooLong { length } => {
@@ -1325,7 +1325,9 @@ impl Trinect {
                 view.retry = None;
                 view.gave_up = true;
             }
-            Event::Reconnected => {
+            Event::Reconnected { security, encrypted } => {
+                // The header's lock shows the connection of now.
+                (rfb.security, rfb.encrypted) = (security, encrypted);
                 view.status = None;
                 view.retry = None;
                 view.gave_up = false;

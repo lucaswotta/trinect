@@ -9,7 +9,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
 use tokio_rustls::TlsAcceptor;
-use trinect_rfb::{Config, Error, TlsConfig, connect};
+use trinect_rfb::{Config, Error, Event, ReconnectPolicy, TlsConfig, connect, connect_with_reconnect};
 
 const CA: &[u8] = include_bytes!("fixtures/tls/ca.pem");
 const SERVER_CERT: &[u8] = include_bytes!("fixtures/tls/server.pem");
@@ -170,4 +170,85 @@ async fn without_ca_vnc_auth_is_preferred_over_vencrypt() {
     let _ =
         tokio::time::timeout(std::time::Duration::from_millis(200), connect(client_io, config, |_| {})).await;
     assert_eq!(server_task.await.unwrap(), [2]);
+}
+
+/// Plain RFB 3.8 offering None and VncAuth; returns what the client sent
+/// after the version.
+async fn serve_unencrypted(mut server: DuplexStream) -> Vec<u8> {
+    server.write_all(b"RFB 003.008\n").await.unwrap();
+    read_n(&mut server, 12).await;
+    server.write_all(&[2, 1, 2]).await.unwrap();
+    let mut rest = Vec::new();
+    let _ = server.read_to_end(&mut rest).await;
+    rest
+}
+
+/// Opens an X509Vnc session whose first link drops after a moment and
+/// returns the events up to the end of the first reconnect, with the
+/// second server's task.
+async fn reconnect_to<F, T>(second: F) -> (Vec<Event>, tokio::task::JoinHandle<T>)
+where
+    F: FnOnce(DuplexStream) -> tokio::task::JoinHandle<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let second = std::sync::Mutex::new(Some(second));
+    let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+    let second_tx = std::sync::Mutex::new(Some(second_tx));
+    let dials = std::sync::atomic::AtomicUsize::new(0);
+    let dial = move || {
+        let (client_io, server_io) = duplex(1 << 16);
+        if dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tokio::spawn(tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                serve(server_io, vec![TLS_VNC, X509_VNC]),
+            ));
+        } else if let Some(second) = second.lock().unwrap().take() {
+            let task = second(server_io);
+            let _ = second_tx.lock().unwrap().take().unwrap().send(task);
+        }
+        std::future::ready(Ok(client_io))
+    };
+    let config = Config { password: Some("teste123".into()), tls: x509("localhost"), ..Config::default() };
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = connect_with_reconnect(dial, config, ReconnectPolicy::default(), move |event| {
+        let _ = events_tx.send(event);
+    })
+    .await
+    .unwrap();
+    assert_eq!((session.security.as_str(), session.encrypted), ("VeNCrypt X509Vnc", true));
+    let mut seen = Vec::new();
+    loop {
+        let event =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv()).await.unwrap().unwrap();
+        let done = matches!(event, Event::Reconnected { .. } | Event::Disconnected(_));
+        seen.push(event);
+        if done {
+            break;
+        }
+    }
+    (seen, second_rx.await.unwrap())
+}
+
+/// A session that opened encrypted reconnected with whatever the server
+/// offered, VncAuth included, and kept showing the lock.
+#[tokio::test]
+async fn reconnect_refuses_weaker_security_before_the_password() {
+    let (events, server) = reconnect_to(|server_io| tokio::spawn(serve_unencrypted(server_io))).await;
+    let ended = events.last().unwrap();
+    assert!(
+        matches!(ended, Event::Disconnected(Some(Error::EncryptionWithdrawn(offered))) if offered == &[1, 2]),
+        "{events:?}"
+    );
+    assert!(server.await.unwrap().is_empty(), "no security type chosen, no DES response");
+}
+
+#[tokio::test]
+async fn reconnect_publishes_the_security_of_the_new_link() {
+    let (events, server) = reconnect_to(|server_io| tokio::spawn(serve(server_io, vec![X509_VNC]))).await;
+    let ended = events.last().unwrap();
+    assert!(
+        matches!(ended, Event::Reconnected { security, encrypted: true } if security == "VeNCrypt X509Vnc"),
+        "{events:?}"
+    );
+    drop(server);
 }

@@ -75,6 +75,7 @@ pub fn vnc_error(error: &trinect_rfb::Error) -> String {
         Error::Protocol(detail) => t!("vnc-error-protocol", detail = detail.as_str()),
         Error::UntrustedServerKey(_) => t!("vnc-server-key-untrusted"),
         Error::RsaAesWithdrawn(offered) => t!("vnc-error-rsa-aes-withdrawn", types = security_types(offered)),
+        Error::EncryptionWithdrawn(_) => t!("vnc-error-encryption-withdrawn"),
     }
 }
 
@@ -122,9 +123,10 @@ impl Reason {
             Error::Timeout => Reason::VncNoReply,
             Error::PasswordRequired | Error::UsernameRequired => Reason::PasswordMissing,
             Error::AuthFailed(_) => Reason::PasswordRefused,
-            Error::UntrustedServerKey(_) | Error::CertificateRejected(_) | Error::RsaAesWithdrawn(_) => {
-                Reason::HostKey
-            }
+            Error::UntrustedServerKey(_)
+            | Error::CertificateRejected(_)
+            | Error::RsaAesWithdrawn(_)
+            | Error::EncryptionWithdrawn(_) => Reason::HostKey,
             _ => Reason::Other,
         }
     }
@@ -342,6 +344,7 @@ mod tests {
             Error::Timeout,
             Error::Protocol("x".into()),
             Error::RsaAesWithdrawn(vec![2]),
+            Error::EncryptionWithdrawn(vec![2]),
         ];
         for error in errors {
             let text = vnc_error(&error);
