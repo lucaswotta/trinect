@@ -3252,6 +3252,10 @@ impl Trinect {
                 !x.is_blank() && folder.map_or(x.scope.is_empty(), |folder| x.applies_to(folder))
             };
             column.saved = self.catalog.commands.iter().filter(applies).cloned().collect();
+            column.vars = match tab.connection.as_ref().and_then(|id| self.catalog.get(id)) {
+                Some(connection) => terminal::vars::Vars::of(connection),
+                None => terminal::vars::Vars::new(&session.name, &session.host, "", &[]),
+            };
         }
         let SessionClick { head, action, stop, saved } =
             session_ui(ui, id, session, &meta, grab, self.prefs.release_key(), &terminal);

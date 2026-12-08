@@ -81,6 +81,10 @@ pub struct SettingsView {
     command_filter: String,
     /// Index of the saved command being edited under the list.
     command_open: Option<usize>,
+    /// The library file being imported or exported.
+    command_file: Option<CommandFile>,
+    /// How the last import or export went, under its buttons.
+    command_message: Option<(bool, String)>,
     /// The team being synced, set by the app before `show`.
     pub team_syncing: Option<String>,
     /// The last sync that failed: team id and the reason, shown in its row.
@@ -961,16 +965,113 @@ impl SettingsView {
             self.command_open = None;
             changed = true;
         }
+        components::note(ui, &t!("settings-commands-vars"));
         components::note(ui, &t!("settings-commands-danger"));
-        if ui.add(components::button(t!("settings-command-add")).icon(Icon::Plus)).clicked() {
-            let name = t!("settings-command-new");
-            catalog.commands.push(SavedCommand { name, ..Default::default() });
-            self.command_filter.clear();
-            self.command_open = Some(catalog.commands.len() - 1);
-            changed = true;
-        }
+        ui.horizontal(|ui| {
+            if ui.add(components::button(t!("settings-command-add")).icon(Icon::Plus)).clicked() {
+                let name = t!("settings-command-new");
+                catalog.commands.push(SavedCommand { name, ..Default::default() });
+                self.command_filter.clear();
+                self.command_open = Some(catalog.commands.len() - 1);
+                changed = true;
+            }
+            if ui.add(components::button(t!("settings-commands-import")).icon(Icon::Import)).clicked() {
+                self.command_file = Some(CommandFile { export: false, path: default_library_path() });
+            }
+            let export = components::button(t!("settings-commands-export")).icon(Icon::Export);
+            if ui.add_enabled(!catalog.commands.is_empty(), export).clicked() {
+                self.command_file = Some(CommandFile { export: true, path: default_library_path() });
+            }
+        });
+        changed |= self.command_file_ui(ui, catalog);
         self.commands_changed |= changed;
     }
+
+    /// The path of the library being imported or exported, under the
+    /// buttons; whether the import added commands.
+    fn command_file_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) -> bool {
+        let mut added = false;
+        if let Some(file) = &mut self.command_file {
+            let mut run = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut file.path)
+                    .font(style::monospace(style::TEXT_CAPTION))
+                    .hint_text(t!("settings-commands-file"));
+                let room = ui.available_width() - 2.0 * SCOPE_WIDTH;
+                let field = components::small_field(ui, field, room.max(SCOPE_WIDTH));
+                run = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let label =
+                    if file.export { t!("settings-commands-export") } else { t!("settings-commands-import") };
+                run |= ui.add(components::primary(label).small()).clicked();
+                cancel = ui.add(components::button(t!("app-cancel")).small()).clicked();
+            });
+            if run {
+                let path = std::path::Path::new(file.path.trim());
+                self.command_message = Some(if file.export {
+                    match export_commands(&catalog.commands, path) {
+                        Ok(count) => {
+                            (true, t!("settings-commands-exported", count = count, path = file.path.trim()))
+                        }
+                        Err(error) => (false, t!("settings-commands-export-failed", error = error)),
+                    }
+                } else {
+                    match import_commands(&mut catalog.commands, path) {
+                        Ok(count) => {
+                            added = count > 0;
+                            (true, t!("settings-commands-imported", count = count, path = file.path.trim()))
+                        }
+                        Err(error) => (false, t!("settings-commands-import-failed", error = error)),
+                    }
+                });
+            }
+            if run || cancel {
+                self.command_file = None;
+            }
+        }
+        if let Some((ok, message)) = &self.command_message {
+            let theme = theme::current(ui.ctx());
+            let color = if *ok { theme.ok } else { theme.danger };
+            let text = egui::RichText::new(message).size(style::TEXT_CAPTION).color(color.color32());
+            ui.add(egui::Label::new(text).wrap());
+        }
+        added
+    }
+}
+
+/// Import or export of the saved commands, with the path being typed.
+struct CommandFile {
+    export: bool,
+    path: String,
+}
+
+fn default_library_path() -> String {
+    let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()).unwrap_or_default();
+    home.join(COMMANDS_FILE).display().to_string()
+}
+
+const COMMANDS_FILE: &str = "trinect-commands.toml";
+
+/// Writes the commands as a catalog file with only `[[command]]` tables,
+/// which "Importar catálogo" also reads; how many went.
+fn export_commands(commands: &[SavedCommand], path: &std::path::Path) -> Result<usize, String> {
+    let library = Catalog { commands: commands.to_vec(), ..Catalog::default() };
+    library.save(path)?;
+    Ok(commands.iter().filter(|command| !command.is_blank()).count())
+}
+
+/// Adds the commands of a library or catalog file whose name is not here
+/// yet, as importing a catalog does; how many were added.
+fn import_commands(commands: &mut Vec<SavedCommand>, path: &std::path::Path) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let library = Catalog::from_toml(&text)?;
+    let before = commands.len();
+    for command in library.commands {
+        if !command.is_blank() && !commands.iter().any(|known| known.name == command.name) {
+            commands.push(command);
+        }
+    }
+    Ok(commands.len() - before)
 }
 
 /// Height of the list of saved commands: about eight rows.
@@ -2235,8 +2336,8 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::{
-        SettingsView, THIRD_PARTY_LICENSES, command_rows, drop_blank_commands, host_key_matches,
-        short_fingerprint, third_party_licenses,
+        SettingsView, THIRD_PARTY_LICENSES, command_rows, drop_blank_commands, export_commands,
+        host_key_matches, import_commands, short_fingerprint, third_party_licenses,
     };
     use crate::catalog::{Catalog, SavedCommand};
     use crate::prefs::Preferences;
@@ -2258,6 +2359,23 @@ mod tests {
         assert_eq!(command_rows(&commands, " SYSTEMCTL "), [2]);
         assert_eq!(command_rows(&commands, "disco"), [1]);
         assert!(command_rows(&commands, "nada").is_empty());
+    }
+
+    #[test]
+    fn the_command_library_goes_out_and_back_as_toml() {
+        let dir = std::env::temp_dir().join(format!("trinect-commands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("biblioteca.toml");
+        let ours = [saved("Disco", "df -h", ""), saved("Log de hoje", "tail pdv-{data}.log", "Filiais")];
+        assert_eq!(export_commands(&ours, &path), Ok(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[[command]]") && !text.contains("[[connection]]"), "{text}");
+        let mut theirs = vec![saved("Disco", "df -hT", "")];
+        assert_eq!(import_commands(&mut theirs, &path), Ok(1));
+        assert_eq!(theirs, [saved("Disco", "df -hT", ""), ours[1].clone()]);
+        assert_eq!(import_commands(&mut theirs, &path), Ok(0));
+        assert!(import_commands(&mut theirs, &dir.join("nada.toml")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

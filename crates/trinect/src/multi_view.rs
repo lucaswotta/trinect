@@ -304,8 +304,10 @@ impl MultiWizard {
         let (command, prefs) = (self.command.trim().to_string(), prefs.clone());
         let login = move |index: usize| {
             let (connection, jump) = machines[index].clone();
-            let (command, prefs, prompt, sudo) =
-                (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
+            // Each machine gets its own `{host}`, `{nome}` and tags.
+            let command =
+                crate::terminal::vars::expand(&command, &crate::terminal::vars::Vars::of(&connection));
+            let (prefs, prompt, sudo) = (prefs.clone(), prompt.clone(), sudo.clone());
             async move {
                 let target = tokio::task::spawn_blocking(move || {
                     let secrets = Secrets::load(&connection.id, &connection.inherited_vaults).0;

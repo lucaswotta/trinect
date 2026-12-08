@@ -6,6 +6,7 @@ pub mod links;
 pub mod log;
 pub mod osc7;
 pub mod palette;
+pub mod vars;
 mod view;
 
 use std::collections::hash_map::RandomState;
@@ -384,6 +385,8 @@ pub struct TerminalColumn {
     new_tab_command: Option<String>,
     /// Saved commands for this connection, set by the app every frame.
     pub saved: Vec<SavedCommand>,
+    /// What the `{variables}` of a saved command become in this session.
+    pub vars: vars::Vars,
     /// What the bar asked this frame, returned by `show`.
     request: Option<Action>,
 }
@@ -509,6 +512,7 @@ impl TerminalColumn {
             reopen: false,
             new_tab_command: None,
             saved: Vec::new(),
+            vars: vars::Vars::default(),
             request: None,
         }
     }
@@ -673,6 +677,13 @@ impl TerminalColumn {
         egui::Popup::menu(&button).show(|ui| {
             picked = commands_menu(ui, &self.saved);
         });
+        let picked = match picked {
+            Some(MenuPick::Command(saved)) => {
+                let command = vars::expand(&saved.command, &self.vars);
+                Some(MenuPick::Command(SavedCommand { command, ..saved }))
+            }
+            other => other,
+        };
         match picked {
             Some(MenuPick::Edit) => self.request = Some(Action::EditCommands),
             Some(MenuPick::Command(saved)) if saved.paste => self.type_command(&saved.command, false),

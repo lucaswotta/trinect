@@ -193,6 +193,21 @@ settings-command-new = New command
 settings-command-deleted = Command { $name } deleted.
 settings-command-name-hint = Name in the menu, such as Disk space
 settings-command-line-hint = Command to send, such as df -h
+settings-commands-vars = Variables filled in when sent: { "{date}" }, { "{host}" }, { "{name}" }, { "{group}" } and one per key=value tag of the connection, such as { "{store}" } from store=232.
+settings-commands-import = Import
+settings-commands-export = Export
+settings-commands-file = TOML file of the command library
+settings-commands-exported = { $count ->
+    [one] 1 command exported to { $path }
+   *[other] { $count } commands exported to { $path }
+}
+settings-commands-export-failed = export failed: { $error }
+settings-commands-imported = { $count ->
+    [0] No new command in { $path }
+    [one] 1 command imported from { $path }
+   *[other] { $count } commands imported from { $path }
+}
+settings-commands-import-failed = import failed: { $error }
 team-file-missing = file not found
 team-file-busy = the team file changed during the sync several times in a row; sync again
 team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor synced until the file loads.
