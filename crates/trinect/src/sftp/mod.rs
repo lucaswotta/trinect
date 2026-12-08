@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use tokio::runtime::Handle;
 use trinect_ssh::sftp::{self, Entry, EntryKind, Sftp, Stamp};
-use trinect_ssh::transfer::{Direction, JobState, Request};
+use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
@@ -2170,10 +2170,16 @@ fn upload_requests(path: &Path, dir: &str) -> std::io::Result<Vec<Request>> {
     Ok(requests)
 }
 
-/// `dir/name`, or `dir/name (2).ext` and so on when it exists.
+/// `dir/name`, or `dir/name (2).ext` and so on when it exists. A name whose
+/// `.part` exists is taken too: the download would overwrite that file.
 fn unique_local(dir: &Path, name: &str) -> PathBuf {
+    let free = |path: &PathBuf| {
+        let mut part = path.as_os_str().to_owned();
+        part.push(transfer::PART_SUFFIX);
+        !path.exists() && !Path::new(&part).exists()
+    };
     let first = dir.join(name);
-    if !first.exists() {
+    if free(&first) {
         return first;
     }
     let (stem, extension) = match name.rsplit_once('.') {
@@ -2182,7 +2188,7 @@ fn unique_local(dir: &Path, name: &str) -> PathBuf {
     };
     (2..)
         .map(|number| dir.join([stem, &format!(" ({number})"), &extension].concat()))
-        .find(|candidate| !candidate.exists())
+        .find(free)
         .unwrap_or(first)
 }
 
@@ -2310,6 +2316,9 @@ mod tests {
         assert_eq!(unique_local(&dir, "a.txt"), dir.join("a (3).txt"));
         std::fs::write(dir.join(".bashrc"), "").unwrap();
         assert_eq!(unique_local(&dir, ".bashrc"), dir.join(".bashrc (2)"));
+        // The download writes `<name>.part`, which may be a file of the user.
+        std::fs::write(dir.join("app.log.part"), "").unwrap();
+        assert_eq!(unique_local(&dir, "app.log"), dir.join("app (2).log"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

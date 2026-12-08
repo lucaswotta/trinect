@@ -23,6 +23,8 @@ use trinect_ssh::{Config, Connection, EntryKind, Link, Transfers};
 
 const REMOTE_DIR: &str = "/home/ops/sftp-test";
 const SIZE_MB: u64 = 1024;
+// The tests run in parallel, each in a folder of its own.
+const PART_DIR: &str = "/home/ops/sftp-test-part";
 
 fn sshd_config(dir: &TempDir) -> Config {
     let port = std::env::var("TRINECT_SSHD_PORT").map_or(2222, |port| port.parse().unwrap());
@@ -179,5 +181,55 @@ async fn openssh_transfers_1gb_resume_after_the_link_drops() {
     assert_eq!(remote_sh(&format!("ls {REMOTE_DIR}/enviado")).trim(), "grande.bin");
 
     remote_sh(&format!("rm -rf {REMOTE_DIR}"));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+async fn wait_done(transfers: &Transfers, id: u64) -> Job {
+    let started = Instant::now();
+    loop {
+        let job = transfers.jobs().into_iter().find(|job| job.id == id).unwrap();
+        if job.state.is_finished() {
+            return job;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "sem conclusão: {job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the trinect-sshd container"]
+async fn openssh_a_new_job_ignores_a_part_it_did_not_write() {
+    let dir = TempDir::new("sftp-part");
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sftp-part");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    remote_sh(&format!(
+        "rm -rf {PART_DIR}; mkdir -p {PART_DIR} && printf novo-conteudo > {PART_DIR}/app.log \
+         && printf ANTIGO > {PART_DIR}/enviado.log.part"
+    ));
+    // Left by an earlier download of an older version of the file.
+    std::fs::write(work.join("app.log.part"), "ANTIGO").unwrap();
+
+    let link = Arc::new(Link::new(sshd_config(&dir), accept_all()));
+    let transfers = Transfers::start(Arc::clone(&link), &tokio::runtime::Handle::current(), || {});
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: format!("{PART_DIR}/app.log"),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
+    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"novo-conteudo");
+
+    let id = transfers.push(Request {
+        direction: Direction::Upload,
+        local: work.join("app.log"),
+        remote: format!("{PART_DIR}/enviado.log"),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
+    assert_eq!(remote_sh(&format!("cat {PART_DIR}/enviado.log")), "novo-conteudo");
+
+    remote_sh(&format!("rm -rf {PART_DIR}"));
     std::fs::remove_dir_all(&work).unwrap();
 }

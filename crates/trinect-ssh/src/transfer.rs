@@ -2,8 +2,8 @@
 //! they stopped.
 //!
 //! Each file is copied into `<name>.part` beside its destination and renamed
-//! once complete; a later attempt starts from the size of that part, unless
-//! the source changed in between.
+//! once complete; a later attempt of the same job starts from the size of
+//! that part, unless the source changed in between.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,12 +182,13 @@ impl Queue {
     }
 }
 
-/// Where a copy should start: the size of the part already there, when it
-/// can be a prefix of the source.
+/// Where a copy should start: the size of the part already there, when an
+/// earlier attempt of the same job wrote it from the same source. A part
+/// found by the first attempt may hold another file, or an older version of
+/// this one, so it is overwritten from the start.
 pub fn resume_offset(part: Option<u64>, source: Stamp, first_seen: Option<Stamp>) -> u64 {
     match (part, first_seen) {
-        (_, Some(first)) if first != source => 0,
-        (Some(len), _) if len <= source.size => len,
+        (Some(len), Some(first)) if first == source && len <= source.size => len,
         _ => 0,
     }
 }
@@ -454,7 +455,7 @@ async fn download(
         .open(&part)
         .await
         .map_err(local)?;
-    // Drops whatever lies past the offset, such as a part of another file.
+    // Drops whatever lies past the offset; at 0, a part left by another job.
     writer.set_len(offset).await.map_err(local)?;
     writer.seek(std::io::SeekFrom::Start(offset)).await.map_err(local)?;
     let copied =
@@ -587,10 +588,11 @@ mod tests {
     fn resume_starts_at_the_part_unless_the_source_changed() {
         let source = Stamp { size: 1000, modified: Some(10) };
         assert_eq!(resume_offset(None, source, None), 0);
-        assert_eq!(resume_offset(Some(400), source, None), 400);
         assert_eq!(resume_offset(Some(400), source, Some(source)), 400);
+        // A part the job did not write may be of another file or version.
+        assert_eq!(resume_offset(Some(400), source, None), 0);
         // A part longer than the source belongs to another file.
-        assert_eq!(resume_offset(Some(1001), source, None), 0);
+        assert_eq!(resume_offset(Some(1001), source, Some(source)), 0);
         let edited = Stamp { size: 1000, modified: Some(11) };
         assert_eq!(resume_offset(Some(400), source, Some(edited)), 0);
     }
