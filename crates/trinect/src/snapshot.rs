@@ -243,7 +243,11 @@ impl Gallery {
             let slot = match image {
                 Some((image, taken)) => {
                     let texture = ctx.load_texture(format!("snapshot-{id}"), image, TextureOptions::LINEAR);
-                    Slot::Ready { shown: Shown { texture, taken }, used: self.uses, pass: ctx.cumulative_pass_nr() }
+                    Slot::Ready {
+                        shown: Shown { texture, taken },
+                        used: self.uses,
+                        pass: ctx.cumulative_pass_nr(),
+                    }
                 }
                 None => Slot::Missing,
             };
