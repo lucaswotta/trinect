@@ -349,3 +349,33 @@ async fn the_client_key_is_generated_once() {
     }
     assert_eq!(blobs[0], blobs[1]);
 }
+
+/// A server whose RSA-AES key is trusted and that answers with VncAuth
+/// alone may be someone in the middle: the DES response would let them
+/// break the password offline, so nothing is sent.
+#[tokio::test]
+async fn known_rsa_aes_server_offering_only_vnc_auth_gets_nothing() {
+    for version in [&b"RFB 003.008\n"[..], b"RFB 003.003\n"] {
+        let (client_io, mut server) = duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            server.write_all(version).await.unwrap();
+            read_n(&mut server, 12).await;
+            match version {
+                b"RFB 003.003\n" => server.write_all(&2u32.to_be_bytes()).await.unwrap(),
+                _ => server.write_all(&[1, 2]).await.unwrap(),
+            }
+            server.write_all(&[7u8; 16]).await.unwrap();
+            let mut rest = Vec::new();
+            server.read_to_end(&mut rest).await.unwrap();
+            rest
+        });
+        let config = Config { require_rsa_aes: true, ..credentials() };
+        let result = connect(client_io, config, |_| {}).await;
+        assert!(
+            matches!(&result, Err(Error::RsaAesWithdrawn(offered)) if offered == &[2]),
+            "{:?}",
+            result.err()
+        );
+        assert!(server_task.await.unwrap().is_empty(), "no answer to the VncAuth challenge");
+    }
+}

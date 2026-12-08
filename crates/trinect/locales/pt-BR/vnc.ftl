@@ -25,6 +25,7 @@ vnc-error-plain-without-ca = o servidor só oferece TLSPlain, que mandaria a sen
 vnc-error-anonymous-tls = o servidor pede TLS anônimo para { $subtype }, que o { -app-name } não implementa. Dê ao servidor um certificado X509 e preencha a CA em Editar > VNC, ou use o túnel SSH
 vnc-error-timeout = o servidor VNC parou de responder
 vnc-error-protocol = o servidor VNC mandou dados fora do protocolo ({ $detail })
+vnc-error-rsa-aes-withdrawn = o servidor, cuja chave RSA-AES está salva, deixou de oferecer RSA-AES (ofereceu os tipos { $types }); pode haver alguém respondendo no lugar dele, e nenhuma senha foi enviada. Se a troca no servidor foi intencional, remova a chave em Configurações > Chaves de host salvas
 # wall
 wall-batch = Abrir no mural
 wall-batch-hint = Acompanhar as telas ao vivo, até { $max }

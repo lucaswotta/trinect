@@ -74,6 +74,7 @@ pub fn vnc_error(error: &trinect_rfb::Error) -> String {
         Error::Timeout => t!("vnc-error-timeout"),
         Error::Protocol(detail) => t!("vnc-error-protocol", detail = detail.as_str()),
         Error::UntrustedServerKey(_) => t!("vnc-server-key-untrusted"),
+        Error::RsaAesWithdrawn(offered) => t!("vnc-error-rsa-aes-withdrawn", types = security_types(offered)),
     }
 }
 
@@ -121,7 +122,9 @@ impl Reason {
             Error::Timeout => Reason::VncNoReply,
             Error::PasswordRequired | Error::UsernameRequired => Reason::PasswordMissing,
             Error::AuthFailed(_) => Reason::PasswordRefused,
-            Error::UntrustedServerKey(_) | Error::CertificateRejected(_) => Reason::HostKey,
+            Error::UntrustedServerKey(_) | Error::CertificateRejected(_) | Error::RsaAesWithdrawn(_) => {
+                Reason::HostKey
+            }
             _ => Reason::Other,
         }
     }
@@ -258,6 +261,7 @@ mod tests {
         );
         let key = trinect_rfb::ServerKey { modulus: vec![1], exponent: vec![1] };
         assert_eq!(Reason::of_vnc(&Error::UntrustedServerKey(key)), Reason::HostKey);
+        assert_eq!(Reason::of_vnc(&Error::RsaAesWithdrawn(vec![2])), Reason::HostKey);
         assert_eq!(Reason::of_vnc(&Error::Protocol("x".into())), Reason::Other);
     }
 
@@ -337,6 +341,7 @@ mod tests {
             Error::AnonymousTls("TLSVnc".into()),
             Error::Timeout,
             Error::Protocol("x".into()),
+            Error::RsaAesWithdrawn(vec![2]),
         ];
         for error in errors {
             let text = vnc_error(&error);

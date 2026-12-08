@@ -98,6 +98,11 @@ pub enum Error {
     /// credentials were not sent.
     #[error("the server's RSA key is not trusted")]
     UntrustedServerKey(ServerKey),
+    /// `Config::require_rsa_aes` was set and the server offered no RSA-AES
+    /// type; nothing was sent. Someone in the path may be answering in the
+    /// server's place to get the VncAuth response.
+    #[error("the server no longer offers RSA-AES (offered {0:?})")]
+    RsaAesWithdrawn(Vec<u32>),
 }
 
 impl Error {
@@ -166,6 +171,10 @@ pub struct Config {
     /// Checks the RSA-AES server key. `None` accepts any key, and the
     /// session then does not count as encrypted.
     pub server_key_check: Option<ServerKeyCheck>,
+    /// Accept only the RSA-AES types, for a server whose RSA-AES key is
+    /// already trusted: it has shown it speaks RSA-AES, so an answer with
+    /// only weaker types is refused before any credential goes out.
+    pub require_rsa_aes: bool,
 }
 
 /// Link supervision and backoff. The wait before an attempt starts at
@@ -589,12 +598,21 @@ async fn authenticate(
         }
         let mut offered = vec![0u8; usize::from(count)];
         stream.read_exact(&mut offered).await?;
-        let Some(chosen) = preference(config).into_iter().find(|kind| offered.contains(kind)) else {
-            return Err(Error::NoSupportedSecurity(offered.into_iter().map(u32::from).collect()));
+        let usable = |kind: &u8| offered.contains(kind);
+        let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind, config)).find(usable)
+        else {
+            let offered = offered.iter().copied().map(u32::from).collect();
+            return Err(match preference(config).iter().any(usable) {
+                true => refusal(offered),
+                false => Error::NoSupportedSecurity(offered),
+            });
         };
         stream.write_u8(chosen).await?;
         chosen
     };
+    if !allowed(security, config) {
+        return Err(refusal(vec![u32::from(security)]));
+    }
 
     match security {
         SECURITY_NONE => {
@@ -623,6 +641,17 @@ async fn authenticate(
         }
         other => Err(Error::NoSupportedSecurity(vec![u32::from(other)])),
     }
+}
+
+/// Whether `config` lets the client authenticate with `kind`, a type it
+/// supports.
+fn allowed(kind: u8, config: &Config) -> bool {
+    !config.require_rsa_aes || matches!(kind, RA2 | RA2NE | RA2_256 | RA2NE_256)
+}
+
+/// Why the server's supported types were all turned down by `allowed`.
+fn refusal(offered: Vec<u32>) -> Error {
+    Error::RsaAesWithdrawn(offered)
 }
 
 /// Security types the client accepts, best first.

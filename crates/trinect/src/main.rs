@@ -5458,6 +5458,14 @@ impl VncTrust {
         })))
     }
 
+    /// Whether an RSA-AES key of the server is recorded. The server then
+    /// has shown it speaks RSA-AES, and one that stops offering it may be
+    /// someone else answering in its place.
+    fn rsa_aes_known(&self, host: &str, port: u16) -> bool {
+        let Some(path) = &self.known_hosts else { return false };
+        matches!(known_hosts::is_recorded(path, host, port), Ok(true))
+    }
+
     /// Asks about a key the check turned down; `Ok` once it is recorded.
     async fn decide(self, host: &str, port: u16, offered: &trinect_rfb::ServerKey) -> Result<(), String> {
         let Some(path) = self.known_hosts else {
@@ -5550,6 +5558,7 @@ pub(crate) async fn open_vnc(
         update_interval: options.update_interval,
         tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
+        require_rsa_aes: trust.rsa_aes_known(&host, vnc_port),
         ..Config::default()
     };
     let described = match link {
@@ -5677,6 +5686,7 @@ mod tests {
 
         let check = vnc_trust(&path, true, Arc::clone(&changed)).check("srv", 5900).unwrap();
         assert!(!(check.0)(&first), "an unknown key does not pass the handshake");
+        assert!(!vnc_trust(&path, true, Arc::clone(&changed)).rsa_aes_known("srv", 5900));
 
         let refused =
             runtime.block_on(vnc_trust(&path, false, Arc::clone(&changed)).decide("srv", 5900, &first));
@@ -5685,6 +5695,9 @@ mod tests {
 
         runtime.block_on(vnc_trust(&path, true, Arc::clone(&changed)).decide("srv", 5900, &first)).unwrap();
         assert!((check.0)(&first));
+        let trust = vnc_trust(&path, true, Arc::clone(&changed));
+        assert!(trust.rsa_aes_known("srv", 5900), "a recorded key makes RSA-AES required");
+        assert!(!trust.rsa_aes_known("srv", 5901) && !trust.rsa_aes_known("other", 5900));
         assert!(!(check.0)(&second));
 
         let blocked =
