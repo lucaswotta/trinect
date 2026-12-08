@@ -394,6 +394,9 @@ struct Trinect {
     runtime: Runtime,
     /// The TCP test of each machine, on request.
     checker: port_check::Checker,
+    /// Input held for the next frame, after a click or Tab that moves the
+    /// focus.
+    deferred_input: Vec<egui::Event>,
     sessions: Tabs<Tab>,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
@@ -532,6 +535,7 @@ impl Trinect {
         Self {
             runtime,
             checker: port_check::Checker::default(),
+            deferred_input: Vec::new(),
             sessions: Tabs::default(),
             shown: None,
             ctrl: CtrlHold::default(),
@@ -3384,6 +3388,18 @@ impl Trinect {
 }
 
 impl eframe::App for Trinect {
+    /// Keys typed in the frame of a click reach the field the click
+    /// focuses, a frame later.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let mut events = std::mem::take(&mut self.deferred_input);
+        events.append(&mut raw_input.events);
+        self.deferred_input = keyboard::defer_after_focus_move(&mut events);
+        raw_input.events = events;
+        if !self.deferred_input.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Connections deleted and still undoable leave the vault now.
     fn on_exit(&mut self) {
         for id in self.undo.pending_deletes() {

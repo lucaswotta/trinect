@@ -62,6 +62,25 @@ pub fn modifier_changes(before: Modifiers, now: Modifiers) -> Vec<(u32, bool)> {
     .collect()
 }
 
+/// Splits off what a frame must leave for the next one: the events after
+/// the first click or Tab that moves the focus, when keys or text follow
+/// it. egui gives all the text of a frame to the field focused as the
+/// frame began, so letters typed fast right after clicking another field
+/// went to the previous one.
+pub fn defer_after_focus_move(events: &mut Vec<Event>) -> Vec<Event> {
+    let moves_focus = |event: &Event| match event {
+        Event::PointerButton { pressed, .. } => *pressed,
+        Event::Key { key: Key::Tab, pressed, .. } => *pressed,
+        _ => false,
+    };
+    let typed = |event: &Event| matches!(event, Event::Text(_) | Event::Key { .. } | Event::Paste(_));
+    let Some(at) = events.iter().position(moves_focus) else { return Vec::new() };
+    if !events[at + 1..].iter().any(typed) {
+        return Vec::new();
+    }
+    events.split_off(at + 1)
+}
+
 /// Tells when the release key asks for the keyboard back. A function key
 /// counts on press; right Ctrl counts when let go with nothing typed since it
 /// went down, so it still works as Ctrl in shortcuts.
@@ -101,6 +120,7 @@ impl ReleaseTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
 
     #[test]
     fn shortcut_uses_lowercase_letter() {
@@ -114,6 +134,65 @@ mod tests {
         let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
         assert_eq!(modifier_changes(Modifiers::NONE, ctrl), vec![(keysym::CONTROL_L, true)]);
         assert_eq!(modifier_changes(ctrl, ctrl), vec![]);
+    }
+
+    fn click(pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn keys_after_a_click_wait_for_the_next_frame() {
+        let text = |text: &str| Event::Text(text.into());
+        let mut events = vec![text("a"), click(true), click(false), text("b")];
+        assert_eq!(defer_after_focus_move(&mut events), vec![click(false), text("b")]);
+        assert_eq!(events, vec![text("a"), click(true)]);
+        let mut tab = vec![key(Key::Tab, true), text("c"), key(Key::Tab, false)];
+        assert_eq!(defer_after_focus_move(&mut tab), vec![text("c"), key(Key::Tab, false)]);
+        let mut alone = vec![text("a"), click(true), click(false)];
+        assert!(defer_after_focus_move(&mut alone).is_empty());
+        assert_eq!(alone.len(), 3);
+    }
+
+    /// Two fields, the first focused; a click on the second and a letter
+    /// in the same frame put the letter in the first one.
+    #[test]
+    fn letter_typed_with_the_click_goes_to_the_clicked_field() {
+        let ctx = egui::Context::default();
+        let (mut first, mut second) = (String::new(), String::new());
+        let mut pending: Vec<Event> = Vec::new();
+        let mut frame = |events: Vec<Event>, focus_first: bool| {
+            let mut events = [std::mem::take(&mut pending), events].concat();
+            pending = defer_after_focus_move(&mut events);
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut places = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let mut output = ctx.run_ui(input, |ui| {
+                let a = ui.text_edit_singleline(&mut first);
+                let b = ui.text_edit_singleline(&mut second);
+                if focus_first {
+                    a.request_focus();
+                }
+                places = (a.rect, b.rect);
+            });
+            output.textures_delta.clear();
+            places
+        };
+        frame(vec![], true);
+        let at = frame(vec![], false).1.center();
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(at), press(true), press(false), Event::Text("x".into())], false);
+        frame(vec![], false);
+        frame(vec![], false);
+        assert_eq!((first.as_str(), second.as_str()), ("", "x"));
     }
 
     fn key(key: Key, pressed: bool) -> Event {

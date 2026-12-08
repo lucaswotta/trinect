@@ -2442,6 +2442,17 @@ impl CatalogView {
         });
         if find && let Some(id) = search_id {
             ctx.memory_mut(|memory| memory.request_focus(id));
+            // The search takes the focus only on the next frame; what was
+            // typed in this one would reach no field.
+            if !in_search {
+                ctx.input(|input| {
+                    for event in &input.events {
+                        if let egui::Event::Text(text) = event {
+                            self.query.push_str(text);
+                        }
+                    }
+                });
+            }
         }
         if rail {
             self.rail = !self.rail;
@@ -3674,6 +3685,32 @@ mod tests {
                 "{home:?}: Up on the first item focuses the search"
             );
         }
+    }
+
+    /// Text typed in the same frame as Ctrl+K reached no field, since the
+    /// search only takes the focus on the next frame.
+    #[test]
+    fn typing_right_after_ctrl_k_lands_in_the_search() {
+        let catalog = Catalog {
+            connections: vec![Connection { name: "Estação 301".into(), ..Connection::new() }],
+            ..Catalog::default()
+        };
+        let mut view = CatalogView::default();
+        let ctrl_k = egui::Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let typed = vec![
+            vec![],
+            vec![ctrl_k, egui::Event::Text("we".into())],
+            vec![egui::Event::Text("b".into())],
+            vec![],
+        ];
+        frames(&mut view, &catalog, typed);
+        assert_eq!(view.query, "web");
     }
 
     #[test]
