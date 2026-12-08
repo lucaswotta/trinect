@@ -5462,10 +5462,14 @@ impl VncTrust {
 
     /// Whether an RSA-AES key of the server is recorded. The server then
     /// has shown it speaks RSA-AES, and one that stops offering it may be
-    /// someone else answering in its place.
-    fn rsa_aes_known(&self, host: &str, port: u16) -> bool {
-        let Some(path) = &self.known_hosts else { return false };
-        matches!(known_hosts::is_recorded(path, host, port), Ok(true))
+    /// someone else answering in its place. A file that cannot be read
+    /// fails the opening: taking it as "not recorded" would drop that
+    /// protection without a word.
+    fn rsa_aes_known(&self, host: &str, port: u16) -> Result<bool, failure::Failed> {
+        let Some(path) = &self.known_hosts else { return Ok(false) };
+        known_hosts::is_recorded(path, host, port).map_err(|error| {
+            failure::Failed::new(failure::Reason::Other, format!("{}: {error}", path.display()))
+        })
     }
 
     /// Asks about a key the check turned down; `Ok` once it is recorded.
@@ -5560,7 +5564,7 @@ pub(crate) async fn open_vnc(
         update_interval: options.update_interval,
         tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
-        require_rsa_aes: trust.rsa_aes_known(&host, vnc_port),
+        require_rsa_aes: trust.rsa_aes_known(&host, vnc_port)?,
         private_link: link.is_some(),
         ..Config::default()
     };
@@ -5689,7 +5693,7 @@ mod tests {
 
         let check = vnc_trust(&path, true, Arc::clone(&changed)).check("srv", 5900).unwrap();
         assert!(!(check.0)(&first), "an unknown key does not pass the handshake");
-        assert!(!vnc_trust(&path, true, Arc::clone(&changed)).rsa_aes_known("srv", 5900));
+        assert!(!vnc_trust(&path, true, Arc::clone(&changed)).rsa_aes_known("srv", 5900).unwrap());
 
         let refused =
             runtime.block_on(vnc_trust(&path, false, Arc::clone(&changed)).decide("srv", 5900, &first));
@@ -5699,8 +5703,8 @@ mod tests {
         runtime.block_on(vnc_trust(&path, true, Arc::clone(&changed)).decide("srv", 5900, &first)).unwrap();
         assert!((check.0)(&first));
         let trust = vnc_trust(&path, true, Arc::clone(&changed));
-        assert!(trust.rsa_aes_known("srv", 5900), "a recorded key makes RSA-AES required");
-        assert!(!trust.rsa_aes_known("srv", 5901) && !trust.rsa_aes_known("other", 5900));
+        assert!(trust.rsa_aes_known("srv", 5900).unwrap(), "a recorded key makes RSA-AES required");
+        assert!(!trust.rsa_aes_known("srv", 5901).unwrap() && !trust.rsa_aes_known("other", 5900).unwrap());
         assert!(!(check.0)(&second));
 
         let blocked =
@@ -5711,6 +5715,20 @@ mod tests {
         assert!(!(check.0)(&second));
         // The SSH key of the same host on port 22 is a separate entry.
         assert!(matches!(vnc_key_status(&path, "srv", 22, &first), Ok(trinect_ssh::HostKeyStatus::Unknown)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A known_hosts that did not parse used to read as "no RSA-AES key",
+    /// which silently stopped requiring RSA-AES.
+    #[test]
+    fn an_unreadable_known_hosts_fails_instead_of_dropping_rsa_aes() {
+        let dir = std::env::temp_dir().join(format!("trinect-vnc-bad-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        std::fs::write(&path, "[srv]:5900 ssh-rsa not-base64\n").unwrap();
+        let changed = Arc::new(std::sync::Mutex::new(None));
+        let failed = vnc_trust(&path, true, changed).rsa_aes_known("srv", 5900).unwrap_err();
+        assert!(failed.message.contains("known_hosts"), "{}", failed.message);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
