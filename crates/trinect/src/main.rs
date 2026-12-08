@@ -1887,12 +1887,15 @@ impl Trinect {
                 return;
             }
         };
-        if team::part(&self.catalog, &id) != before {
-            let text = t!("team-changed-during-sync", team = name);
-            self.notices.push(NoticeKind::Warn, text, None, now);
-            return;
-        }
-        team::attach(&mut self.catalog, &id, &synced.merge.merged);
+        // An edit made here while the sync ran joins its result; the sync
+        // itself wrote neither `local.toml` nor `base.toml`.
+        let current = team::part(&self.catalog, &id);
+        let merged = if current == before {
+            synced.merge.merged.clone()
+        } else {
+            Catalog::rebase(&before, &current, &synced.merge.merged)
+        };
+        team::attach(&mut self.catalog, &id, &merged);
         if !synced.merge.conflicts.is_empty() {
             self.save_catalog();
             self.team_conflicts = Some(TeamConflicts { team: id, list: synced.merge.conflicts, next: 0 });
@@ -1904,6 +1907,13 @@ impl Trinect {
         self.purge(ctx, pending);
         self.undo = UndoStack::default();
         self.save_catalog();
+        // Only after `local.toml` holds the result: see `team::save_base`.
+        if let Some(dir) = &self.config_dir
+            && let Err(error) = team::save_base(&team::dir(dir, &id), &synced)
+        {
+            self.notices.error(t!("team-sync-failed", team = name, error = error), now);
+            return;
+        }
         let at = chrono::Local::now().format("%H:%M").to_string();
         let text = match (synced.received, synced.published) {
             (0, false) => t!("team-synced-none", team = name, at = at),

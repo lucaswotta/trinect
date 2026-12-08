@@ -236,7 +236,6 @@ team-path = Caminho ou URL
 team-permission = Permissão
 team-add-sync = Adicionar e sincronizar
 team-sync-failed = { $team } não sincronizou: { $error }
-team-changed-during-sync = { $team } mudou aqui durante a sincronização; nada foi aplicado. Sincronize de novo.
 team-synced-none = { $team } sincronizado às { $at }: nenhuma mudança.
 team-synced = { $team } sincronizado às { $at }: { $received ->
     [0] nada recebido

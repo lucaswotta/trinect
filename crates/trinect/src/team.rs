@@ -263,8 +263,15 @@ pub fn open_local(team_dir: &Path) -> Result<(catalog::Store<Catalog>, Catalog),
     catalog::Store::read(local_path(team_dir), |_| load_local(team_dir))
 }
 
-pub fn save_local(team_dir: &Path, part: &Catalog) -> Result<(), String> {
-    part.save(&local_path(team_dir))
+/// Writes the shared file a sync settled on as the base of the next merge.
+/// The interface calls it after `local.toml` holds the sync's result: a
+/// base ahead of the local copy would read, at the next sync, the
+/// connections that came from the team as deleted here.
+pub fn save_base(team_dir: &Path, synced: &Synced) -> Result<(), String> {
+    match &synced.base {
+        Some(base) => base.save(&team_dir.join("base.toml")),
+        None => Ok(()),
+    }
 }
 
 /// What one sync did, sent back to the interface.
@@ -275,11 +282,15 @@ pub struct Synced {
     pub received: usize,
     /// The shared file was written (and pushed, for git).
     pub published: bool,
+    /// The new `base.toml`, for `save_base`; none while conflicts wait.
+    pub base: Option<Catalog>,
 }
 
 /// Reads the shared file, merges it with `local` and, when the team may be
 /// edited and something of here is new, writes it back. Nothing is written
 /// while there is a conflict: the interface asks first and syncs again.
+/// `local.toml` and `base.toml` are left to the interface: this runs while
+/// the user may edit the team, and a write here would drop that edit.
 pub fn sync(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
     sync_with(source, team_dir, local, || {})
 }
@@ -307,7 +318,7 @@ fn sync_with(
             .filter(|c| local.get(&c.id).map(shared).as_ref() != Some(&shared(c)))
             .count();
         if !merge.conflicts.is_empty() {
-            return Ok(Synced { merge, received, published: false });
+            return Ok(Synced { merge, received, published: false, base: None });
         }
         let outgoing = shared_catalog(&merge.merged);
         let published = source.mode == Mode::Rw && outgoing != shared_catalog(&remote);
@@ -317,9 +328,7 @@ fn sync_with(
                 continue;
             }
         }
-        outgoing.save(&team_dir.join("base.toml"))?;
-        save_local(team_dir, &merge.merged)?;
-        return Ok(Synced { merge, received, published });
+        return Ok(Synced { merge, received, published, base: Some(outgoing) });
     }
     Err(format!("{}: {}", source.source, t!("team-file-busy")))
 }
@@ -478,6 +487,41 @@ mod tests {
         catalog
     }
 
+    /// `sync`, then the files written as the interface writes them.
+    fn sync_here(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
+        let synced = sync(source, team_dir, local)?;
+        store(team_dir, &synced);
+        Ok(synced)
+    }
+
+    fn store(team_dir: &Path, synced: &Synced) {
+        if synced.base.is_some() {
+            synced.merge.merged.save(&local_path(team_dir)).unwrap();
+        }
+        save_base(team_dir, synced).unwrap();
+    }
+
+    #[test]
+    fn a_sync_leaves_the_local_copy_to_the_interface() {
+        let dir = temp("local-untouched");
+        let file = dir.join("equipe.toml");
+        let source = folder_team(&file);
+        let team_dir = dir.join("state");
+        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
+        // Renamed here while the sync below reads the team file.
+        let mut renamed = first.merge.merged.clone();
+        renamed.connections[0].name = "Caixa 1".into();
+        renamed.save(&local_path(&team_dir)).unwrap();
+        let base_before = std::fs::read_to_string(team_dir.join("base.toml")).unwrap();
+        cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]).save(&file).unwrap();
+        let synced = sync(&source, &team_dir, &first.merge.merged).unwrap();
+        assert!(synced.merge.merged.get("b").is_some());
+        assert_eq!(load_local(&team_dir).unwrap().get("a").unwrap().name, "Caixa 1");
+        assert_eq!(std::fs::read_to_string(team_dir.join("base.toml")).unwrap(), base_before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("trinect-team-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -539,7 +583,7 @@ mod tests {
         team.save(&team_dir.join("base.toml")).unwrap();
         let local = load_local(&team_dir).unwrap();
         assert_eq!(local.connections.len(), 2, "rebuilt from base.toml");
-        let synced = sync(&source, &team_dir, &local).unwrap();
+        let synced = sync_here(&source, &team_dir, &local).unwrap();
         assert!(!synced.published);
         assert_eq!(Catalog::load(&shared).unwrap().connections.len(), 2, "the team keeps its connections");
         std::fs::remove_dir_all(&team_dir).unwrap();
@@ -597,12 +641,12 @@ mod tests {
             unloaded: false,
         };
         let team_dir = dir.join("state");
-        let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
         assert_eq!((first.received, first.published), (1, false), "nothing of here to send yet");
         let mut local = first.merge.merged;
         local.connections[0].favorite = true;
         local.connections.push(Connection { last_used: Some(7), ..conn("b", "Rede", 22) });
-        let second = sync(&source, &team_dir, &local).unwrap();
+        let second = sync_here(&source, &team_dir, &local).unwrap();
         assert!(second.published);
         let written = std::fs::read_to_string(&file).unwrap();
         for word in ["s3cret", "password", "favorite", "last_used"] {
@@ -629,7 +673,7 @@ mod tests {
             unloaded: false,
         };
         let edited = cat(vec![conn("a", "Rede", 2201), conn("x", "Rede", 22)]);
-        let synced = sync(&source, &dir.join("state"), &edited).unwrap();
+        let synced = sync_here(&source, &dir.join("state"), &edited).unwrap();
         assert!(!synced.published);
         assert_eq!(synced.merge.merged.connections.len(), 1);
         assert_eq!(synced.merge.merged.get("a").unwrap().ssh.port, 22);
@@ -660,13 +704,13 @@ mod tests {
         let source = folder_team(&file);
         let team_dir = dir.join("state");
         cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
-        let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
         let local_text = std::fs::read_to_string(local_path(&team_dir)).unwrap();
         // The share is unmounted; a connection was made here meanwhile.
         std::fs::remove_dir_all(&mount).unwrap();
         let mut local = first.merge.merged;
         local.connections.push(conn("x", "Rede", 22));
-        let error = sync(&source, &team_dir, &local).unwrap_err();
+        let error = sync_here(&source, &team_dir, &local).unwrap_err();
         assert!(error.contains(&t!("team-file-missing")), "{error}");
         assert!(!mount.exists(), "the mount point gets no file of its own");
         assert_eq!(std::fs::read_to_string(local_path(&team_dir)).unwrap(), local_text);
@@ -692,7 +736,7 @@ mod tests {
         let source = folder_team(&file);
         let team_dir = dir.join("state");
         cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
-        let first = sync(&source, &team_dir, &Catalog::default()).unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
         let mut local = first.merge.merged;
         local.connections.push(conn("x", "Rede", 22));
         // B publishes `y` between this read and this write.
@@ -703,12 +747,13 @@ mod tests {
             }
         })
         .unwrap();
+        store(&team_dir, &synced);
         assert!(synced.published && other.is_none());
         let shared = Catalog::load(&file).unwrap();
         assert!(shared.get("x").is_some() && shared.get("y").is_some(), "neither side is lost");
         assert!(load_local(&team_dir).unwrap().get("y").is_some());
         // The next sync here keeps `x`: it is in the file it merges with.
-        let again = sync(&source, &team_dir, &synced.merge.merged).unwrap();
+        let again = sync_here(&source, &team_dir, &synced.merge.merged).unwrap();
         assert!(again.merge.merged.get("x").is_some() && !again.published);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -741,23 +786,23 @@ mod tests {
             unloaded: false,
         };
         let (ana, bia) = (dir.join("ana"), dir.join("bia"));
-        let ana_copy = sync(&source, &ana, &Catalog::default()).unwrap().merge.merged;
-        let bia_copy = sync(&source, &bia, &Catalog::default()).unwrap().merge.merged;
+        let ana_copy = sync_here(&source, &ana, &Catalog::default()).unwrap().merge.merged;
+        let bia_copy = sync_here(&source, &bia, &Catalog::default()).unwrap().merge.merged;
         assert_eq!(ana_copy.connections.len(), 1);
         // Ana changes the port and pushes.
         let mut ana_edit = ana_copy.clone();
         ana_edit.connections[0].ssh.port = 2201;
-        assert!(sync(&source, &ana, &ana_edit).unwrap().published);
+        assert!(sync_here(&source, &ana, &ana_edit).unwrap().published);
         // Bia changes it too: conflict, nothing pushed.
         let mut bia_edit = bia_copy.clone();
         bia_edit.connections[0].ssh.port = 2202;
-        let held = sync(&source, &bia, &bia_edit).unwrap();
+        let held = sync_here(&source, &bia, &bia_edit).unwrap();
         assert_eq!((held.merge.conflicts.len(), held.published), (1, false));
         // She keeps hers: settled, then synced again it is pushed.
         settle(&bia, &held.merge.conflicts).unwrap();
-        let pushed = sync(&source, &bia, &held.merge.merged).unwrap();
+        let pushed = sync_here(&source, &bia, &held.merge.merged).unwrap();
         assert!(pushed.published && pushed.merge.conflicts.is_empty());
-        let ana_after = sync(&source, &ana, &ana_edit).unwrap();
+        let ana_after = sync_here(&source, &ana, &ana_edit).unwrap();
         assert_eq!(ana_after.merge.merged.get("a").unwrap().ssh.port, 2202);
         assert_eq!(ana_after.received, 1);
         std::fs::remove_dir_all(&dir).unwrap();
