@@ -114,13 +114,18 @@ async fn oversized_desktop_size_ends_the_session() {
     // One screen entry: id, x, y, width, height, flags.
     extended.extend([1, 0, 0, 0]);
     extended.extend([0u8; 16]);
-    for (name, rect) in [("DesktopSize", rect_header(0, 0, u16::MAX, u16::MAX, -223)), ("ExtendedDesktopSize", extended)] {
+    for (name, rect) in
+        [("DesktopSize", rect_header(0, 0, u16::MAX, u16::MAX, -223)), ("ExtendedDesktopSize", extended)]
+    {
         let (_session, mut server, mut events) = open(2, 2).await;
         let mut update = vec![0, 0, 0, 1];
         update.extend(rect);
         server.write_all(&update).await.unwrap();
         let error = disconnect_reason(&mut events).await;
-        assert!(matches!(&error, Error::Protocol(reason) if reason.contains("too large")), "{name}: {error:?}");
+        assert!(
+            matches!(&error, Error::Protocol(reason) if reason.contains("too large")),
+            "{name}: {error:?}"
+        );
     }
 }
 
@@ -133,4 +138,37 @@ async fn oversized_cursor_ends_the_session() {
     server.write_all(&update).await.unwrap();
     let error = disconnect_reason(&mut events).await;
     assert!(matches!(&error, Error::Protocol(reason) if reason.contains("cursor")), "{error:?}");
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut compressor = flate2::Compress::new(flate2::Compression::best(), true);
+    let mut out = Vec::with_capacity(data.len() / 100 + 1024);
+    compressor.compress_vec(data, &mut out, flate2::FlushCompress::Sync).unwrap();
+    out
+}
+
+/// 4 KB of zlib that inflates to 4 MB, against a 16x16 rectangle that
+/// can use a few KB at most.
+#[tokio::test]
+async fn zlib_bomb_ends_the_session_before_inflating_it_all() {
+    let bomb = zlib(&vec![0u8; 4 << 20]);
+    let mut zrle = (bomb.len() as u32).to_be_bytes().to_vec();
+    zrle.extend(&bomb);
+    // Basic compression, stream 0, copy filter, three-byte compact length.
+    let length = bomb.len();
+    let mut tight =
+        vec![0x00, (length & 0x7f) as u8 | 0x80, (length >> 7 & 0x7f) as u8 | 0x80, (length >> 14) as u8];
+    tight.extend(&bomb);
+    for (name, encoding, body) in [("ZRLE", 16, zrle), ("Tight", 7, tight)] {
+        let (_session, mut server, mut events) = open(16, 16).await;
+        let mut update = vec![0, 0, 0, 1];
+        update.extend(rect_header(0, 0, 16, 16, encoding));
+        update.extend(body);
+        server.write_all(&update).await.unwrap();
+        let error = disconnect_reason(&mut events).await;
+        assert!(
+            matches!(&error, Error::Protocol(reason) if reason.contains("inflates past")),
+            "{name}: {error:?}"
+        );
+    }
 }

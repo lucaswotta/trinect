@@ -129,7 +129,7 @@ impl Tight {
         let length = compact_length(reader).await?;
         let mut compressed = vec![0u8; length];
         reader.read_exact(&mut compressed).await?;
-        inflate(&mut self.streams[stream], &compressed, &mut self.inflated)?;
+        inflate(&mut self.streams[stream], &compressed, &mut self.inflated, expected)?;
         if self.inflated.len() != expected {
             return Err(Error::Protocol(format!(
                 "Tight data inflated to {} bytes, expected {expected}",

@@ -133,13 +133,22 @@ impl<'a> Bytes<'a> {
 }
 
 /// Inflates `input` with a zlib stream that persists across rectangles and
-/// appends the result to `output`, which is cleared first.
-pub(crate) fn inflate(stream: &mut Decompress, input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
+/// appends the result to `output`, which is cleared first. More than
+/// `limit` bytes of output is a protocol error: a few MB of zlib can
+/// inflate to GB, so the check cannot wait until the end.
+pub(crate) fn inflate(
+    stream: &mut Decompress,
+    input: &[u8],
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), Error> {
     output.clear();
     let mut consumed = 0usize;
     loop {
         if output.capacity() - output.len() < 16 * 1024 {
-            output.reserve(input.len().saturating_mul(4).max(64 * 1024));
+            // One byte past the limit is enough to tell it was exceeded.
+            let room = (limit + 1).saturating_sub(output.len());
+            output.reserve_exact(input.len().saturating_mul(4).max(64 * 1024).min(room));
         }
         let (in_before, out_before) = (stream.total_in(), stream.total_out());
         let status = stream
@@ -147,6 +156,9 @@ pub(crate) fn inflate(stream: &mut Decompress, input: &[u8], output: &mut Vec<u8
             .map_err(|error| Error::Protocol(format!("zlib: {error}")))?;
         consumed += (stream.total_in() - in_before) as usize;
         let produced = stream.total_out() - out_before;
+        if output.len() > limit {
+            return Err(Error::Protocol(format!("zlib data inflates past {limit} bytes")));
+        }
         let output_full = output.len() == output.capacity();
         if status == Status::StreamEnd || (consumed == input.len() && !output_full) {
             return Ok(());
@@ -182,10 +194,20 @@ mod tests {
         let compressed = deflate_chunks(&[&first, &second]);
         let mut stream = Decompress::new(true);
         let mut output = Vec::new();
-        inflate(&mut stream, &compressed[0], &mut output).unwrap();
+        inflate(&mut stream, &compressed[0], &mut output, first.len()).unwrap();
         assert_eq!(output, first);
-        inflate(&mut stream, &compressed[1], &mut output).unwrap();
+        inflate(&mut stream, &compressed[1], &mut output, second.len()).unwrap();
         assert_eq!(output, second);
+    }
+
+    #[test]
+    fn inflate_stops_at_the_limit() {
+        let bomb = deflate_chunks(&[&vec![0u8; 4 << 20]]);
+        let mut stream = Decompress::new(true);
+        let mut output = Vec::new();
+        let error = inflate(&mut stream, &bomb[0], &mut output, 16 * 16 * 4).unwrap_err();
+        assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+        assert!(output.capacity() < 1 << 20, "allocated {} bytes", output.capacity());
     }
 
     #[test]
