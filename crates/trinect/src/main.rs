@@ -699,10 +699,11 @@ impl Trinect {
     }
 
     /// `catalog.toml` keeps only this person's connections; each team part
-    /// goes to its own `local.toml`.
-    fn save_catalog(&mut self) {
+    /// goes to its own `local.toml`. Returns the teams whose `local.toml`
+    /// could not be written.
+    fn save_catalog(&mut self) -> Vec<String> {
         self.undo.settle(&self.catalog);
-        let Some(file) = &mut self.catalog_file else { return };
+        let Some(file) = &mut self.catalog_file else { return Vec::new() };
         let personal = match file.save(&self.catalog.personal()) {
             Ok(saved) => {
                 if let Some(merged) = saved.merged {
@@ -714,12 +715,15 @@ impl Trinect {
         };
         let ids: Vec<String> = self.catalog.teams.iter().map(|source| source.id.clone()).collect();
         let teams = ids.iter().map(|id| self.save_team(id)).collect::<Vec<_>>();
+        let failed =
+            ids.iter().zip(&teams).filter(|(_, saved)| saved.is_err()).map(|(id, _)| id.clone()).collect();
         for saved in std::iter::once(personal).chain(teams) {
             match saved {
                 Ok(kept) => self.notify_kept(kept),
                 Err(error) => self.notices.error(t!("app-catalog-not-saved", error = error), Instant::now()),
             }
         }
+        failed
     }
 
     /// Writes the `local.toml` of team `id`, merged first with what another
@@ -1908,8 +1912,12 @@ impl Trinect {
         let pending = self.undo.pending_deletes();
         self.purge(ctx, pending);
         self.undo = UndoStack::default();
-        self.save_catalog();
+        let unsaved = self.save_catalog();
         // Only after `local.toml` holds the result: see `team::save_base`.
+        // A failed write was already reported; the base stays where it was.
+        if unsaved.contains(&id) {
+            return;
+        }
         if let Some(dir) = &self.config_dir
             && let Err(error) = team::save_base(&team::dir(dir, &id), &synced)
         {
@@ -6181,6 +6189,28 @@ mod tests {
             part.save(&file).unwrap();
         }
         (dir, team_dir)
+    }
+
+    #[test]
+    fn a_sync_whose_local_copy_was_not_written_keeps_the_base() {
+        let (dir, team_dir) = team_config("team-local-unwritten");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        let mut b = shared.get("a").unwrap().clone();
+        b.id = "b".into();
+        shared.upsert(b);
+        shared.save(&dir.join("shared.toml")).unwrap();
+        let before = team::part(&app.catalog, "n2");
+        let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+        // A directory in the place of `local.toml` fails the write on
+        // every platform, as a full disk would.
+        let local = team::local_path(&team_dir);
+        std::fs::remove_file(&local).unwrap();
+        std::fs::create_dir(&local).unwrap();
+        app.team_synced(&egui::Context::default(), "n2".into(), before, Ok(synced));
+        let base = Catalog::load(&team_dir.join("base.toml")).unwrap();
+        assert!(base.get("b").is_none(), "the base does not get ahead of `local.toml`");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
