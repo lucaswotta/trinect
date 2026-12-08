@@ -346,7 +346,7 @@ impl SettingsView {
                 self.data_ui(ui);
                 self.team_ui(ui, catalog);
             }
-            Pane::About => self.about_ui(ui),
+            Pane::About => self.about_ui(ui, prefs),
         }
     }
 }
@@ -967,7 +967,7 @@ impl SettingsView {
     /// `sobre` of the mockup: what the app is, the facts asked in a bug
     /// report, where it keeps its files, privacy once, and the way back to
     /// the defaults.
-    fn about_ui(&mut self, ui: &mut egui::Ui) {
+    fn about_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
         let theme = theme::current(ui.ctx());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = style::SPACE_3;
@@ -1054,6 +1054,8 @@ impl SettingsView {
             components::fingerprint_box(ui, &logs.as_deref().map(home_relative).unwrap_or_default());
             ui.add_space(6.0);
             components::note(ui, &t!("settings-diagnostics-note"));
+            ui.add_space(style::SPACE_2);
+            components::checkbox(ui, &mut prefs.verbose_log, t!("settings-diagnostics-verbose"));
             ui.add_space(style::SPACE_3);
             ui.horizontal_wrapped(|ui| {
                 let open = components::button(t!("settings-diagnostics-open")).icon(Icon::Folder);

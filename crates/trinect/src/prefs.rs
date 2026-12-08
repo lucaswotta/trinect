@@ -29,6 +29,9 @@ pub struct Preferences {
     /// Checks the state of every connection every `port_check::EVERY`;
     /// off, only "Verificar tudo" and the group menu check.
     pub periodic_check: bool,
+    /// Debug records of the connections in the log file, from the next
+    /// start; `RUST_LOG` overrides it.
+    pub verbose_log: bool,
     pub thumbnail_quality: ThumbnailQuality,
     /// `None` uses Trinect's own file in the config folder.
     pub known_hosts: Option<PathBuf>,
@@ -128,6 +131,7 @@ impl Default for Preferences {
             compress_level: None,
             auto_reconnect: true,
             periodic_check: false,
+            verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
             ssh_keys_dir: None,
@@ -384,6 +388,7 @@ mod tests {
             compress_level: Some(2),
             auto_reconnect: false,
             periodic_check: true,
+            verbose_log: true,
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),
             ssh_keys_dir: None,

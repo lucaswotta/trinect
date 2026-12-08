@@ -125,7 +125,11 @@ fn main() -> eframe::Result {
     };
     // Before anything reads the folders: preferences, known_hosts, logs.
     let migration = migrate::run();
-    logging::init();
+    // The log starts before the folders are checked, so the preference is
+    // read here once more; a file that cannot be read keeps the default.
+    let verbose_log =
+        config_dir().is_some_and(|dir| Preferences::load(&dir.join(PREFERENCES_FILE)).0.verbose_log);
+    logging::init(verbose_log);
     for failed in &migration.failed {
         log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
     }

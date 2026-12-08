@@ -14,6 +14,14 @@ const FILE_NAME: &str = "trinect";
 const KEPT: usize = 5;
 /// Without `RUST_LOG`: warnings of every crate and the start of the app.
 const DEFAULT_FILTER: &str = "warn,trinect=info";
+/// The detailed log of the settings: every step of the connections,
+/// without the per-frame records of the window and graphics crates.
+const VERBOSE_FILTER: &str =
+    "warn,trinect=debug,trinect_rfb=debug,trinect_ssh=debug,russh=debug,russh_sftp=debug";
+
+fn filter(verbose: bool) -> &'static str {
+    if verbose { VERBOSE_FILTER } else { DEFAULT_FILTER }
+}
 
 /// `$XDG_CACHE_HOME/trinect/logs` on Linux, `%LOCALAPPDATA%\trinect\logs`
 /// on Windows.
@@ -23,13 +31,14 @@ pub fn dir() -> Option<PathBuf> {
 
 /// Starts the logger and the panic hook. Without a log folder the app runs
 /// as before, with the default panic message on standard error.
-pub fn init() {
+pub fn init(verbose: bool) {
     if let Some(dir) = dir() {
-        install(&dir);
+        install(&dir, verbose);
     }
 }
 
-fn install(dir: &Path) {
+/// `verbose` is `Preferences::verbose_log`; `RUST_LOG` overrides it.
+fn install(dir: &Path, verbose: bool) {
     let file = match open(dir) {
         Ok(file) => file,
         Err(error) => {
@@ -48,7 +57,7 @@ fn install(dir: &Path) {
         }
     };
     let installed = env_logger::Builder::new()
-        .parse_filters(&std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.into()))
+        .parse_filters(&std::env::var("RUST_LOG").unwrap_or_else(|_| filter(verbose).into()))
         .format(|out, record| write_record(out, record.level(), record.target(), record.args()))
         .target(env_logger::Target::Pipe(Box::new(FileAndStderr(file))))
         .try_init();
@@ -141,6 +150,23 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn the_detailed_log_lets_the_connection_steps_through() {
+        use log::Log;
+        let enabled = |verbose: bool, target: &str, level: log::Level| {
+            env_logger::Builder::new()
+                .parse_filters(filter(verbose))
+                .build()
+                .enabled(&log::Metadata::builder().target(target).level(level).build())
+        };
+        for target in ["trinect", "trinect_ssh::session", "trinect_rfb", "russh::client"] {
+            assert!(enabled(true, target, log::Level::Debug), "{target}");
+            assert!(!enabled(false, target, log::Level::Debug), "{target}");
+        }
+        assert!(!enabled(true, "wgpu_core", log::Level::Info));
+        assert!(enabled(false, "trinect", log::Level::Info));
+    }
+
     /// Set in the child run of `a_panic_is_written_to_the_log`.
     const PANIC_DIR: &str = "TRINECT_TEST_PANIC_DIR";
 
@@ -187,7 +213,7 @@ mod tests {
     #[test]
     fn panicking_child() {
         let Some(dir) = std::env::var_os(PANIC_DIR) else { return };
-        install(Path::new(&dir));
+        install(Path::new(&dir), false);
         panic!("the window thread fell over");
     }
 }
