@@ -5506,6 +5506,19 @@ fn vnc_key_status(
     known_hosts::check(path, host, port, &key)
 }
 
+/// How a session tab reconnects. Every attempt gets as long as the first
+/// connection: over a slow link or a tunnel the handshake takes more than
+/// the library's 2 s default, and the attempts would expire one by one.
+fn reconnect_policy() -> ReconnectPolicy {
+    ReconnectPolicy {
+        first_delay: RETRY_DELAY,
+        max_delay: RETRY_DELAY,
+        max_failures: RETRY_MAX,
+        attempt_timeout: CONNECT_TIMEOUT,
+        ..ReconnectPolicy::default()
+    }
+}
+
 /// The CA file of the connection, read at every opening so a renewed CA is
 /// picked up without editing the connection.
 fn read_ca(path: Option<&Path>) -> Result<Option<Vec<u8>>, failure::Failed> {
@@ -5577,13 +5590,7 @@ pub(crate) async fn open_vnc(
         let on_event = move |event| on_event(event);
         let connecting = async move {
             if options.reconnect {
-                let policy = ReconnectPolicy {
-                    first_delay: RETRY_DELAY,
-                    max_delay: RETRY_DELAY,
-                    max_failures: RETRY_MAX,
-                    ..ReconnectPolicy::default()
-                };
-                trinect_rfb::connect_with_reconnect(dial, config, policy, on_event).await
+                trinect_rfb::connect_with_reconnect(dial, config, reconnect_policy(), on_event).await
             } else {
                 let stream = dial().await.map_err(trinect_rfb::Error::from)?;
                 trinect_rfb::connect(stream, config, on_event).await
@@ -5639,6 +5646,11 @@ mod tests {
             }),
             on_changed: Box::new(move |key| *changed.lock().unwrap() = Some(key)),
         }
+    }
+
+    #[test]
+    fn a_reconnect_attempt_gets_as_long_as_the_first_connection() {
+        assert_eq!(reconnect_policy().attempt_timeout, CONNECT_TIMEOUT);
     }
 
     #[test]

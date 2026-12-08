@@ -114,6 +114,18 @@ async fn server_handshake(
     kind: u8,
     subtype: u8,
 ) -> (Vec<u8>, Direction, Direction) {
+    let (credentials, to_client, from_client, _) =
+        server_handshake_keyed(server, offered, kind, subtype).await;
+    (credentials, to_client, from_client)
+}
+
+/// `server_handshake`, also returning the key blob the client sent.
+async fn server_handshake_keyed(
+    server: &mut DuplexStream,
+    offered: &[u8],
+    kind: u8,
+    subtype: u8,
+) -> (Vec<u8>, Direction, Direction, Vec<u8>) {
     let wide = matches!(kind, 129 | 130);
     server.write_all(b"RFB 005.000\n").await.unwrap();
     assert_eq!(read_n(server, 12).await, b"RFB 003.008\n");
@@ -161,7 +173,7 @@ async fn server_handshake(
     assert_eq!(from_client.open(server).await, hash(wide, &[&client_blob, &server_blob]));
     server.write_all(&to_client.seal(&[subtype])).await.unwrap();
     let credentials = from_client.open(server).await;
-    (credentials, to_client, from_client)
+    (credentials, to_client, from_client, client_blob)
 }
 
 fn server_init(name: &str) -> Vec<u8> {
@@ -313,4 +325,27 @@ async fn ra2_without_a_key_check_is_not_counted_as_encrypted() {
     assert_eq!(session.security, "RA2");
     assert!(!session.encrypted, "a key nobody checked does not prove the server");
     server_task.await.unwrap();
+}
+
+/// Each handshake used to generate a 2048-bit client key, which on a slow
+/// machine took most of a reconnect attempt's time limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_key_is_generated_once() {
+    let mut blobs = Vec::new();
+    for _ in 0..2 {
+        let (client_io, mut server) = duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let (_, mut to_client, mut from_client, client_blob) =
+                server_handshake_keyed(&mut server, &[5], 5, 1).await;
+            let mut plain = 0u32.to_be_bytes().to_vec();
+            plain.extend(server_init("web"));
+            server.write_all(&to_client.seal(&plain)).await.unwrap();
+            from_client.read_plain(&mut server, 1).await;
+            client_blob
+        });
+        let session = connect(client_io, credentials(), |_| {}).await.unwrap();
+        blobs.push(server_task.await.unwrap());
+        drop(session);
+    }
+    assert_eq!(blobs[0], blobs[1]);
 }

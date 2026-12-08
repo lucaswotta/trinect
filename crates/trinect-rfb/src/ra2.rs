@@ -10,6 +10,8 @@
 //! session in such frames; the "ne" types (6, 130) return to plain RFB after
 //! the credentials.
 
+use std::sync::OnceLock;
+
 use aes::{Aes128, Aes256};
 use eax::aead::{AeadInOut, KeyInit};
 use eax::{Eax, Nonce};
@@ -69,11 +71,7 @@ pub(crate) async fn negotiate(
             return Err(Error::UntrustedServerKey(offered));
         }
     }
-    // Pure Rust key generation takes long enough to stall the runtime.
-    let client_key = tokio::task::spawn_blocking(|| PrivateKey::new(&mut rand::rng(), CLIENT_KEY_BITS))
-        .await
-        .map_err(|error| Error::Protocol(format!("RSA key generation: {error}")))?
-        .map_err(|error| Error::Protocol(format!("RSA key generation: {error}")))?;
+    let client_key = client_key().await?;
     let client_key_blob = public_key_blob(client_key.as_ref());
     stream.write_all(&client_key_blob).await?;
 
@@ -144,6 +142,24 @@ pub(crate) async fn negotiate(
         return Ok(stream);
     }
     Ok(encrypted_transport(stream, outgoing, incoming))
+}
+
+/// The client's RSA key, generated once per process. Generating 2048 bits
+/// takes from a few hundred milliseconds to seconds, which every reconnect
+/// attempt would spend inside its time limit; the key only carries the
+/// server's random, fresh in every handshake, so reusing it is safe.
+static CLIENT_KEY: OnceLock<PrivateKey> = OnceLock::new();
+
+async fn client_key() -> Result<&'static PrivateKey, Error> {
+    if let Some(key) = CLIENT_KEY.get() {
+        return Ok(key);
+    }
+    // Pure Rust key generation takes long enough to stall the runtime.
+    let key = tokio::task::spawn_blocking(|| PrivateKey::new(&mut rand::rng(), CLIENT_KEY_BITS))
+        .await
+        .map_err(|error| Error::Protocol(format!("RSA key generation: {error}")))?
+        .map_err(|error| Error::Protocol(format!("RSA key generation: {error}")))?;
+    Ok(CLIENT_KEY.get_or_init(|| key))
 }
 
 async fn read_public_key<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(PublicKey, Vec<u8>), Error> {
