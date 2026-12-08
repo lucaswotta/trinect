@@ -160,6 +160,9 @@ pub enum Picture<'a> {
 
 /// Textures kept at once: past it the least recently drawn are dropped and
 /// read again when they scroll back. A 640x480 picture is 1.2 MB of RGBA.
+/// Textures drawn in this frame or the one before stay past it, since a
+/// large screen shows more cards than this and dropping a card on screen
+/// made the grid read its pictures again every frame.
 pub const KEPT_TEXTURES: usize = 100;
 
 enum Slot {
@@ -169,6 +172,8 @@ enum Slot {
     Ready {
         shown: Shown,
         used: u64,
+        /// The egui pass it was last drawn in.
+        pass: u64,
     },
 }
 
@@ -180,7 +185,8 @@ type Request = (String, u64, usize);
 
 /// The pictures of the grid as textures. Files are read and decoded on a
 /// thread of their own, since hundreds of them in one frame froze the
-/// window, and only the last [`KEPT_TEXTURES`] drawn stay in memory.
+/// window, and past [`KEPT_TEXTURES`] only the ones on screen stay in
+/// memory.
 pub struct Gallery {
     dir: Option<PathBuf>,
     slots: HashMap<String, Slot>,
@@ -215,8 +221,9 @@ impl Gallery {
         }
         self.uses += 1;
         match self.slots.get_mut(id) {
-            Some(Slot::Ready { shown, used }) => {
+            Some(Slot::Ready { shown, used, pass }) => {
                 *used = self.uses;
+                *pass = ctx.cumulative_pass_nr();
                 Picture::Ready(shown)
             }
             Some(Slot::Loading(_)) => Picture::Loading,
@@ -236,23 +243,28 @@ impl Gallery {
             let slot = match image {
                 Some((image, taken)) => {
                     let texture = ctx.load_texture(format!("snapshot-{id}"), image, TextureOptions::LINEAR);
-                    Slot::Ready { shown: Shown { texture, taken }, used: self.uses }
+                    Slot::Ready { shown: Shown { texture, taken }, used: self.uses, pass: ctx.cumulative_pass_nr() }
                 }
                 None => Slot::Missing,
             };
             self.slots.insert(id, slot);
         }
-        let mut ready: Vec<(u64, String)> = self
-            .slots
-            .iter()
-            .filter_map(|(id, slot)| match slot {
-                Slot::Ready { used, .. } => Some((*used, id.clone())),
-                _ => None,
-            })
-            .collect();
-        if ready.len() > self.capacity {
-            ready.sort_unstable();
-            for (_, id) in &ready[..ready.len() - self.capacity] {
+        // At the start of a frame its cards were last drawn in the frame
+        // before, so both count as on screen.
+        let on_screen = ctx.cumulative_pass_nr().saturating_sub(1);
+        let mut kept = 0;
+        let mut off_screen: Vec<(u64, String)> = Vec::new();
+        for (id, slot) in &self.slots {
+            if let Slot::Ready { used, pass, .. } = slot {
+                kept += 1;
+                if *pass < on_screen {
+                    off_screen.push((*used, id.clone()));
+                }
+            }
+        }
+        if kept > self.capacity {
+            off_screen.sort_unstable();
+            for (_, id) in off_screen.iter().take(kept - self.capacity) {
                 self.slots.remove(id);
             }
         }
@@ -345,6 +357,10 @@ mod tests {
         }
     }
 
+    fn next_frame(ctx: &egui::Context) {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+
     fn ready(gallery: &Gallery) -> Vec<&str> {
         let mut ids: Vec<&str> = gallery
             .slots
@@ -379,13 +395,41 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut gallery = Gallery::with_capacity(Some(dir.clone()), 2);
-        settle(&mut gallery, &ctx, "a");
-        settle(&mut gallery, &ctx, "b");
-        settle(&mut gallery, &ctx, "a");
-        settle(&mut gallery, &ctx, "c");
+        for id in ["a", "b", "a", "c"] {
+            settle(&mut gallery, &ctx, id);
+            next_frame(&ctx);
+        }
         gallery.get(&ctx, "a");
         assert_eq!(ready(&gallery), ["a", "c"]);
         assert_eq!(settle(&mut gallery, &ctx, "b"), Some(picture().taken), "read again when drawn again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A large screen showed more cards than the capacity, and dropping the
+    /// ones on screen made the grid read them again every frame.
+    #[test]
+    fn gallery_keeps_every_texture_on_screen() {
+        let dir = temp_dir("on-screen");
+        let ids = ["a", "b", "c"];
+        for id in ids {
+            save(&dir, id, &picture()).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::with_capacity(Some(dir.clone()), 2);
+        for id in ids {
+            settle(&mut gallery, &ctx, id);
+        }
+        for _ in 0..3 {
+            next_frame(&ctx);
+            for id in ids {
+                assert!(matches!(gallery.get(&ctx, id), Picture::Ready(_)), "{id} was read again");
+            }
+        }
+        assert_eq!(ready(&gallery), ids);
+        next_frame(&ctx);
+        next_frame(&ctx);
+        gallery.get(&ctx, "c");
+        assert_eq!(ready(&gallery), ["b", "c"], "off screen, the capacity holds again");
         fs::remove_dir_all(dir).unwrap();
     }
 
