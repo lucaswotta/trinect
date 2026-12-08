@@ -7,6 +7,7 @@
 //! nothing keeps talking to the servers once it is gone.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use eframe::egui::{self, ColorImage, Rect, Sense, TextureHandle, TextureOptions,
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use trinect_rfb::{Changes, Event, Session};
+use trinect_rfb::{Changes, Event, Framebuffer, Session};
 use trinect_ssh::{HostKeyPrompt, Link};
 
 use crate::catalog::Connection;
@@ -23,6 +24,7 @@ use crate::failure::{Failed, Reason};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::Preferences;
+use crate::snapshot::{self, Snapshot};
 use crate::style;
 use crate::target::{Jump, Secrets, Target};
 use crate::theme;
@@ -176,6 +178,47 @@ struct TileState {
     failed: Option<Failed>,
     /// The automatic try after `failed`: when it starts and its number.
     next_try: Option<(Instant, usize)>,
+    /// The screens of the latest session and of the last one the server
+    /// drew on, oldest first. They outlive a lost session, so the catalog
+    /// card still gets the last picture when the wall closes on a screen
+    /// that failed or is trying again.
+    screens: Vec<LastScreen>,
+}
+
+impl TileState {
+    fn keep_screen(&mut self, screen: LastScreen) {
+        self.screens.retain(LastScreen::painted);
+        let older = self.screens.len().saturating_sub(1);
+        self.screens.drain(..older);
+        self.screens.push(screen);
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        self.screens.iter().rev().find_map(LastScreen::snapshot)
+    }
+}
+
+#[derive(Clone)]
+struct LastScreen {
+    framebuffer: Arc<Mutex<Framebuffer>>,
+    painted: Arc<AtomicBool>,
+}
+
+impl LastScreen {
+    fn painted(&self) -> bool {
+        self.painted.load(Ordering::Relaxed)
+    }
+
+    /// The picture for the catalog card; `None` until the server drew.
+    fn snapshot(&self) -> Option<Snapshot> {
+        if !self.painted() {
+            return None;
+        }
+        let fb = self.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
+        (width > 0 && height > 0)
+            .then(|| Snapshot::from_framebuffer(fb.rgba(), width, height, snapshot::now()))
+    }
 }
 
 struct Tile {
@@ -193,6 +236,11 @@ impl Drop for Tile {
 }
 
 impl Tile {
+    fn snapshot(&self) -> Option<(String, Snapshot)> {
+        let snapshot = self.state.lock().expect("tile lock poisoned").snapshot()?;
+        Some((self.connection.id.clone(), snapshot))
+    }
+
     fn cell_state(&self) -> CellState {
         let state = self.state.lock().expect("tile lock poisoned");
         match (&state.failed, &state.session) {
@@ -217,11 +265,13 @@ pub struct WallView {
     rate: WallRate,
     tiles: Vec<Tile>,
     focus: Option<String>,
+    /// Last pictures of the screens taken off, for the catalog cards.
+    kept: Vec<(String, Snapshot)>,
 }
 
 impl WallView {
     pub fn new(runtime: Handle, prompt: HostKeyPrompt, rate: WallRate) -> Self {
-        Self { runtime, prompt, rate, tiles: Vec::new(), focus: None }
+        Self { runtime, prompt, rate, tiles: Vec::new(), focus: None, kept: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -301,17 +351,35 @@ impl WallView {
         self.tiles.push(Tile { connection, jump: None, state, task, texture: None });
     }
 
-    /// Takes one screen off and closes its connection.
+    /// Takes one screen off and closes its connection, keeping its last
+    /// picture for [`Self::take_pictures`].
     pub fn remove(&mut self, id: &str) {
+        let picture = self.tiles.iter().filter(|tile| tile.connection.id == id).find_map(Tile::snapshot);
+        self.kept.extend(picture);
         self.tiles.retain(|tile| tile.connection.id != id);
         if self.focus.as_deref() == Some(id) {
             self.focus = None;
         }
     }
 
+    /// The last pictures of the screens taken off since the previous call.
+    pub fn take_pictures(&mut self) -> Vec<(String, Snapshot)> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// Closes every screen and returns the last picture of each one that
+    /// showed something; one that never did keeps the card's old picture.
+    pub fn close(mut self) -> Vec<(String, Snapshot)> {
+        let mut pictures = self.take_pictures();
+        pictures.extend(self.tiles.iter().filter_map(Tile::snapshot));
+        pictures
+    }
+
     fn reconnect(&mut self, ctx: &egui::Context, prefs: &Preferences, index: usize) {
-        let state = Arc::new(Mutex::new(TileState::default()));
         let tile = &self.tiles[index];
+        // Carried over so a try that never draws still leaves the old picture.
+        let screens = tile.state.lock().expect("tile lock poisoned").screens.clone();
+        let state = Arc::new(Mutex::new(TileState { screens, ..TileState::default() }));
         let task = self.spawn(ctx, &tile.connection, tile.jump.clone(), prefs, &state);
         let tile = &mut self.tiles[index];
         tile.state = state;
@@ -849,8 +917,13 @@ async fn open_tile(
     let repaint_delay = options.update_interval.unwrap_or_default().min(MAX_REPAINT_DELAY);
     let events_ctx = ctx.clone();
     let (lost_tx, lost_rx) = mpsc::unbounded_channel();
+    let painted = Arc::new(AtomicBool::new(false));
+    let drawn = painted.clone();
     let on_event = move |event| match event {
-        Event::FramebufferUpdated => events_ctx.request_repaint_after(repaint_delay),
+        Event::FramebufferUpdated => {
+            drawn.store(true, Ordering::Relaxed);
+            events_ctx.request_repaint_after(repaint_delay)
+        }
         Event::Disconnected(error) => {
             let failed = match error {
                 Some(error) => Failed::new(Reason::of_vnc(&error), crate::failure::vnc_error(&error)),
@@ -880,6 +953,7 @@ async fn open_tile(
     })?;
     if let Some(state) = state.upgrade() {
         let mut state = state.lock().expect("tile lock poisoned");
+        state.keep_screen(LastScreen { framebuffer: session.framebuffer.clone(), painted });
         state.session = Some(session);
         state.failed = None;
     }
@@ -1280,6 +1354,59 @@ mod tests {
         assert_eq!(wall.len(), 2);
         drop(wall);
         assert!(peers.iter_mut().all(closed));
+    }
+
+    /// A screen the size of `width` by 1, drawn by the server or not.
+    fn screen(width: u16, painted: bool) -> LastScreen {
+        LastScreen {
+            framebuffer: Arc::new(Mutex::new(Framebuffer::new(width, 1))),
+            painted: Arc::new(AtomicBool::new(painted)),
+        }
+    }
+
+    fn give(wall: &WallView, id: &str, screen: LastScreen) {
+        let tile = wall.tiles.iter().find(|tile| tile.connection.id == id).unwrap();
+        tile.state.lock().unwrap().keep_screen(screen);
+    }
+
+    fn widths(pictures: &[(String, Snapshot)]) -> Vec<(&str, usize)> {
+        pictures.iter().map(|(id, picture)| (id.as_str(), picture.width)).collect()
+    }
+
+    #[test]
+    fn closing_the_wall_keeps_the_picture_of_every_screen_that_showed_something() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut wall = WallView::new(runtime.handle().clone(), no_prompt(), WallRate::One);
+        for id in ["drawn", "blank", "never", "lost", "off"] {
+            wall.add_task(vnc_connection(id), std::future::pending());
+        }
+        give(&wall, "drawn", screen(4, true));
+        // Connected but the server never drew: the card keeps its picture.
+        give(&wall, "blank", screen(4, false));
+        // Drew, then a new try that has not drawn yet: the old screen counts.
+        give(&wall, "lost", screen(6, true));
+        give(&wall, "lost", screen(8, false));
+        give(&wall, "off", screen(2, true));
+
+        wall.remove("off");
+        assert_eq!(widths(&wall.take_pictures()), [("off", 2)]);
+        assert!(wall.take_pictures().is_empty());
+
+        let pictures = wall.close();
+        assert_eq!(widths(&pictures), [("drawn", 4), ("lost", 6)]);
+    }
+
+    #[test]
+    fn a_new_try_that_draws_replaces_the_old_picture_and_only_two_are_held() {
+        let mut state = TileState::default();
+        state.keep_screen(screen(6, true));
+        state.keep_screen(screen(8, false));
+        state.keep_screen(screen(10, false));
+        // The unpainted try in between is dropped; the painted one stays.
+        assert_eq!(state.screens.len(), 2);
+        assert_eq!(state.snapshot().unwrap().width, 6);
+        state.screens.last().unwrap().painted.store(true, Ordering::Relaxed);
+        assert_eq!(state.snapshot().unwrap().width, 10);
     }
 
     const SHORT: [Duration; 3] =
