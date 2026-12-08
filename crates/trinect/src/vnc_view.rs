@@ -180,6 +180,9 @@ impl VncView {
             }
         }
         match (fb.take_changes(), &mut self.texture) {
+            // wgpu panics on a texture with a zero side, which a server can
+            // ask for with an empty ServerInit or DesktopSize.
+            (Changes::Full, _) | (_, None) if size[0] == 0 || size[1] == 0 => self.texture = None,
             (Changes::Full, _) | (_, None) => {
                 self.desktop = Vec2::new(size[0] as f32, size[1] as f32);
                 // egui checks the GPU's texture limit (8192 px with wgpu)
@@ -851,10 +854,9 @@ mod tests {
         assert_eq!(to_remote(Pos2::new(99.0, 50.0), rect, area), None);
     }
 
-    /// wgpu panics on a texture past its 8192 px limit, which a 10240 px
-    /// wide desktop of five monitors used to reach.
-    #[test]
-    fn desktop_wider_than_the_texture_limit_is_downsampled() {
+    /// The sizes of the textures a view loads for a desktop of `width` x
+    /// `height`, and the aspect it reports.
+    fn textures_for_desktop(width: u16, height: u16) -> (Vec<[usize; 2]>, Option<f32>) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (client_io, mut server) = duplex(1 << 16);
         runtime.spawn(async move {
@@ -864,7 +866,7 @@ mod tests {
             server.read_u8().await.unwrap();
             server.write_all(&0u32.to_be_bytes()).await.unwrap();
             server.read_u8().await.unwrap();
-            let mut init = [10240u16.to_be_bytes(), 1080u16.to_be_bytes()].concat();
+            let mut init = [width.to_be_bytes(), height.to_be_bytes()].concat();
             init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
             server.write_all(&init).await.unwrap();
             let _ = server.read_to_end(&mut Vec::new()).await;
@@ -890,10 +892,26 @@ mod tests {
             .values()
             .flat_map(|deltas| deltas.iter().map(|delta| delta.image.size()))
             .collect();
+        output.textures_delta.clear();
+        (sizes, view.aspect())
+    }
+
+    /// wgpu panics on a texture past its 8192 px limit, which a 10240 px
+    /// wide desktop of five monitors used to reach.
+    #[test]
+    fn desktop_wider_than_the_texture_limit_is_downsampled() {
+        let (sizes, aspect) = textures_for_desktop(10240, 1080);
         assert!(sizes.contains(&[5120, 540]), "{sizes:?}");
         assert!(sizes.iter().all(|size| size[0] <= 8192 && size[1] <= 8192), "{sizes:?}");
-        assert_eq!(view.aspect(), Some(1080.0 / 10240.0));
-        output.textures_delta.clear();
+        assert_eq!(aspect, Some(1080.0 / 10240.0));
+    }
+
+    /// wgpu panics on a texture with a zero side.
+    #[test]
+    fn empty_desktop_loads_no_texture() {
+        let (sizes, aspect) = textures_for_desktop(0, 1080);
+        assert!(sizes.iter().all(|size| size[0] > 0 && size[1] > 0), "{sizes:?}");
+        assert_eq!(aspect, None);
     }
 
     #[test]
