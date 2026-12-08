@@ -2,7 +2,7 @@
 //! columns, preview with a box per entry and a summary with Undo. The
 //! catalog is written by `main.rs`, as one undo step.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
@@ -287,9 +287,8 @@ impl ImportWizard {
                             .or_else(|| Some(dirs.home_dir().to_path_buf()))
                     })
                     .unwrap_or_default();
-                let path = dir.join("modelo-trinect.csv");
-                self.error = match catalog::write_atomically(&path, import::CSV_TEMPLATE) {
-                    Ok(()) => Some(t!("import-template-saved", path = home_short(&path))),
+                self.error = match save_template(&dir) {
+                    Ok(path) => Some(t!("import-template-saved", path = home_short(&path))),
                     Err(error) => Some(error),
                 };
             }
@@ -1119,9 +1118,30 @@ fn service_box(ui: &mut egui::Ui, name: &str, on: &mut bool, width: f32) {
         });
 }
 
+/// Writes the CSV template in `dir` under a free name: a template saved
+/// before may already hold the sheet someone filled in.
+fn save_template(dir: &Path) -> Result<PathBuf, String> {
+    let path = catalog::free_path(dir, "modelo-trinect.csv");
+    catalog::write_atomically(&path, import::CSV_TEMPLATE)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_template_does_not_overwrite_the_first() {
+        let dir = std::env::temp_dir().join(format!("trinect-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save_template(&dir).unwrap();
+        std::fs::write(&first, "Nome;Host\nPDV 1;192.0.2.1\n").unwrap();
+        let second = save_template(&dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "Nome;Host\nPDV 1;192.0.2.1\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), import::CSV_TEMPLATE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn preview_tracks_match_the_mockup_row() {
