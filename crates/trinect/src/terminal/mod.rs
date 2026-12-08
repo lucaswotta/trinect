@@ -4,6 +4,7 @@
 pub mod keys;
 pub mod links;
 pub mod log;
+mod mouse;
 pub mod osc7;
 pub mod palette;
 pub mod vars;

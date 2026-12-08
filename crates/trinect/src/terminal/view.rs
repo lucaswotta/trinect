@@ -17,7 +17,7 @@ use eframe::egui::{
 };
 
 use super::links::{self, Target};
-use super::{GridSize, Proxy, Shared, keys, lock, palette};
+use super::{GridSize, Proxy, Shared, keys, lock, mouse, palette};
 use crate::bar;
 use crate::fonts::TERMINAL_FAMILY;
 use crate::i18n::t;
@@ -94,6 +94,12 @@ pub struct TabView {
     /// Ctrl+Shift+V asked for the clipboard; the next paste event carries it.
     paste_pending: bool,
     wheel: f32,
+    /// The button pressed over the screen and reported to the program,
+    /// whose release goes to it wherever the pointer is.
+    mouse_held: Option<mouse::Button>,
+    /// The cell of the last reported position, so a motion inside one cell
+    /// is not sent again.
+    mouse_cell: Option<(usize, usize)>,
     host_menu: Option<(Target, Pos2)>,
     /// "Gravar log" in the menu, for the column, which owns the log.
     log_requested: bool,
@@ -152,7 +158,7 @@ impl TabView {
         }
 
         let mut action = None;
-        self.mouse(ui, &response, rect, font, &mut term, send);
+        let reporting = self.mouse(ui, &response, rect, font, &mut term, send);
         if focused {
             self.keyboard(ui, &response, &mut term, release_key, send);
         }
@@ -180,8 +186,72 @@ impl TabView {
         drop(term);
 
         self.host_menu_ui(ui, &mut action);
-        self.context_menu(&response, shared, send);
+        if !reporting {
+            self.context_menu(&response, shared, send);
+        }
         action
+    }
+
+    /// Sends the program the presses, releases and motions it asked for;
+    /// the wheel goes with the scrolling in `mouse`.
+    fn report_mouse(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        font: &TermFont,
+        mode: TermMode,
+        send: &dyn Fn(Vec<u8>),
+    ) {
+        let events = ui.input(|input| input.events.clone());
+        let cell = |pos: Pos2| screen_cell(rect, font, pos);
+        for event in events {
+            match event {
+                egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                    let button = match button {
+                        egui::PointerButton::Primary => mouse::Button::Left,
+                        egui::PointerButton::Middle => mouse::Button::Middle,
+                        egui::PointerButton::Secondary => mouse::Button::Right,
+                        _ => continue,
+                    };
+                    let kind = if pressed {
+                        // Not through a menu or dialog over the screen.
+                        if !response.hovered() || !rect.contains(pos) {
+                            continue;
+                        }
+                        self.mouse_held = Some(button);
+                        mouse::Kind::Press
+                    } else if self.mouse_held == Some(button) {
+                        self.mouse_held = None;
+                        mouse::Kind::Release
+                    } else {
+                        continue;
+                    };
+                    let (column, line) = cell(pos);
+                    self.mouse_cell = Some((column, line));
+                    if let Some(bytes) = mouse::report(button, kind, column, line, mods(modifiers), mode) {
+                        send(bytes);
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let held = self.mouse_held.is_some();
+                    let inside = held || (response.hovered() && rect.contains(pos));
+                    let at = cell(pos);
+                    if !inside || !mouse::reports_motion(mode, held) || self.mouse_cell == Some(at) {
+                        continue;
+                    }
+                    self.mouse_cell = Some(at);
+                    let button = self.mouse_held.unwrap_or(mouse::Button::None);
+                    let modifiers = ui.input(|input| input.modifiers);
+                    if let Some(bytes) =
+                        mouse::report(button, mouse::Kind::Motion, at.0, at.1, mods(modifiers), mode)
+                    {
+                        send(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `termMenu` of the mockup, on the right button.
@@ -235,6 +305,8 @@ impl TabView {
         std::mem::take(&mut self.log_requested)
     }
 
+    /// Selection, links and scrolling with the mouse, or reports of it to
+    /// the program that asked; whether it went to the program.
     fn mouse(
         &mut self,
         ui: &egui::Ui,
@@ -243,10 +315,18 @@ impl TabView {
         font: &TermFont,
         term: &mut Term<Proxy>,
         send: &dyn Fn(Vec<u8>),
-    ) {
+    ) -> bool {
+        // Shift keeps selection, the menu and the scrollback local, as in
+        // xterm.
+        let reporting = mouse::wanted(*term.mode()) && !ui.input(|input| input.modifiers.shift);
+        if reporting {
+            self.report_mouse(ui, response, rect, font, *term.mode(), send);
+        } else {
+            self.mouse_held = None;
+        }
         let (pointer, ctrl) =
             (ui.input(|input| input.pointer.interact_pos()), ui.input(|input| input.modifiers.ctrl));
-        let cell = pointer.and_then(|pos| cell_at(term, rect, font, pos));
+        let cell = pointer.and_then(|pos| cell_at(term, rect, font, pos)).filter(|_| !reporting);
         if let Some((point, side)) = cell {
             if response.drag_started_by(egui::PointerButton::Primary) && !ctrl {
                 // The drag is noticed some pixels away from where the button
@@ -283,7 +363,7 @@ impl TabView {
 
         if !response.hovered() {
             self.wheel = 0.0;
-            return;
+            return reporting;
         }
         let lines: f32 = ui.input(|input| {
             input
@@ -304,11 +384,19 @@ impl TabView {
         self.wheel += lines;
         let whole = self.wheel.trunc() as i32;
         if whole == 0 {
-            return;
+            return reporting;
         }
         self.wheel -= whole as f32;
         let mode = *term.mode();
-        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+        if reporting {
+            // One report per line, as the arrows below send one per line.
+            let button = if whole > 0 { mouse::Button::WheelUp } else { mouse::Button::WheelDown };
+            let (column, line) = pointer.map_or((0, 0), |pos| screen_cell(rect, font, pos));
+            let modifiers = mods(ui.input(|input| input.modifiers));
+            if let Some(bytes) = mouse::report(button, mouse::Kind::Press, column, line, modifiers, mode) {
+                send(bytes.repeat(whole.unsigned_abs() as usize));
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             // Full-screen programs without mouse support, such as less,
             // scroll with arrow keys.
             let key = if whole > 0 { Key::ArrowUp } else { Key::ArrowDown };
@@ -318,6 +406,7 @@ impl TabView {
         } else {
             term.scroll_display(Scroll::Delta(whole));
         }
+        reporting
     }
 
     fn keyboard(
@@ -522,6 +611,20 @@ fn cell_at(term: &Term<Proxy>, rect: Rect, font: &TermFont, pos: Pos2) -> Option
     let line = row.min(term.screen_lines() as i32 - 1) - term.grid().display_offset() as i32;
     let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
     Some((Point::new(Line(line), Column(column)), side))
+}
+
+/// The 0-based column and line of the screen under `pos`, held to its
+/// edges for a drag that leaves it.
+fn screen_cell(rect: Rect, font: &TermFont, pos: Pos2) -> (usize, usize) {
+    let columns = (rect.width() / font.cell.x).round().max(1.0) as usize;
+    let lines = (rect.height() / font.cell.y).round().max(1.0) as usize;
+    let column = ((pos.x - rect.left()) / font.cell.x).max(0.0) as usize;
+    let line = ((pos.y - rect.top()) / font.cell.y).max(0.0) as usize;
+    (column.min(columns - 1), line.min(lines - 1))
+}
+
+fn mods(modifiers: Modifiers) -> mouse::Mods {
+    mouse::Mods { ctrl: modifiers.ctrl, alt: modifiers.alt }
 }
 
 /// The link or host under `point`, with the cells it covers.
@@ -896,6 +999,34 @@ mod tests {
         // Hidden text stays invisible.
         cell.flags = Flags::HIDDEN;
         assert_eq!(cell_colors(&theme, &colors, &cell, Mark::None), (green, green));
+    }
+
+    #[test]
+    fn mouse_reports_name_the_cell_and_stay_on_the_screen() {
+        let font = TermFont { id: FontId::monospace(10.0), cell: Vec2::new(8.0, 16.0) };
+        let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(80.0, 48.0));
+        assert_eq!(screen_cell(rect, &font, Pos2::new(100.0, 50.0)), (0, 0));
+        assert_eq!(screen_cell(rect, &font, Pos2::new(125.0, 83.0)), (3, 2));
+        // A drag that leaves the screen reports its edges.
+        assert_eq!(screen_cell(rect, &font, Pos2::new(20.0, 10.0)), (0, 0));
+        assert_eq!(screen_cell(rect, &font, Pos2::new(400.0, 400.0)), (9, 2));
+    }
+
+    #[test]
+    fn mouse_mode_turns_off_local_selection_and_the_screen_scroll() {
+        // htop asks for 1000 and 1006; less asks for neither.
+        let htop = screen(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert!(mouse::wanted(*htop.mode()));
+        assert!(!mouse::wanted(*screen(b"\x1b[?1049h").mode()));
+        let report = mouse::report(
+            mouse::Button::WheelUp,
+            mouse::Kind::Press,
+            0,
+            0,
+            mods(Modifiers::NONE),
+            *htop.mode(),
+        );
+        assert_eq!(report.as_deref(), Some(b"\x1b[<64;1;1M".as_slice()));
     }
 
     #[test]
