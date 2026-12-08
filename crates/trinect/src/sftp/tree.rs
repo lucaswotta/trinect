@@ -48,19 +48,69 @@ impl Sort {
     }
 
     /// The text of `entry` in this column.
-    pub fn text(self, entry: &Entry) -> String {
+    pub fn text(self, entry: &Entry, owners: &Owners) -> String {
         match self {
             Sort::Name => entry.name.clone(),
             Sort::Size if entry.kind == EntryKind::Dir => String::new(),
             Sort::Size => super::human_size(entry.size),
             Sort::Modified => super::date(entry.modified),
             Sort::Permissions => entry.mode.map(super::mode_string).unwrap_or_default(),
-            Sort::Owner => match (entry.uid, entry.gid) {
-                (Some(uid), Some(gid)) => format!("{uid}:{gid}"),
-                _ => String::new(),
-            },
+            Sort::Owner => owners.label(entry).unwrap_or_default(),
         }
     }
+}
+
+/// The user and group names of the server, from its `/etc/passwd` and
+/// `/etc/group`: SFTP version 3 only carries the numbers. Users of a
+/// directory service are not in those files and keep their numbers.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Owners {
+    users: HashMap<u32, String>,
+    groups: HashMap<u32, String>,
+}
+
+impl Owners {
+    /// Both files have the name first and the number third, split by `:`.
+    pub fn parse(passwd: &str, group: &str) -> Self {
+        let names = |file: &str| {
+            file.lines()
+                .filter_map(|line| {
+                    let mut fields = line.split(':');
+                    let name = fields.next().filter(|name| !name.is_empty() && !name.starts_with('#'))?;
+                    let id = fields.nth(1)?.parse().ok()?;
+                    Some((id, name.to_string()))
+                })
+                .collect()
+        };
+        Self { users: names(passwd), groups: names(group) }
+    }
+
+    pub fn user(&self, uid: u32) -> String {
+        self.users.get(&uid).cloned().unwrap_or_else(|| uid.to_string())
+    }
+
+    pub fn group(&self, gid: u32) -> String {
+        self.groups.get(&gid).cloned().unwrap_or_else(|| gid.to_string())
+    }
+
+    /// `root:root`, or the numbers the server has no name for.
+    pub fn label(&self, entry: &Entry) -> Option<String> {
+        Some(format!("{}:{}", self.user(entry.uid?), self.group(entry.gid?)))
+    }
+
+    /// The number of a user typed as a name or a number.
+    pub fn uid(&self, typed: &str) -> Option<u32> {
+        id_of(&self.users, typed)
+    }
+
+    pub fn gid(&self, typed: &str) -> Option<u32> {
+        id_of(&self.groups, typed)
+    }
+}
+
+fn id_of(names: &HashMap<u32, String>, typed: &str) -> Option<u32> {
+    let typed = typed.trim();
+    typed.parse().ok().or_else(|| names.iter().find(|(_, name)| *name == typed).map(|(id, _)| *id))
 }
 
 /// Names as a person orders them: without case, and a run of digits by its
@@ -491,6 +541,44 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_keeps_matching_names_of_the_open_folder() {
+        assert_eq!(paths(&filtered(Some(("/", "B.L")))), ["/b.log"]);
+        assert_eq!(paths(&filtered(Some(("/", "*.log")))), ["/b.log"]);
+        // Inside another folder the filter does not apply.
+        assert_eq!(paths(&filtered(Some(("/logs", "app-1*")))), ["/logs", "/logs/app-10.log", "/vazia", "-", "/a.txt", "/b.log"]);
+        assert_eq!(paths(&filtered(Some(("/", "nada")))), ["-"]);
+    }
+
+    #[test]
+    fn owners_show_by_name_and_are_typed_by_name() {
+        let owners = Owners::parse(
+            "root:x:0:0:root:/root:/bin/bash\n# comentário\nops:x:1000:1000::/home/ops:/bin/bash\nruim\n",
+            "root:x:0:\nadm:x:4:ops\n",
+        );
+        let mut file = entry("/a", EntryKind::File, 1);
+        (file.uid, file.gid) = (Some(0), Some(4));
+        assert_eq!(owners.label(&file).as_deref(), Some("root:adm"));
+        (file.uid, file.gid) = (Some(1000), Some(1000));
+        // A group the file does not name keeps its number.
+        assert_eq!(Sort::Owner.text(&file, &owners), "ops:1000");
+        assert_eq!((owners.uid("ops"), owners.uid(" 33 "), owners.uid("ninguem")), (Some(1000), Some(33), None));
+        assert_eq!(owners.gid("adm"), Some(4));
+        // Without the files, the numbers.
+        assert_eq!(Sort::Owner.text(&file, &Owners::default()), "1000:1000");
+    }
+
+    #[test]
+    fn wildcards_cover_the_whole_name() {
+        assert!(name_matches("syslog.2.gz", "*.gz"));
+        assert!(name_matches("syslog.2.gz", "sys*.?.gz"));
+        assert!(name_matches("a.gz", "*"));
+        assert!(!name_matches("syslog.gz.bak", "*.gz"));
+        assert!(!name_matches("syslog.2.gz", "sys?.gz"));
+        assert!(name_matches("App.LOG", "app"));
+        assert!(name_matches("abcbc", "*bc"));
+    }
+
+    #[test]
     fn the_arrows_skip_notes_and_stop_at_the_ends() {
         let rows = sample();
         assert_eq!(step(&rows, None, 1), Some(0));
@@ -535,26 +623,6 @@ mod tests {
         selection.all(&rows);
         let names: Vec<String> = selection.entries(&rows).into_iter().map(|entry| entry.path).collect();
         assert_eq!(names, ["/logs", "/vazia", "/a.txt", "/b.log"]);
-    }
-
-    #[test]
-    fn the_filter_keeps_matching_names_of_the_open_folder() {
-        assert_eq!(paths(&filtered(Some(("/", "B.L")))), ["/b.log"]);
-        assert_eq!(paths(&filtered(Some(("/", "*.log")))), ["/b.log"]);
-        // Inside another folder the filter does not apply.
-        assert_eq!(paths(&filtered(Some(("/logs", "app-1*")))), ["/logs", "/logs/app-10.log", "/vazia", "-", "/a.txt", "/b.log"]);
-        assert_eq!(paths(&filtered(Some(("/", "nada")))), ["-"]);
-    }
-
-    #[test]
-    fn wildcards_cover_the_whole_name() {
-        assert!(name_matches("syslog.2.gz", "*.gz"));
-        assert!(name_matches("syslog.2.gz", "sys*.?.gz"));
-        assert!(name_matches("a.gz", "*"));
-        assert!(!name_matches("syslog.gz.bak", "*.gz"));
-        assert!(!name_matches("syslog.2.gz", "sys?.gz"));
-        assert!(name_matches("App.LOG", "app"));
-        assert!(name_matches("abcbc", "*bc"));
     }
 
     #[test]

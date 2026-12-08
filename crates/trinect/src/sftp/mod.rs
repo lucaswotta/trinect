@@ -18,7 +18,7 @@ use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
-use tree::{COLUMNS, Listing, Note, Row, Selection, Sort, chain};
+use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, Sort, chain};
 
 use crate::components;
 use crate::i18n::t;
@@ -62,6 +62,7 @@ pub fn shell_quote(path: &str) -> String {
 
 enum Reply {
     Home(String),
+    Owners(Owners),
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -204,6 +205,7 @@ pub struct SftpColumn {
     path_input: String,
     /// Keeps the items of the open folder whose names match.
     filter: String,
+    owners: Owners,
     sort: (Sort, bool),
     /// Size, modified, permissions and owner shown.
     columns: [bool; 4],
@@ -268,6 +270,7 @@ impl SftpColumn {
             path: None,
             path_input: String::new(),
             filter: String::new(),
+            owners: Owners::default(),
             sort: (Sort::Name, true),
             columns: [true, false, false, false],
             dirs: HashMap::new(),
@@ -299,6 +302,16 @@ impl SftpColumn {
 
     fn open_home(&self) {
         self.task(Reply::Failed, |sftp| async move { Ok(Reply::Home(sftp.canonicalize(".").await?)) });
+        // A server that does not let them be read keeps the numbers.
+        self.task(
+            |_| Reply::Owners(Owners::default()),
+            |sftp| async move {
+                let passwd = sftp.read_file("/etc/passwd").await.unwrap_or_default();
+                let group = sftp.read_file("/etc/group").await.unwrap_or_default();
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                Ok(Reply::Owners(Owners::parse(&text(&passwd), &text(&group))))
+            },
+        );
     }
 
     /// Runs `work` on the session's SFTP channel in the background. A stale
@@ -526,6 +539,7 @@ impl SftpColumn {
     fn reply(&mut self, reply: Reply) {
         self.rows = None;
         match reply {
+            Reply::Owners(owners) => self.owners = owners,
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
@@ -1394,7 +1408,7 @@ impl SftpColumn {
         x = kind.right() + 6.0;
         let mut right = rect.right() - style::SPACE_2;
         for &sort in shown.iter().rev() {
-            let text = sort.text(entry);
+            let text = sort.text(entry, &self.owners);
             painter.text(
                 egui::pos2(right, y),
                 egui::Align2::RIGHT_CENTER,
@@ -1417,10 +1431,7 @@ impl SftpColumn {
             "{}\n{} {}",
             entry.path,
             entry.mode.map(mode_string).unwrap_or_default(),
-            match (entry.uid, entry.gid) {
-                (Some(uid), Some(gid)) => t!("sftp-owner-ids", uid = uid, gid = gid),
-                _ => String::new(),
-            }
+            self.owners.label(entry).unwrap_or_default()
         ));
         let modifiers = ui.input(|input| input.modifiers);
         if response.clicked() || response.secondary_clicked() || response.drag_started() {
@@ -1523,8 +1534,8 @@ impl SftpColumn {
         }
         if menu::item(ui, &t!("sftp-menu-permissions"), menu::Item::new(Icon::Key)).clicked() {
             let mode = entry.mode.unwrap_or(0);
-            let uid = entry.uid.map(|uid| uid.to_string()).unwrap_or_default();
-            let gid = entry.gid.map(|gid| gid.to_string()).unwrap_or_default();
+            let uid = entry.uid.map(|uid| self.owners.user(uid)).unwrap_or_default();
+            let gid = entry.gid.map(|gid| self.owners.group(gid)).unwrap_or_default();
             actions.push(Action::Dialog(Dialog::Permissions {
                 path: entry.path.clone(),
                 mode,
@@ -2094,8 +2105,8 @@ impl SftpColumn {
             }
             Dialog::Permissions { path, mode, uid, gid, original, .. } => {
                 let ids = if (uid.as_str(), gid.as_str()) != (original.1.as_str(), original.2.as_str()) {
-                    match (uid.trim().parse::<u32>(), gid.trim().parse::<u32>()) {
-                        (Ok(uid), Ok(gid)) => Some((uid, gid)),
+                    match (self.owners.uid(&uid), self.owners.gid(&gid)) {
+                        (Some(uid), Some(gid)) => Some((uid, gid)),
                         _ => {
                             self.error = Some(t!("sftp-ids-not-numbers"));
                             return;
