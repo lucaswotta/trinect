@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/lucaswotta/trinect/releases/latest">Baixar</a> ·
+  <a href="https://github.com/lucaswotta/trinect/releases">Baixar</a> ·
   <a href="#recursos">Recursos</a> ·
   <a href="#instalação">Instalação</a> ·
   <a href="#uso">Uso</a> ·
