@@ -2460,9 +2460,9 @@ impl Trinect {
             Some(import_view::WizardAction::Apply) => {
                 let mut wizard = self.import.take().expect("wizard is open");
                 self.remember(ctx, Vec::new());
-                let source = wizard.source_name();
+                let from = wizard.source_from();
                 let copy_name = |name: &str| t!("import-copy-name", name = name);
-                let notes = t!("import-notes", source = source.clone());
+                let notes = t!("import-notes", from = from.clone());
                 let labels = import::Labels { copy_name: &copy_name, notes: &notes };
                 let outcome = import::apply(
                     &mut self.catalog,
@@ -2476,7 +2476,7 @@ impl Trinect {
                     "import-applied",
                     added = outcome.added,
                     updated = outcome.updated,
-                    source = source
+                    from = from
                 ));
                 wizard.applied(outcome);
                 self.import = Some(wizard);
