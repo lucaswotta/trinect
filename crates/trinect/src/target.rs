@@ -117,7 +117,8 @@ impl Secrets {
 
     /// The first vault that has each secret. The inherited SSH login comes
     /// from the group, so the group's password goes before a copy the
-    /// connection may keep; a VNC password of the connection overrides the
+    /// connection may keep, unless the login prompt saved one for this
+    /// connection alone; a VNC password of the connection overrides the
     /// group's.
     fn resolve(
         connection_id: &str,
@@ -136,10 +137,14 @@ impl Secrets {
         };
         let vnc = first(&own_first, Secret::VncPassword);
         let mut first = |vaults: &[&str], secret| first(vaults, secret).map(|(_, found)| found);
+        let own_ssh = match inherited_vaults.is_empty() {
+            true => None,
+            false => first(&[connection_id], Secret::SshOwnPassword),
+        };
         Self {
             vnc_from_group: vnc.as_ref().is_some_and(|(index, _)| *index > 0),
             vnc_password: vnc.map(|(_, found)| found),
-            ssh_password: first(&groups_first, Secret::SshPassword),
+            ssh_password: own_ssh.or_else(|| first(&groups_first, Secret::SshPassword)),
             ssh_key_passphrase: first(&[connection_id], Secret::SshKeyPassphrase),
         }
     }
@@ -263,6 +268,28 @@ mod tests {
         assert_eq!(secrets.ssh_key_passphrase, None, "the passphrase is never inherited");
         let secrets = Secrets::resolve("c1", &[], get);
         assert_eq!((secrets.vnc_password, secrets.ssh_password.as_deref()), (None, Some("copia-antiga")));
+    }
+
+    #[test]
+    fn a_password_saved_at_the_login_prompt_beats_the_group() {
+        let vault = [
+            ("c1", Secret::SshPassword, "copia-antiga"),
+            ("c1", Secret::SshOwnPassword, "digitada"),
+            ("group-filiais", Secret::SshPassword, "ssh-filiais"),
+        ];
+        let get = |id: &str, secret| {
+            vault
+                .iter()
+                .find(|(at, kind, _)| *at == id && *kind == secret)
+                .map(|(.., password)| password.to_string())
+        };
+        let groups = ["group-filiais".to_string()];
+        let secrets = Secrets::resolve("c1", &groups, get);
+        assert_eq!(secrets.ssh_password.as_deref(), Some("digitada"));
+        // A connection with its own login again uses the password of its
+        // editor.
+        let secrets = Secrets::resolve("c1", &[], get);
+        assert_eq!(secrets.ssh_password.as_deref(), Some("copia-antiga"));
     }
 
     #[test]

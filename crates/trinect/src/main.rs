@@ -1264,8 +1264,16 @@ impl Trinect {
                         && let Some(connection) = connection
                         && let Some(password) = self.session_passwords.remove(&connection)
                     {
+                        // An inherited login would read the group's password
+                        // first; the prompt promised this one is for the
+                        // connection.
+                        let inherits = self
+                            .catalog
+                            .get(&connection)
+                            .is_some_and(|saved| !saved.inherited_vaults.is_empty());
+                        let secret = if inherits { Secret::SshOwnPassword } else { Secret::SshPassword };
                         let change = Change::Set(password);
-                        self.vault_task(ctx, move || vault::apply(&connection, Secret::SshPassword, &change));
+                        self.vault_task(ctx, move || vault::apply(&connection, secret, &change));
                     }
                     // The tab keeps the form, to open the host again with
                     // a service it lacks.
