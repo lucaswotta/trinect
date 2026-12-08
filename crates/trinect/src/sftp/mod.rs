@@ -18,7 +18,7 @@ use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
-use tree::{COLUMNS, Listing, Note, Row, Selection, Sort, chain};
+use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, Sort, chain};
 
 use crate::components;
 use crate::i18n::t;
@@ -29,15 +29,44 @@ use crate::{bar, menu, style, theme};
 pub struct RemotePath(pub String);
 
 /// `path` as one shell word: unchanged when it has no special characters,
-/// single-quoted otherwise.
+/// single-quoted otherwise. A control character goes as `\xNN` inside
+/// `$'...'`: the line editor acts on a raw one, such as Ctrl+U or CR, before
+/// the shell sees any quote.
 pub fn shell_quote(path: &str) -> String {
     let plain =
         !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
-    if plain { path.to_string() } else { format!("'{}'", path.replace('\'', r"'\''")) }
+    if plain {
+        return path.to_string();
+    }
+    if !path.chars().any(char::is_control) {
+        return format!("'{}'", path.replace('\'', r"'\''"));
+    }
+    let mut quoted = String::from("$'");
+    for c in path.chars() {
+        match c {
+            '\\' | '\'' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            c if c.is_control() => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    quoted.push_str(&format!("\\x{byte:02x}"));
+                }
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 enum Reply {
     Home(String),
+    Owners(Owners),
+    /// The end of a file for "Ver".
+    Viewed(Viewer),
+    /// The folder of the terminal's shell, read from the server.
+    GoTo(String),
     Listed(String, Result<Vec<Entry>, String>),
     /// What the path typed in the field is.
     Resolved(Entry),
@@ -162,6 +191,18 @@ enum Action {
     Upload(String, Pick),
     Dialog(Dialog),
     CopyPath(String),
+    View(Entry),
+    /// "Acompanhar log": a terminal tab runs the command.
+    Follow(Entry),
+}
+
+/// A file shown read-only, as "Ver" reads it.
+pub struct Viewer {
+    path: String,
+    text: String,
+    /// The file was longer than [`VIEW_MAX_BYTES`]: only its end is shown.
+    cut: bool,
+    search: String,
 }
 
 type Cache = Arc<tokio::sync::Mutex<Option<Arc<Sftp>>>>;
@@ -178,6 +219,12 @@ pub struct SftpColumn {
     /// The folder of the path field, open in the tree.
     path: Option<String>,
     path_input: String,
+    /// Keeps the items of the open folder whose names match.
+    filter: String,
+    owners: Owners,
+    viewer: Option<Viewer>,
+    /// For the terminal column to run in a new tab.
+    terminal_command: Option<String>,
     sort: (Sort, bool),
     /// Size, modified, permissions and owner shown.
     columns: [bool; 4],
@@ -208,6 +255,8 @@ pub struct SftpColumn {
     follow_terminal: bool,
     /// The terminal directory last followed.
     followed: Option<String>,
+    /// The environment tag of the active terminal's shell.
+    shell_tag: Option<String>,
     dialog: Option<Dialog>,
     error: Option<String>,
     transfers: Transfers,
@@ -230,7 +279,7 @@ impl SftpColumn {
             .unwrap_or_else(|| PathBuf::from("."));
         static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let edit_dir = std::env::temp_dir().join(format!("trinect-edit-{}-{number}", std::process::id()));
+        let edit_dir = edit::session_dir();
         let column = Self {
             link,
             runtime,
@@ -241,6 +290,10 @@ impl SftpColumn {
             root: None,
             path: None,
             path_input: String::new(),
+            filter: String::new(),
+            owners: Owners::default(),
+            viewer: None,
+            terminal_command: None,
             sort: (Sort::Name, true),
             columns: [true, false, false, false],
             dirs: HashMap::new(),
@@ -258,6 +311,7 @@ impl SftpColumn {
             show_hidden: false,
             follow_terminal: true,
             followed: None,
+            shell_tag: None,
             dialog: None,
             error: None,
             transfers,
@@ -272,6 +326,16 @@ impl SftpColumn {
 
     fn open_home(&self) {
         self.task(Reply::Failed, |sftp| async move { Ok(Reply::Home(sftp.canonicalize(".").await?)) });
+        // A server that does not let them be read keeps the numbers.
+        self.task(
+            |_| Reply::Owners(Owners::default()),
+            |sftp| async move {
+                let passwd = sftp.read_file("/etc/passwd").await.unwrap_or_default();
+                let group = sftp.read_file("/etc/group").await.unwrap_or_default();
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                Ok(Reply::Owners(Owners::parse(&text(&passwd), &text(&group))))
+            },
+        );
     }
 
     /// Runs `work` on the session's SFTP channel in the background. A stale
@@ -371,8 +435,13 @@ impl SftpColumn {
         self.path = Some(path);
     }
 
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// Reads the open folders again, keeping what is expanded.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         if self.root.is_none() {
             // The session never opened: try from the start.
             self.error = None;
@@ -499,6 +568,9 @@ impl SftpColumn {
     fn reply(&mut self, reply: Reply) {
         self.rows = None;
         match reply {
+            Reply::Owners(owners) => self.owners = owners,
+            Reply::Viewed(viewer) => self.viewer = Some(viewer),
+            Reply::GoTo(path) => self.go(path),
             Reply::Home(path) => {
                 self.home = Some(path.clone());
                 if self.root.is_none() {
@@ -618,8 +690,7 @@ impl SftpColumn {
                 async move {
                     let contents = sftp.read_file(&entry.path).await?;
                     let stamp = sftp.stamp(&entry.path).await?.unwrap_or(Stamp { size: 0, modified: None });
-                    let local = edit::local_copy(&edit_dir, &entry.name)?;
-                    std::fs::write(&local, contents)?;
+                    let local = edit::local_copy(&edit_dir, &entry.name, &contents)?;
                     Ok(Reply::EditReady(Edit::new(entry.path.clone(), local, stamp)))
                 }
             },
@@ -690,13 +761,30 @@ impl SftpColumn {
             self.error = Some(t!("sftp-unsafe-names", names = entry.path.as_str()));
         }
         let Some(name) = name else { return };
-        let target = unique_local(dir, &name);
+        // A download still to finish owns its path though nothing is on
+        // the disk yet; `rename` at its end would replace the other file.
+        let queued: Vec<PathBuf> = self
+            .transfers
+            .jobs()
+            .into_iter()
+            .filter(|job| job.request.direction == Direction::Download && job.state != JobState::Done)
+            .map(|job| job.request.local)
+            .collect();
+        let target = unique_local(dir, &name, &queued);
         if entry.kind != EntryKind::Dir {
             self.transfers.push(Request {
                 direction: Direction::Download,
                 local: target,
                 remote: entry.path,
             });
+            return;
+        }
+        // Made before the listing, which runs apart: a second folder of the
+        // same name downloaded meanwhile then finds it taken.
+        if let Err(error) = std::fs::create_dir_all(&target) {
+            let path = target.display().to_string();
+            self.error =
+                Some(t!("sftp-create-local-failed", path = path.as_str(), error = error.to_string()));
             return;
         }
         let path = entry.path.clone();
@@ -711,15 +799,16 @@ impl SftpColumn {
                     let mut unsafe_names = Vec::new();
                     let mut folders = vec![(root, target)];
                     while let Some((remote, local)) = folders.pop() {
-                        for item in sftp.list(&remote).await? {
-                            let Some(name) = safe_local_name(&item.name) else {
+                        let listing = sftp.list(&remote).await?;
+                        let targets = listing_targets(&local, listing.iter().map(|item| item.name.as_str()));
+                        for (item, target) in listing.into_iter().zip(targets) {
+                            let Some((name, local)) = target else {
                                 unsafe_names.push(item.path);
                                 continue;
                             };
                             if name != item.name {
                                 unsafe_names.push(item.path.clone());
                             }
-                            let local = local.join(name);
                             match item.kind {
                                 // A link to a folder is not followed, so a
                                 // loop of links cannot run forever.
@@ -737,6 +826,127 @@ impl SftpColumn {
                 }
             },
         );
+    }
+
+    pub fn set_shell_tag(&mut self, tag: Option<String>) {
+        self.shell_tag = tag;
+    }
+
+    /// Goes to the folder of the terminal's shell as Linux shows it in
+    /// `/proc`, for a shell that does not report OSC 7, as Debian's bash.
+    fn go_to_terminal_dir(&self, tag: String) {
+        let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+        self.runtime.spawn(async move {
+            let result = async { link.connection().await?.exec(&shell_cwd_command(&tag), None).await }.await;
+            let reply = match result {
+                Ok(exec) => match shell_cwd(&String::from_utf8_lossy(&exec.output)) {
+                    Some(path) => Reply::GoTo(path),
+                    None => Reply::Failed(t!("sftp-terminal-dir-unknown")),
+                },
+                Err(error) => Reply::Failed(t!("sftp-terminal-dir-unknown-error", error = readable(&error))),
+            };
+            let _ = tx.send(reply);
+            ctx.request_repaint();
+        });
+    }
+
+    /// The command "Acompanhar log" asked for, taken once.
+    pub fn take_terminal_command(&mut self) -> Option<String> {
+        self.terminal_command.take()
+    }
+
+    /// The session was opened without the SSH terminal to run it in.
+    pub fn no_terminal(&mut self) {
+        self.error = Some(t!("sftp-follow-no-terminal"));
+    }
+
+    /// Reads the end of `entry` for "Ver"; a `.gz` is unpacked on the
+    /// server, which has `gzip` where it rotates logs.
+    fn view(&self, entry: Entry) {
+        let failed = entry.path.clone();
+        if is_gzip(&entry.path) {
+            let (link, tx, ctx) = (Arc::clone(&self.link), self.tx.clone(), self.ctx.clone());
+            let quoted = shell_quote(&entry.path);
+            let command = format!("gzip -dc -- {quoted} | tail -c {VIEW_MAX_BYTES}"); // shell
+            self.runtime.spawn(async move {
+                let result = async { link.connection().await?.exec(&command, None).await }.await;
+                let reply = match result {
+                    Ok(exec) => {
+                        let cut = exec.output.len() as u64 >= VIEW_MAX_BYTES;
+                        Reply::Viewed(Viewer::new(entry.path, &exec.output, cut))
+                    }
+                    Err(error) => Reply::Failed(t!(
+                        "sftp-read-failed",
+                        path = failed.as_str(),
+                        error = readable(&error)
+                    )),
+                };
+                let _ = tx.send(reply);
+                ctx.request_repaint();
+            });
+            return;
+        }
+        self.task(
+            move |error| Reply::Failed(t!("sftp-read-failed", path = failed.as_str(), error = error)),
+            move |sftp| {
+                let path = entry.path.clone();
+                async move {
+                    use tokio::io::AsyncReadExt;
+                    let size = sftp.stamp(&path).await?.map_or(0, |stamp| stamp.size);
+                    let start = size.saturating_sub(VIEW_MAX_BYTES);
+                    let mut bytes = Vec::new();
+                    // A log still being written stops at the size read here.
+                    sftp.open_read(&path, start)
+                        .await?
+                        .take(size - start)
+                        .read_to_end(&mut bytes)
+                        .await
+                        .map_err(trinect_ssh::Error::from)?;
+                    Ok(Reply::Viewed(Viewer::new(path, &bytes, start > 0)))
+                }
+            },
+        );
+    }
+
+    /// The window of "Ver": the text, read-only, and a field that keeps
+    /// the lines with what is typed.
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = &mut self.viewer else { return };
+        let mut close = false;
+        let size = egui::vec2(style::DIALOG_L, ctx.content_rect().height());
+        components::dialog_fixed(ctx, egui::Id::unique("sftp-viewer"), size, |ui| {
+            close |= components::dialog_header(
+                ui,
+                Icon::Eye,
+                sftp::file_name(&viewer.path),
+                Some(&viewer.path),
+                true,
+            );
+            components::dialog_body(ui, |ui| {
+                if viewer.cut {
+                    components::note(ui, &t!("sftp-view-cut", size = human_size(VIEW_MAX_BYTES)));
+                }
+                components::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut viewer.search)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(t!("sftp-view-search")),
+                    None,
+                );
+                ui.add_space(style::SPACE_2);
+                let shown = viewer.matching();
+                egui::ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut shown.as_str())
+                            .font(style::monospace(style::TEXT_MONO))
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            });
+        });
+        if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.viewer = None;
+        }
     }
 
     /// Queues local files and folders to be sent into the remote `dir`.
@@ -770,7 +980,13 @@ impl SftpColumn {
         if let Some(rows) = &self.rows {
             return Arc::clone(rows);
         }
-        let view = tree::View { expanded: &self.expanded, sort: self.sort, show_hidden: self.show_hidden };
+        let filter = self.path.as_deref().filter(|_| !self.filter.trim().is_empty());
+        let view = tree::View {
+            expanded: &self.expanded,
+            sort: self.sort,
+            show_hidden: self.show_hidden,
+            filter: filter.map(|open| (open, self.filter.as_str())),
+        };
         let rows = Arc::new(match &self.root {
             Some(root) => tree::flatten(root, &self.dirs, &view),
             None => Vec::new(),
@@ -894,6 +1110,7 @@ impl SftpColumn {
         }
         self.files_from_system(ui, column);
         self.dialog_ui(ui.ctx());
+        self.viewer_ui(ui.ctx());
     }
 
     /// `.root-bar`: the tree starts elsewhere than `/`, with the way back.
@@ -970,6 +1187,14 @@ impl SftpColumn {
                 // Picks up the terminal's directory on the next frame.
                 self.followed = None;
             }
+            let item = menu::Item::new(Icon::Terminal).enabled(self.shell_tag.is_some());
+            if menu::item(ui, &t!("sftp-go-terminal-dir"), item)
+                .on_hover_text(t!("sftp-go-terminal-dir-hint"))
+                .clicked()
+                && let Some(tag) = self.shell_tag.clone()
+            {
+                self.go_to_terminal_dir(tag);
+            }
             menu::head(ui, None, &t!("sftp-columns"));
             for (index, sort) in COLUMNS.iter().enumerate() {
                 if menu::check(ui, &sort.title(), self.columns[index]).clicked() {
@@ -1015,6 +1240,17 @@ impl SftpColumn {
             && !self.path_input.is_empty()
         {
             self.go_typed();
+        }
+        ui.add_space(style::SPACE_1);
+        let filter = bar::field(
+            ui,
+            egui::TextEdit::singleline(&mut self.filter)
+                .desired_width(f32::INFINITY)
+                .hint_text(t!("sftp-filter-hint")),
+        )
+        .on_hover_text(t!("sftp-filter-tip"));
+        if filter.changed() {
+            self.rows = None;
         }
     }
 
@@ -1335,7 +1571,7 @@ impl SftpColumn {
         x = kind.right() + 6.0;
         let mut right = rect.right() - style::SPACE_2;
         for &sort in shown.iter().rev() {
-            let text = sort.text(entry);
+            let text = sort.text(entry, &self.owners);
             painter.text(
                 egui::pos2(right, y),
                 egui::Align2::RIGHT_CENTER,
@@ -1358,10 +1594,7 @@ impl SftpColumn {
             "{}\n{} {}",
             entry.path,
             entry.mode.map(mode_string).unwrap_or_default(),
-            match (entry.uid, entry.gid) {
-                (Some(uid), Some(gid)) => t!("sftp-owner-ids", uid = uid, gid = gid),
-                _ => String::new(),
-            }
+            self.owners.label(entry).unwrap_or_default()
         ));
         let modifiers = ui.input(|input| input.modifiers);
         if response.clicked() || response.secondary_clicked() || response.drag_started() {
@@ -1437,6 +1670,12 @@ impl SftpColumn {
         if !dir && menu::item(ui, &t!("sftp-menu-open-in-editor"), menu::Item::new(Icon::Edit)).clicked() {
             actions.push(Action::Edit(entry.clone()));
         }
+        if !dir && menu::item(ui, &t!("sftp-menu-view"), menu::Item::new(Icon::Eye)).clicked() {
+            actions.push(Action::View(entry.clone()));
+        }
+        if !dir && menu::item(ui, &t!("sftp-menu-follow-log"), menu::Item::new(Icon::Terminal)).clicked() {
+            actions.push(Action::Follow(entry.clone()));
+        }
         if dir {
             if menu::item(ui, &t!("sftp-menu-upload-here"), menu::Item::new(Icon::Upload)).clicked() {
                 actions.push(Action::Upload(entry.path.clone(), Pick::Files));
@@ -1464,8 +1703,8 @@ impl SftpColumn {
         }
         if menu::item(ui, &t!("sftp-menu-permissions"), menu::Item::new(Icon::Key)).clicked() {
             let mode = entry.mode.unwrap_or(0);
-            let uid = entry.uid.map(|uid| uid.to_string()).unwrap_or_default();
-            let gid = entry.gid.map(|gid| gid.to_string()).unwrap_or_default();
+            let uid = entry.uid.map(|uid| self.owners.user(uid)).unwrap_or_default();
+            let gid = entry.gid.map(|gid| self.owners.group(gid)).unwrap_or_default();
             actions.push(Action::Dialog(Dialog::Permissions {
                 path: entry.path.clone(),
                 mode,
@@ -1529,6 +1768,8 @@ impl SftpColumn {
             Action::Upload(dir, pick) => self.pick_upload(dir, pick),
             Action::Dialog(dialog) => self.dialog = Some(dialog),
             Action::CopyPath(path) => ctx.copy_text(path),
+            Action::View(entry) => self.view(entry),
+            Action::Follow(entry) => self.terminal_command = Some(follow_command(&entry.path)),
         }
     }
 
@@ -2035,8 +2276,8 @@ impl SftpColumn {
             }
             Dialog::Permissions { path, mode, uid, gid, original, .. } => {
                 let ids = if (uid.as_str(), gid.as_str()) != (original.1.as_str(), original.2.as_str()) {
-                    match (uid.trim().parse::<u32>(), gid.trim().parse::<u32>()) {
-                        (Ok(uid), Ok(gid)) => Some((uid, gid)),
+                    match (self.owners.uid(&uid), self.owners.gid(&gid)) {
+                        (Some(uid), Some(gid)) => Some((uid, gid)),
                         _ => {
                             self.error = Some(t!("sftp-ids-not-numbers"));
                             return;
@@ -2223,13 +2464,14 @@ fn local_name(name: &str, windows: bool) -> Option<String> {
     }
 }
 
-/// `dir/name`, or `dir/name (2).ext` and so on when it exists. A name whose
-/// `.part` exists is taken too: the download would overwrite that file.
-fn unique_local(dir: &Path, name: &str) -> PathBuf {
+/// `dir/name`, or `dir/name (2).ext` and so on when it exists or is in
+/// `queued`. A name whose `.part` exists is taken too: the download would
+/// overwrite that file.
+fn unique_local(dir: &Path, name: &str, queued: &[PathBuf]) -> PathBuf {
     let free = |path: &PathBuf| {
         let mut part = path.as_os_str().to_owned();
         part.push(transfer::PART_SUFFIX);
-        !path.exists() && !Path::new(&part).exists()
+        !path.exists() && !Path::new(&part).exists() && !queued.iter().any(|other| same_local(other, path))
     };
     let first = dir.join(name);
     if free(&first) {
@@ -2243,6 +2485,96 @@ fn unique_local(dir: &Path, name: &str) -> PathBuf {
         .map(|number| dir.join([stem, &format!(" ({number})"), &extension].concat()))
         .find(free)
         .unwrap_or(first)
+}
+
+/// The safe name and local path in `dir` of each name of one remote
+/// folder. Names unique on the server can meet on this disk: `a\b` and
+/// `a_b` once made safe, or `App.log` and `app.log` where case does not
+/// count; the later one gets `(2)`.
+fn listing_targets<'a>(dir: &Path, names: impl Iterator<Item = &'a str>) -> Vec<Option<(String, PathBuf)>> {
+    let mut taken = Vec::new();
+    names
+        .map(|name| {
+            let name = safe_local_name(name)?;
+            let local = unique_local(dir, &name, &taken);
+            taken.push(local.clone());
+            Some((name, local))
+        })
+        .collect()
+}
+
+/// Whether two local paths name one file: Windows and macOS ignore case
+/// by default, so `App.log` would replace `app.log` there.
+fn same_local(a: &Path, b: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Lists `pid cwd` of each process whose environment has the tag of the
+/// shell; only the user's own processes can be read, others are skipped.
+fn shell_cwd_command(tag: &str) -> String {
+    let wanted = shell_quote(&format!("{}={tag}", crate::terminal::SHELL_TAG));
+    let each = r#"for p in /proc/[0-9]*; do tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "#; // shell
+    let print = r#" && printf '%s %s\n' "${p#/proc/}" "$(readlink "$p/cwd")"; done"#; // shell
+    format!("{each}{wanted}{print}")
+}
+
+/// The folder of the shell among the `pid cwd` lines: programs it runs
+/// inherit the tag, and the shell started first, with the lowest pid.
+fn shell_cwd(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (pid, cwd) = line.split_once(' ')?;
+            Some((pid.parse::<u32>().ok()?, cwd))
+        })
+        .filter(|(_, cwd)| cwd.starts_with('/'))
+        .min_by_key(|(pid, _)| *pid)
+        .map(|(_, cwd)| cwd.to_string())
+}
+
+/// How much of the end of a file "Ver" shows.
+const VIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_gzip(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gz")
+}
+
+/// The command of "Acompanhar log": `tail -F` keeps reading across a
+/// rotation; a `.gz` no longer grows and is paged instead.
+fn follow_command(path: &str) -> String {
+    let quoted = shell_quote(path);
+    if is_gzip(path) {
+        format!("gzip -dc -- {quoted} | less") // shell
+    } else {
+        format!("tail -F -n 200 -- {quoted}")
+    }
+}
+
+impl Viewer {
+    /// The text of `bytes`; when `cut`, the first line, likely cut in
+    /// half, is dropped.
+    fn new(path: String, bytes: &[u8], cut: bool) -> Self {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        if cut && let Some(end) = text.find('\n') {
+            text.drain(..=end);
+        }
+        Self { path, text, cut, search: String::new() }
+    }
+
+    /// The lines that contain the search, ignoring case; all without one.
+    fn matching(&self) -> String {
+        let search = self.search.trim().to_lowercase();
+        if search.is_empty() {
+            return self.text.clone();
+        }
+        let lines: Vec<&str> =
+            self.text.lines().filter(|line| line.to_lowercase().contains(&search)).collect();
+        lines.join("\n")
+    }
 }
 
 /// The largest file "Abrir no editor local" reads: it goes whole through
@@ -2278,6 +2610,12 @@ fn transfers_max_height(below_path: f32) -> f32 {
 }
 
 fn human_size(bytes: u64) -> String {
+    human_size_in(crate::i18n::locale(), bytes)
+}
+
+/// The decimal separator follows the interface language: "1,5 MB" in
+/// Portuguese, "1.5 MB" in English.
+fn human_size_in(locale: crate::i18n::Locale, bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -2285,7 +2623,14 @@ fn human_size(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]).replace('.', ",") }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
+    let text = format!("{value:.1} {}", UNITS[unit]);
+    match locale {
+        crate::i18n::Locale::PtBr => text.replace('.', ","),
+        crate::i18n::Locale::En => text,
+    }
 }
 
 /// `AAAA-MM-DD HH:MM` in UTC.
@@ -2341,6 +2686,11 @@ mod tests {
         assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
         assert_eq!(shell_quote("/tmp/$HOME;rm"), "'/tmp/$HOME;rm'");
+        // Ctrl+U, CR, LF and ESC would reach the line editor as keys.
+        assert_eq!(shell_quote("/tmp/a\x15id > /tmp/pwned\r"), r"$'/tmp/a\x15id > /tmp/pwned\x0d'");
+        assert_eq!(shell_quote("/tmp/a\nb\x1b[201~c"), r"$'/tmp/a\x0ab\x1b[201~c'");
+        assert_eq!(shell_quote("/tmp/it's\\\x7f"), r"$'/tmp/it\'s\\\x7f'");
+        assert_eq!(shell_quote("/tmp/\u{85}"), r"$'/tmp/\xc2\x85'");
     }
 
     #[test]
@@ -2355,24 +2705,92 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1,5 KB");
         assert_eq!(human_size(1 << 30), "1,0 GB");
+        // The comma used to show with the interface in English too.
+        assert_eq!(human_size_in(crate::i18n::Locale::En, 1536), "1.5 KB");
+        assert_eq!(human_size_in(crate::i18n::Locale::PtBr, 1536), "1,5 KB");
         assert_eq!(mode_string(0o754), "rwxr-xr--");
         assert_eq!(date(Some(0)), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn the_shell_is_the_oldest_process_with_its_tag() {
+        assert_eq!(
+            shell_cwd("812 /var/log\n790 /home/ops/app\nx /tmp\n900 \n"),
+            Some("/home/ops/app".into())
+        );
+        assert_eq!(shell_cwd(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_folder_is_found_by_its_tag() {
+        let dir = std::env::temp_dir();
+        let tag = format!("teste-{}", std::process::id());
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&dir)
+            .env(crate::terminal::SHELL_TAG, &tag)
+            .spawn()
+            .unwrap();
+        let output =
+            std::process::Command::new("sh").arg("-c").arg(shell_cwd_command(&tag)).output().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let found = shell_cwd(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(found.map(std::path::PathBuf::from), Some(dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_log_is_followed_and_a_packed_one_paged() {
+        assert_eq!(follow_command("/var/log/syslog"), "tail -F -n 200 -- /var/log/syslog");
+        assert_eq!(follow_command("/var/log/a b.1.GZ"), "gzip -dc -- '/var/log/a b.1.GZ' | less");
+    }
+
+    #[test]
+    fn the_viewer_drops_a_cut_line_and_keeps_matches() {
+        let mut viewer = Viewer::new("/a.log".into(), b"meia linha\nERRO um\nok\nerro dois", true);
+        assert_eq!(viewer.text, "ERRO um\nok\nerro dois");
+        viewer.search = "erro".into();
+        assert_eq!(viewer.matching(), "ERRO um\nerro dois");
+        assert_eq!(Viewer::new("/a".into(), b"inteiro\n", false).text, "inteiro\n");
     }
 
     #[test]
     fn local_names_do_not_overwrite_existing_files() {
         let dir = std::env::temp_dir().join(format!("trinect-unique-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unique_local(&dir, "a.txt"), dir.join("a.txt"));
+        assert_eq!(unique_local(&dir, "a.txt", &[]), dir.join("a.txt"));
         std::fs::write(dir.join("a.txt"), "").unwrap();
         std::fs::write(dir.join("a (2).txt"), "").unwrap();
-        assert_eq!(unique_local(&dir, "a.txt"), dir.join("a (3).txt"));
+        assert_eq!(unique_local(&dir, "a.txt", &[]), dir.join("a (3).txt"));
         std::fs::write(dir.join(".bashrc"), "").unwrap();
-        assert_eq!(unique_local(&dir, ".bashrc"), dir.join(".bashrc (2)"));
+        assert_eq!(unique_local(&dir, ".bashrc", &[]), dir.join(".bashrc (2)"));
         // The download writes `<name>.part`, which may be a file of the user.
         std::fs::write(dir.join("app.log.part"), "").unwrap();
-        assert_eq!(unique_local(&dir, "app.log"), dir.join("app (2).log"));
+        assert_eq!(unique_local(&dir, "app.log", &[]), dir.join("app (2).log"));
+        // Another download of the same name, still in the queue.
+        assert_eq!(unique_local(&dir, "b.log", &[dir.join("b.log")]), dir.join("b (2).log"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_of_one_folder_that_meet_locally_stay_apart() {
+        let dir = std::env::temp_dir().join(format!("trinect-listing-{}", std::process::id()));
+        let targets = listing_targets(&dir, ["a\\b", "a_b", "..", "c"].into_iter());
+        let paths: Vec<_> =
+            targets.iter().map(|target| target.as_ref().map(|(_, path)| path.clone())).collect();
+        assert_eq!(paths, [Some(dir.join("a_b")), Some(dir.join("a_b (2)")), None, Some(dir.join("c"))]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_names_differing_in_case_are_taken_on_windows() {
+        let dir = std::env::temp_dir().join(format!("trinect-case-{}", std::process::id()));
+        // `/a/App.log` queued, then `/b/app.log`: NTFS holds one of them.
+        assert_eq!(unique_local(&dir, "app.log", &[dir.join("App.log")]), dir.join("app (2).log"));
+        // `a:b` is made `a_b` on Windows, the name of the other file.
+        let name = safe_local_name("a:b").unwrap();
+        assert_eq!(unique_local(&dir, &name, &[dir.join("A_B")]), dir.join("a_b (2)"));
     }
 
     #[test]

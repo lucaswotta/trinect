@@ -38,23 +38,55 @@ impl Failure {
     }
 }
 
-/// The VNC library's message, translated where its English would send the
-/// user after the wrong fix.
+/// The VNC library's error in the user's language. Details that come from
+/// the server or from the TLS and I/O layers stay as they came, inside a
+/// sentence that says what failed.
 pub fn vnc_error(error: &trinect_rfb::Error) -> String {
+    use trinect_rfb::Error;
     match error {
-        trinect_rfb::Error::NoSupportedSecurity(offered) if error.is_proprietary_security() => {
+        Error::Io(error) => match error.kind() {
+            std::io::ErrorKind::ConnectionRefused => t!("vnc-error-connection-refused"),
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe => t!("vnc-error-closed"),
+            _ => t!("vnc-error-io", error = error.to_string()),
+        },
+        Error::NotRfb(greeting) => {
+            t!("vnc-error-not-rfb", greeting = greeting.trim_ascii().escape_ascii().to_string())
+        }
+        Error::Refused(reason) => t!("vnc-error-refused", reason = reason.as_str()),
+        Error::NoSupportedSecurity(offered) if error.is_proprietary_security() => {
             proprietary_security(offered)
         }
-        trinect_rfb::Error::UsernameRequired => t!("vnc-username-required"),
-        trinect_rfb::Error::UntrustedServerKey(_) => t!("vnc-server-key-untrusted"),
-        _ => error.to_string(),
+        Error::NoSupportedSecurity(offered) => t!("vnc-error-no-security", types = security_types(offered)),
+        Error::PasswordRequired => t!("vnc-error-password-required"),
+        Error::UsernameRequired => t!("vnc-username-required"),
+        Error::AuthFailed(reason) if reason.is_empty() => t!("vnc-error-auth-failed"),
+        Error::AuthFailed(reason) => t!("vnc-error-auth-failed-reason", reason = reason.as_str()),
+        Error::CredentialTooLong => t!("vnc-error-credential-too-long"),
+        Error::Tls(detail) => t!("vnc-error-tls", detail = detail.as_str()),
+        Error::CaRequired => t!("vnc-error-ca-required"),
+        Error::InvalidCa(detail) => t!("vnc-error-invalid-ca", detail = detail.as_str()),
+        Error::CertificateRejected(detail) => t!("vnc-error-certificate-rejected", detail = detail.as_str()),
+        Error::PlainWithoutCa => t!("vnc-error-plain-without-ca"),
+        Error::AnonymousTls(subtype) => t!("vnc-error-anonymous-tls", subtype = subtype.as_str()),
+        Error::Timeout => t!("vnc-error-timeout"),
+        Error::Protocol(detail) => t!("vnc-error-protocol", detail = detail.as_str()),
+        Error::UntrustedServerKey(_) => t!("vnc-server-key-untrusted"),
+        Error::RsaAesWithdrawn(offered) => t!("vnc-error-rsa-aes-withdrawn", types = security_types(offered)),
+        Error::EncryptionWithdrawn(_) => t!("vnc-error-encryption-withdrawn"),
+        Error::MsLogonWithoutPrivateLink => t!("vnc-error-ms-logon-without-tunnel"),
     }
+}
+
+fn security_types(offered: &[u32]) -> String {
+    offered.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// A server that offers only RealVNC's own authentication.
 pub fn proprietary_security(offered: &[u32]) -> String {
-    let types = offered.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-    t!("vnc-proprietary-security", types = types)
+    t!("vnc-proprietary-security", types = security_types(offered))
 }
 
 /// What kept a screen from opening, short enough for a cell of the wall.
@@ -92,7 +124,10 @@ impl Reason {
             Error::Timeout => Reason::VncNoReply,
             Error::PasswordRequired | Error::UsernameRequired => Reason::PasswordMissing,
             Error::AuthFailed(_) => Reason::PasswordRefused,
-            Error::UntrustedServerKey(_) => Reason::HostKey,
+            Error::UntrustedServerKey(_)
+            | Error::CertificateRejected(_)
+            | Error::RsaAesWithdrawn(_)
+            | Error::EncryptionWithdrawn(_) => Reason::HostKey,
             _ => Reason::Other,
         }
     }
@@ -229,6 +264,7 @@ mod tests {
         );
         let key = trinect_rfb::ServerKey { modulus: vec![1], exponent: vec![1] };
         assert_eq!(Reason::of_vnc(&Error::UntrustedServerKey(key)), Reason::HostKey);
+        assert_eq!(Reason::of_vnc(&Error::RsaAesWithdrawn(vec![2])), Reason::HostKey);
         assert_eq!(Reason::of_vnc(&Error::Protocol("x".into())), Reason::Other);
     }
 
@@ -279,7 +315,50 @@ mod tests {
         );
         assert_eq!(cause(&text), "vendor");
         let other = trinect_rfb::Error::NoSupportedSecurity(vec![16]);
-        assert_eq!(vnc_error(&other), other.to_string());
+        assert_ne!(vnc_error(&other), other.to_string());
+    }
+
+    /// Every variant used to fall back to the library's English text, the
+    /// greeting of a non-VNC service included.
+    #[test]
+    fn every_vnc_error_is_translated() {
+        use trinect_rfb::Error;
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        let errors = [
+            io(std::io::ErrorKind::ConnectionRefused),
+            io(std::io::ErrorKind::UnexpectedEof),
+            io(std::io::ErrorKind::Other),
+            Error::NotRfb(b"SSH-2.0-Open".to_vec()),
+            Error::Refused("too many".into()),
+            Error::NoSupportedSecurity(vec![16]),
+            Error::PasswordRequired,
+            Error::UsernameRequired,
+            Error::AuthFailed(String::new()),
+            Error::AuthFailed("bad login".into()),
+            Error::CredentialTooLong,
+            Error::Tls("x".into()),
+            Error::CaRequired,
+            Error::InvalidCa("x".into()),
+            Error::CertificateRejected("x".into()),
+            Error::PlainWithoutCa,
+            Error::AnonymousTls("TLSVnc".into()),
+            Error::Timeout,
+            Error::Protocol("x".into()),
+            Error::RsaAesWithdrawn(vec![2]),
+            Error::EncryptionWithdrawn(vec![2]),
+            Error::MsLogonWithoutPrivateLink,
+        ];
+        for error in errors {
+            let text = vnc_error(&error);
+            assert_ne!(text, error.to_string());
+            assert!(!text.contains("[83,"), "{text}");
+        }
+        let greeting = vnc_error(&Error::NotRfb(b"SSH-2.0-Open".to_vec()));
+        assert!(
+            greeting.contains("SSH-2.0-Open") && greeting.contains("não é um servidor VNC"),
+            "{greeting}"
+        );
+        assert!(vnc_error(&Error::CaRequired).contains("Editar > VNC"));
     }
 
     #[test]

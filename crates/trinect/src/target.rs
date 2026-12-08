@@ -82,6 +82,8 @@ pub struct Target {
     pub vnc_port: u16,
     pub vnc_user: Option<String>,
     pub vnc_password: Option<String>,
+    /// CA for the VeNCrypt X509 subtypes.
+    pub vnc_ca: Option<std::path::PathBuf>,
     /// The SSH login, when SFTP, the terminal or the tunnel need it.
     pub ssh: Option<trinect_ssh::Config>,
     pub tunnel: bool,
@@ -117,7 +119,8 @@ impl Secrets {
 
     /// The first vault that has each secret. The inherited SSH login comes
     /// from the group, so the group's password goes before a copy the
-    /// connection may keep; a VNC password of the connection overrides the
+    /// connection may keep, unless the login prompt saved one for this
+    /// connection alone; a VNC password of the connection overrides the
     /// group's.
     fn resolve(
         connection_id: &str,
@@ -136,10 +139,14 @@ impl Secrets {
         };
         let vnc = first(&own_first, Secret::VncPassword);
         let mut first = |vaults: &[&str], secret| first(vaults, secret).map(|(_, found)| found);
+        let own_ssh = match inherited_vaults.is_empty() {
+            true => None,
+            false => first(&[connection_id], Secret::SshOwnPassword),
+        };
         Self {
             vnc_from_group: vnc.as_ref().is_some_and(|(index, _)| *index > 0),
             vnc_password: vnc.map(|(_, found)| found),
-            ssh_password: first(&groups_first, Secret::SshPassword),
+            ssh_password: own_ssh.or_else(|| first(&groups_first, Secret::SshPassword)),
             ssh_key_passphrase: first(&[connection_id], Secret::SshKeyPassphrase),
         }
     }
@@ -177,6 +184,7 @@ impl Target {
             vnc_port: connection.vnc.port,
             vnc_user: Some(connection.vnc.user.trim().to_string()).filter(|user| !user.is_empty()),
             vnc_password: secrets.vnc_password,
+            vnc_ca: Some(connection.vnc.ca_file.trim()).filter(|path| !path.is_empty()).map(Into::into),
             ssh,
             tunnel: connection.tunnels_vnc(),
             jump: if needs_ssh { jump } else { None },
@@ -232,6 +240,18 @@ mod tests {
         let vnc_only = Connection { services: Services::default(), ..connection };
         let target = Target::from_connection(&vnc_only, &prefs, Secrets::default(), None).unwrap();
         assert!(!target.tunnel && target.ssh.is_none());
+        assert_eq!(target.vnc_ca, None);
+    }
+
+    /// The CA field of the editor reaches the VeNCrypt X509 configuration;
+    /// before it there was nowhere to set it.
+    #[test]
+    fn vnc_ca_file_reaches_the_target() {
+        let mut connection = Connection { host: "192.0.2.10".into(), ..Connection::new() };
+        connection.vnc.ca_file = " /etc/vnc/ca.pem ".into();
+        let target =
+            Target::from_connection(&connection, &Preferences::default(), Secrets::default(), None).unwrap();
+        assert_eq!(target.vnc_ca.as_deref(), Some(std::path::Path::new("/etc/vnc/ca.pem")));
     }
 
     #[test]
@@ -263,6 +283,28 @@ mod tests {
         assert_eq!(secrets.ssh_key_passphrase, None, "the passphrase is never inherited");
         let secrets = Secrets::resolve("c1", &[], get);
         assert_eq!((secrets.vnc_password, secrets.ssh_password.as_deref()), (None, Some("copia-antiga")));
+    }
+
+    #[test]
+    fn a_password_saved_at_the_login_prompt_beats_the_group() {
+        let vault = [
+            ("c1", Secret::SshPassword, "copia-antiga"),
+            ("c1", Secret::SshOwnPassword, "digitada"),
+            ("group-filiais", Secret::SshPassword, "ssh-filiais"),
+        ];
+        let get = |id: &str, secret| {
+            vault
+                .iter()
+                .find(|(at, kind, _)| *at == id && *kind == secret)
+                .map(|(.., password)| password.to_string())
+        };
+        let groups = ["group-filiais".to_string()];
+        let secrets = Secrets::resolve("c1", &groups, get);
+        assert_eq!(secrets.ssh_password.as_deref(), Some("digitada"));
+        // A connection with its own login again uses the password of its
+        // editor.
+        let secrets = Secrets::resolve("c1", &[], get);
+        assert_eq!(secrets.ssh_password.as_deref(), Some("copia-antiga"));
     }
 
     #[test]

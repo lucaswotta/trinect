@@ -30,7 +30,7 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Plataformas | Linux e Windows |
 | Interface | `egui`/`eframe`, binário único |
 | Idioma | pt-BR por padrão, inglês como opção |
-| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) e RSA-AES (tipos 5, 6, 129 e 130); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
+| VNC | RFB 3.3, 3.7 e 3.8; autenticação None, VNC, VeNCrypt com certificado (X509None, X509Vnc, X509Plain) RSA-AES (tipos 5, 6, 129 e 130) e MS-Logon II do UltraVNC (tipo 113, só por túnel SSH); codificações Raw, CopyRect, Hextile, ZRLE, Tight; pseudo-codificações DesktopSize, ExtendedDesktopSize e Cursor |
 | RealVNC | RA2 e RA2-256 do RealVNC Server pela descrição pública "RSA-AES" do rfbproto, com usuário e senha; as variantes em duas etapas (13 e 133) ficam de fora por não terem formato publicado |
 | VeNCrypt anônimo | TLSNone, TLSVnc e TLSPlain ficam de fora: exigem Diffie-Hellman anônimo, que o `rustls` não implementa, e OpenSSL complicaria o build no Windows. Nesses servidores a criptografia vem do túnel SSH |
 | Túnel | VNC pelo túnel SSH quando a conexão tem SSH; opção por conexão, ligada por padrão |
@@ -44,11 +44,11 @@ Quando a largura não comporta as colunas visíveis lado a lado com o mínimo ú
 | Teclado | Captura total na tela VNC; tecla que libera configurável, Ctrl direito por padrão (F8 fica livre porque aplicativos em tela cheia costumam usá-lo); todos os atalhos editáveis, com aviso de conflito e de tecla reservada |
 | Catálogo | Pastas com cor RGB, tags e busca; arquivo TOML sem segredos; exportar e importar; cadastro em lote por faixa de IPs |
 | Credenciais | Cofre do sistema: Secret Service no Linux, Credential Manager no Windows |
-| Estado das máquinas | Automático: ao abrir e a cada 5 min (configurável ou desligável), até 8 testes ao mesmo tempo; cada teste só abre e fecha uma conexão TCP na porta de cada serviço, pelo salto quando houver; "Verificar tudo" e por grupo |
+| Estado das máquinas | Só quando o usuário pede ("Verificar tudo" ou por grupo), até 8 testes ao mesmo tempo; cada teste só abre e fecha uma conexão TCP na porta de cada serviço, pelo salto quando houver |
 | Visual | Temas Escuro, Claro, Nord, Alto contraste (texto a 7:1) e Dracula; temas personalizados com editor e verificação de contraste; tema do terminal com 16 cores ANSI |
 | Distribuição | GitHub Releases: AppImage, `.deb`, instalador Windows |
 | Atualização | Consulta o GitHub Releases (ligada por padrão, pode desligar), canal estável ou pré-lançamento; no AppImage e no Windows baixa e instala só com a assinatura conferida; o `.deb` mostra o comando do gerenciador de pacotes |
-| Privacidade | Sem telemetria. Por conta própria, só a verificação de atualização e o teste de porta do estado das máquinas acessam a rede |
+| Privacidade | Sem telemetria. Por conta própria, só a verificação de atualização acessa a rede; o teste de porta do estado das máquinas roda só quando o usuário pede |
 | Importação de outros apps | Remmina, mRemoteNG, PuTTY, MobaXterm e CSV, com prévia, duplicatas por host e porta e desfazer; RDP, Telnet e serial ficam de fora |
 
 ## Metas mensuráveis

@@ -22,11 +22,21 @@ const MODES: &[(Pty, u32)] = &[(Pty::VERASE, 0x7f), (Pty::IUTF8, 1)];
 
 impl Connection {
     /// Opens a session channel with a PTY of type `term` and starts the
-    /// user's login shell in it.
-    pub async fn shell(&self, term: &str, size: PtySize) -> Result<(ShellReader, ShellWriter), Error> {
+    /// user's login shell in it, with the variables of `env` the server
+    /// accepts (OpenSSH takes `LANG` and `LC_*` by default).
+    pub async fn shell(
+        &self,
+        term: &str,
+        size: PtySize,
+        env: &[(&str, &str)],
+    ) -> Result<(ShellReader, ShellWriter), Error> {
         let channel = self.handle.channel_open_session().await?;
         let (reader, writer) = channel.split();
         let mut reader = ShellReader { reader, early: Vec::new(), exit_status: None };
+        for (name, value) in env {
+            // No reply: a refused variable is not a reason to fail.
+            writer.set_env(false, *name, *value).await?;
+        }
         writer.request_pty(true, term, size.cols, size.rows, size.width, size.height, MODES).await?;
         reader.expect_success("PTY").await?;
         writer.request_shell(true).await?;

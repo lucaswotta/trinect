@@ -33,6 +33,12 @@ pub fn default_path() -> Option<PathBuf> {
     config_dir.map(|dir| dir.join("trinect").join("known_hosts"))
 }
 
+/// `~/.ssh/known_hosts` of the system `ssh`, `%USERPROFILE%\.ssh\known_hosts`
+/// on Windows.
+pub fn system_path() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".ssh").join("known_hosts"))
+}
+
 /// Any recorded key that differs from `key` counts as a change, also one of
 /// another algorithm: a server that stops offering the recorded algorithm
 /// is as suspicious as one that offers a new key for it.
@@ -45,6 +51,11 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> Result<Host
         return Ok(HostKeyStatus::Known);
     }
     Ok(HostKeyStatus::Changed { recorded: recorded.iter().map(|(_, key)| fingerprint(key)).collect() })
+}
+
+/// Whether the file records any key for `host` and `port`.
+pub fn is_recorded(path: &Path, host: &str, port: u16) -> Result<bool, Error> {
+    Ok(!russh::keys::known_hosts::known_host_keys_path(host, port, path)?.is_empty())
 }
 
 pub fn learn(path: &Path, host: &str, port: u16, key: &PublicKey) -> Result<(), Error> {
@@ -158,6 +169,30 @@ mod tests {
         remove(&path, &entries[0]).unwrap();
         assert_eq!(check(&path, "ops", 22, &first).unwrap(), HostKeyStatus::Unknown);
         assert_eq!(check(&path, "ops", 2222, &second).unwrap(), HostKeyStatus::Known);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hashed_names_of_the_system_file_are_recognized() {
+        let dir = std::env::temp_dir().join(format!("trinect-known-hosts-hashed-{}", std::process::id()));
+        let path = dir.join("known_hosts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base64 = "AAAAC3NzaC1lZDI1NTE5AAAAINSKVux3NS9PEytgY0RIxNQEDqCehF/hI81wELXhA8Fi";
+        // `ssh-keygen -H` lines: HMAC-SHA1 of `pdv-301.lan` and of
+        // `[pdv-301.lan]:2222`, both salted with the bytes 0 to 19.
+        std::fs::write(
+            &path,
+            format!(
+                "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|VaIkbUMklZLtofBfiPPBibUUD1g= ssh-ed25519 {base64}\n\
+                 |1|AAECAwQFBgcICQoLDA0ODxAREhM=|KeQTVvsnfDG+J3fn7f3YFVdijdY= ssh-ed25519 {base64}\n"
+            ),
+        )
+        .unwrap();
+        let recorded = key(base64);
+        assert_eq!(check(&path, "pdv-301.lan", 22, &recorded).unwrap(), HostKeyStatus::Known);
+        assert_eq!(check(&path, "pdv-301.lan", 2222, &recorded).unwrap(), HostKeyStatus::Known);
+        assert_eq!(check(&path, "pdv-302.lan", 22, &recorded).unwrap(), HostKeyStatus::Unknown);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

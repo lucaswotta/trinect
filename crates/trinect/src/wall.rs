@@ -7,6 +7,7 @@
 //! nothing keeps talking to the servers once it is gone.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use eframe::egui::{self, ColorImage, Rect, Sense, TextureHandle, TextureOptions,
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use trinect_rfb::{Changes, Event, Session};
+use trinect_rfb::{Changes, Event, Framebuffer, Session};
 use trinect_ssh::{HostKeyPrompt, Link};
 
 use crate::catalog::Connection;
@@ -23,6 +24,7 @@ use crate::failure::{Failed, Reason};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::Preferences;
+use crate::snapshot::{self, Snapshot};
 use crate::style;
 use crate::target::{Jump, Secrets, Target};
 use crate::theme;
@@ -176,6 +178,47 @@ struct TileState {
     failed: Option<Failed>,
     /// The automatic try after `failed`: when it starts and its number.
     next_try: Option<(Instant, usize)>,
+    /// The screens of the latest session and of the last one the server
+    /// drew on, oldest first. They outlive a lost session, so the catalog
+    /// card still gets the last picture when the wall closes on a screen
+    /// that failed or is trying again.
+    screens: Vec<LastScreen>,
+}
+
+impl TileState {
+    fn keep_screen(&mut self, screen: LastScreen) {
+        self.screens.retain(LastScreen::painted);
+        let older = self.screens.len().saturating_sub(1);
+        self.screens.drain(..older);
+        self.screens.push(screen);
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        self.screens.iter().rev().find_map(LastScreen::snapshot)
+    }
+}
+
+#[derive(Clone)]
+struct LastScreen {
+    framebuffer: Arc<Mutex<Framebuffer>>,
+    painted: Arc<AtomicBool>,
+}
+
+impl LastScreen {
+    fn painted(&self) -> bool {
+        self.painted.load(Ordering::Relaxed)
+    }
+
+    /// The picture for the catalog card; `None` until the server drew.
+    fn snapshot(&self) -> Option<Snapshot> {
+        if !self.painted() {
+            return None;
+        }
+        let fb = self.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
+        (width > 0 && height > 0)
+            .then(|| Snapshot::from_framebuffer(fb.rgba(), width, height, snapshot::now()))
+    }
 }
 
 struct Tile {
@@ -193,6 +236,11 @@ impl Drop for Tile {
 }
 
 impl Tile {
+    fn snapshot(&self) -> Option<(String, Snapshot)> {
+        let snapshot = self.state.lock().expect("tile lock poisoned").snapshot()?;
+        Some((self.connection.id.clone(), snapshot))
+    }
+
     fn cell_state(&self) -> CellState {
         let state = self.state.lock().expect("tile lock poisoned");
         match (&state.failed, &state.session) {
@@ -217,11 +265,13 @@ pub struct WallView {
     rate: WallRate,
     tiles: Vec<Tile>,
     focus: Option<String>,
+    /// Last pictures of the screens taken off, for the catalog cards.
+    kept: Vec<(String, Snapshot)>,
 }
 
 impl WallView {
     pub fn new(runtime: Handle, prompt: HostKeyPrompt, rate: WallRate) -> Self {
-        Self { runtime, prompt, rate, tiles: Vec::new(), focus: None }
+        Self { runtime, prompt, rate, tiles: Vec::new(), focus: None, kept: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -301,17 +351,35 @@ impl WallView {
         self.tiles.push(Tile { connection, jump: None, state, task, texture: None });
     }
 
-    /// Takes one screen off and closes its connection.
+    /// Takes one screen off and closes its connection, keeping its last
+    /// picture for [`Self::take_pictures`].
     pub fn remove(&mut self, id: &str) {
+        let picture = self.tiles.iter().filter(|tile| tile.connection.id == id).find_map(Tile::snapshot);
+        self.kept.extend(picture);
         self.tiles.retain(|tile| tile.connection.id != id);
         if self.focus.as_deref() == Some(id) {
             self.focus = None;
         }
     }
 
+    /// The last pictures of the screens taken off since the previous call.
+    pub fn take_pictures(&mut self) -> Vec<(String, Snapshot)> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// Closes every screen and returns the last picture of each one that
+    /// showed something; one that never did keeps the card's old picture.
+    pub fn close(mut self) -> Vec<(String, Snapshot)> {
+        let mut pictures = self.take_pictures();
+        pictures.extend(self.tiles.iter().filter_map(Tile::snapshot));
+        pictures
+    }
+
     fn reconnect(&mut self, ctx: &egui::Context, prefs: &Preferences, index: usize) {
-        let state = Arc::new(Mutex::new(TileState::default()));
         let tile = &self.tiles[index];
+        // Carried over so a try that never draws still leaves the old picture.
+        let screens = tile.state.lock().expect("tile lock poisoned").screens.clone();
+        let state = Arc::new(Mutex::new(TileState { screens, ..TileState::default() }));
         let task = self.spawn(ctx, &tile.connection, tile.jump.clone(), prefs, &state);
         let tile = &mut self.tiles[index];
         tile.state = state;
@@ -849,8 +917,13 @@ async fn open_tile(
     let repaint_delay = options.update_interval.unwrap_or_default().min(MAX_REPAINT_DELAY);
     let events_ctx = ctx.clone();
     let (lost_tx, lost_rx) = mpsc::unbounded_channel();
+    let painted = Arc::new(AtomicBool::new(false));
+    let drawn = painted.clone();
     let on_event = move |event| match event {
-        Event::FramebufferUpdated => events_ctx.request_repaint_after(repaint_delay),
+        Event::FramebufferUpdated => {
+            drawn.store(true, Ordering::Relaxed);
+            events_ctx.request_repaint_after(repaint_delay)
+        }
         Event::Disconnected(error) => {
             let failed = match error {
                 Some(error) => Failed::new(Reason::of_vnc(&error), crate::failure::vnc_error(&error)),
@@ -859,8 +932,8 @@ async fn open_tile(
             let _ = lost_tx.send(failed);
         }
         // Without `reconnect` the session never tries again by itself.
-        Event::Reconnecting { .. } | Event::Reconnected | Event::GaveUp { .. } => {}
-        Event::CursorChanged | Event::Bell | Event::CutText(_) => {}
+        Event::Reconnecting { .. } | Event::Reconnected { .. } | Event::GaveUp { .. } => {}
+        Event::CursorChanged | Event::Bell | Event::CutText(_) | Event::CutTextTooLong { .. } => {}
     };
     // A changed key fails the tile with its reason; the dialog to remove
     // the old key belongs to a session tab.
@@ -880,6 +953,7 @@ async fn open_tile(
     })?;
     if let Some(state) = state.upgrade() {
         let mut state = state.lock().expect("tile lock poisoned");
+        state.keep_screen(LastScreen { framebuffer: session.framebuffer.clone(), painted });
         state.session = Some(session);
         state.failed = None;
     }
@@ -956,9 +1030,22 @@ pub struct Candidate {
     pub id: String,
     pub name: String,
     pub host: String,
+    pub tags: Vec<String>,
     /// Down at the last check, or its tab failed: unchecked, with a warning.
     pub down: Option<String>,
+    /// Answered at the last check, for "Only the ones up".
+    pub up: bool,
     pub checked: bool,
+}
+
+impl Candidate {
+    /// `needle` is already lowercase.
+    fn matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.name.to_lowercase().contains(needle)
+            || self.host.to_lowercase().contains(needle)
+            || self.tags.iter().any(|tag| tag.to_lowercase().contains(needle))
+    }
 }
 
 /// The Open in the wall (or Add to the wall) dialog.
@@ -970,26 +1057,86 @@ pub struct WallAsk {
     /// dialog chooses the rate.
     pub existing: Option<usize>,
     pub rate: WallRate,
+    /// Narrows the list by name, host or tag.
+    pub filter: String,
+    /// The row a Shift+click checks or unchecks from.
+    anchor: Option<usize>,
+    /// The last bulk check stopped at the limit.
+    limited: bool,
 }
 
 impl WallAsk {
     /// The first ones that fit come checked, unless they were down.
     pub fn new(
-        candidates: Vec<(String, String, String, Option<String>)>,
+        mut candidates: Vec<Candidate>,
         skipped: usize,
         existing: Option<usize>,
         rate: WallRate,
     ) -> Self {
         let room = WALL_MAX - existing.unwrap_or(0);
-        let candidates = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, name, host, down))| {
-                let checked = index < room && down.is_none();
-                Candidate { id, name, host, down, checked }
-            })
-            .collect();
-        Self { candidates, skipped, existing, rate }
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            candidate.checked = index < room && candidate.down.is_none();
+        }
+        Self { candidates, skipped, existing, rate, filter: String::new(), anchor: None, limited: false }
+    }
+
+    /// The rows the filter leaves, by index.
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        (0..self.candidates.len()).filter(|&index| self.candidates[index].matches(&needle)).collect()
+    }
+
+    /// Sets the shown rows of `rows` to `checked`, checking only while the
+    /// wall has room; the rows that did not fit stay unchecked.
+    fn set_rows(&mut self, rows: impl IntoIterator<Item = usize>, checked: impl Fn(&Candidate) -> bool) {
+        let mut total = self.total();
+        self.limited = false;
+        for index in rows {
+            let candidate = &mut self.candidates[index];
+            let wanted = checked(candidate);
+            if wanted == candidate.checked {
+                continue;
+            }
+            if wanted && total >= WALL_MAX {
+                self.limited = true;
+                continue;
+            }
+            candidate.checked = wanted;
+            if wanted { total += 1 } else { total -= 1 }
+        }
+    }
+
+    /// Checks the shown rows in order until the wall is full.
+    pub fn check_all(&mut self) {
+        self.set_rows(self.visible(), |_| true);
+    }
+
+    pub fn uncheck_all(&mut self) {
+        self.set_rows(self.visible(), |_| false);
+    }
+
+    /// Checks only the shown rows that answered at the last check.
+    pub fn check_up(&mut self) {
+        let visible = self.visible();
+        // Unchecking first frees the room the ones up need.
+        self.set_rows(visible.iter().copied(), |candidate| candidate.checked && candidate.up);
+        self.set_rows(visible, |candidate| candidate.up);
+    }
+
+    /// Records a click on `index`; with Shift the shown rows since the
+    /// previous click take its new state.
+    pub fn clicked(&mut self, index: usize, shift: bool) {
+        self.limited = false;
+        let Some(anchor) = self.anchor.filter(|_| shift) else {
+            self.anchor = Some(index);
+            return;
+        };
+        let checked = self.candidates[index].checked;
+        let (low, high) = (anchor.min(index), anchor.max(index));
+        let rows: Vec<_> = self.visible().into_iter().filter(|row| (low..=high).contains(row)).collect();
+        // The clicked row already changed and holds its place in the count.
+        self.set_rows(rows, |_| checked);
+        self.anchor = Some(index);
     }
 
     pub fn checked(&self) -> Vec<String> {
@@ -1004,6 +1151,27 @@ impl WallAsk {
 
     fn total(&self) -> usize {
         self.checked().len() + self.existing.unwrap_or(0)
+    }
+
+    /// The filter field and the buttons that check many rows at once.
+    fn tools_ui(&mut self, ui: &mut egui::Ui) {
+        let edit = egui::TextEdit::singleline(&mut self.filter).hint_text(t!("wall-ask-filter"));
+        components::form_field(ui, edit.desired_width(ui.available_width()), false);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = style::SPACE_2;
+            let check_all = components::button(t!("wall-ask-check-all")).small();
+            if ui.add(check_all).on_hover_text(t!("wall-ask-check-all-hint", max = WALL_MAX)).clicked() {
+                self.check_all();
+            }
+            let check_up = components::button(t!("wall-ask-check-up")).small();
+            if ui.add(check_up).on_hover_text(t!("wall-ask-check-up-hint")).clicked() {
+                self.check_up();
+            }
+            let uncheck_all = components::button(t!("wall-ask-uncheck-all")).small();
+            if ui.add(uncheck_all).on_hover_text(t!("wall-ask-uncheck-all-hint")).clicked() {
+                self.uncheck_all();
+            }
+        });
     }
 
     /// Draws the dialog; `Some(true)` opens the checked ones, `Some(false)`
@@ -1025,6 +1193,7 @@ impl WallAsk {
                 };
                 components::note(ui, &note);
                 let theme = theme::current(ui.ctx());
+                self.tools_ui(ui);
                 let list = egui::Frame::NONE
                     .stroke(egui::Stroke::new(style::STROKE_THIN, theme.border.color32()))
                     .corner_radius(style::RADIUS_M)
@@ -1036,10 +1205,19 @@ impl WallAsk {
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.spacing_mut().interact_size.y = style::CONTROL_HEIGHT_SMALL;
-                            for candidate in &mut self.candidates {
+                            let visible = self.visible();
+                            if visible.is_empty() {
+                                ui.weak(t!("wall-ask-no-match"));
+                            }
+                            let mut click = None;
+                            for index in visible {
+                                let candidate = &mut self.candidates[index];
                                 ui.horizontal(|ui| {
                                     ui.set_height(style::CONTROL_HEIGHT_SMALL);
-                                    ui.checkbox(&mut candidate.checked, "");
+                                    let checkbox = ui.checkbox(&mut candidate.checked, "");
+                                    if checkbox.on_hover_text(t!("wall-ask-range-hint")).clicked() {
+                                        click = Some(index);
+                                    }
                                     ui.label(
                                         egui::RichText::new(&candidate.name)
                                             .strong()
@@ -1061,9 +1239,17 @@ impl WallAsk {
                                     });
                                 });
                             }
+                            if let Some(index) = click {
+                                let shift = ui.input(|input| input.modifiers.shift);
+                                self.clicked(index, shift);
+                            }
                         },
                     );
                 });
+                if self.limited {
+                    let text = egui::RichText::new(t!("wall-ask-limited", max = WALL_MAX));
+                    ui.add(egui::Label::new(text.color(theme.warn.color32())).wrap());
+                }
                 if self.skipped > 0 {
                     components::note(ui, &t!("wall-ask-skipped", count = self.skipped));
                 }
@@ -1213,13 +1399,104 @@ mod tests {
         assert_eq!(WallRate::Half.interval(), Duration::from_secs(2));
     }
 
-    fn candidate(index: usize, down: bool) -> (String, String, String, Option<String>) {
-        (
-            format!("c{index}"),
-            format!("Estação {index}"),
-            format!("10.0.0.{index}"),
-            down.then(|| "fora do ar".into()),
-        )
+    fn candidate(index: usize, down: bool) -> Candidate {
+        Candidate {
+            id: format!("c{index}"),
+            name: format!("Estação {index}"),
+            host: format!("10.0.0.{index}"),
+            tags: vec![if index.is_multiple_of(2) { "Caixa" } else { "Balcão" }.into()],
+            down: down.then(|| "fora do ar".into()),
+            up: !down,
+            checked: false,
+        }
+    }
+
+    fn ids(indexes: impl IntoIterator<Item = usize>) -> Vec<String> {
+        indexes.into_iter().map(|index| format!("c{index}")).collect()
+    }
+
+    #[test]
+    fn check_all_stops_at_the_limit_and_says_so() {
+        let mut ask =
+            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.uncheck_all();
+        assert!(ask.checked().is_empty());
+        ask.check_all();
+        assert_eq!(ask.checked(), ids(0..WALL_MAX));
+        assert!(ask.limited);
+        assert_eq!(ask.over(), None);
+
+        // Adding to a wall with 7 screens: only 2 more fit.
+        let mut ask =
+            WallAsk::new((0..5).map(|index| candidate(index, false)).collect(), 0, Some(7), WallRate::One);
+        ask.uncheck_all();
+        assert!(!ask.limited);
+        ask.check_all();
+        assert_eq!(ask.checked(), ids(0..2));
+    }
+
+    #[test]
+    fn the_filter_narrows_by_name_host_or_tag_and_the_buttons_act_on_what_it_shows() {
+        let mut ask =
+            WallAsk::new((0..6).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.filter = "balcão".into();
+        assert_eq!(ask.visible(), [1, 3, 5]);
+        ask.filter = " 10.0.0.4 ".into();
+        assert_eq!(ask.visible(), [4]);
+        ask.filter = "ESTAÇÃO 2".into();
+        assert_eq!(ask.visible(), [2]);
+
+        ask.filter = "caixa".into();
+        ask.uncheck_all();
+        assert_eq!(ask.checked(), ids([1, 3, 5]));
+        ask.filter.clear();
+        ask.uncheck_all();
+        assert!(ask.checked().is_empty());
+    }
+
+    #[test]
+    fn only_the_ones_up_skips_the_down_and_the_unchecked() {
+        let mut candidates: Vec<_> = (0..12).map(|index| candidate(index, index % 3 == 0)).collect();
+        // Never checked: neither down nor up.
+        candidates[1].up = false;
+        let mut ask = WallAsk::new(candidates, 0, None, WallRate::One);
+        ask.check_all();
+        ask.check_up();
+        assert_eq!(ask.checked(), ids([2, 4, 5, 7, 8, 10, 11]));
+        assert!(!ask.limited);
+    }
+
+    #[test]
+    fn shift_click_sets_the_range_since_the_last_click_within_the_limit() {
+        let mut ask =
+            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+        ask.uncheck_all();
+        ask.candidates[2].checked = true;
+        ask.clicked(2, false);
+        ask.candidates[5].checked = true;
+        ask.clicked(5, true);
+        assert_eq!(ask.checked(), ids(2..=5));
+
+        // Unchecking with Shift clears the range back to the last click.
+        ask.candidates[3].checked = false;
+        ask.clicked(3, true);
+        assert_eq!(ask.checked(), ids([2]));
+
+        // A range past the limit checks only what fits.
+        ask.candidates[11].checked = true;
+        ask.clicked(11, true);
+        assert_eq!(ask.checked().len(), WALL_MAX);
+        assert!(ask.limited);
+        assert_eq!(ask.over(), None);
+
+        // Rows hidden by the filter stay as they were.
+        ask.uncheck_all();
+        ask.filter = "caixa".into();
+        ask.candidates[0].checked = true;
+        ask.clicked(0, false);
+        ask.candidates[6].checked = true;
+        ask.clicked(6, true);
+        assert_eq!(ask.checked(), ids([0, 2, 4, 6]));
     }
 
     #[test]
@@ -1280,6 +1557,59 @@ mod tests {
         assert_eq!(wall.len(), 2);
         drop(wall);
         assert!(peers.iter_mut().all(closed));
+    }
+
+    /// A screen the size of `width` by 1, drawn by the server or not.
+    fn screen(width: u16, painted: bool) -> LastScreen {
+        LastScreen {
+            framebuffer: Arc::new(Mutex::new(Framebuffer::new(width, 1))),
+            painted: Arc::new(AtomicBool::new(painted)),
+        }
+    }
+
+    fn give(wall: &WallView, id: &str, screen: LastScreen) {
+        let tile = wall.tiles.iter().find(|tile| tile.connection.id == id).unwrap();
+        tile.state.lock().unwrap().keep_screen(screen);
+    }
+
+    fn widths(pictures: &[(String, Snapshot)]) -> Vec<(&str, usize)> {
+        pictures.iter().map(|(id, picture)| (id.as_str(), picture.width)).collect()
+    }
+
+    #[test]
+    fn closing_the_wall_keeps_the_picture_of_every_screen_that_showed_something() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut wall = WallView::new(runtime.handle().clone(), no_prompt(), WallRate::One);
+        for id in ["drawn", "blank", "never", "lost", "off"] {
+            wall.add_task(vnc_connection(id), std::future::pending());
+        }
+        give(&wall, "drawn", screen(4, true));
+        // Connected but the server never drew: the card keeps its picture.
+        give(&wall, "blank", screen(4, false));
+        // Drew, then a new try that has not drawn yet: the old screen counts.
+        give(&wall, "lost", screen(6, true));
+        give(&wall, "lost", screen(8, false));
+        give(&wall, "off", screen(2, true));
+
+        wall.remove("off");
+        assert_eq!(widths(&wall.take_pictures()), [("off", 2)]);
+        assert!(wall.take_pictures().is_empty());
+
+        let pictures = wall.close();
+        assert_eq!(widths(&pictures), [("drawn", 4), ("lost", 6)]);
+    }
+
+    #[test]
+    fn a_new_try_that_draws_replaces_the_old_picture_and_only_two_are_held() {
+        let mut state = TileState::default();
+        state.keep_screen(screen(6, true));
+        state.keep_screen(screen(8, false));
+        state.keep_screen(screen(10, false));
+        // The unpainted try in between is dropped; the painted one stays.
+        assert_eq!(state.screens.len(), 2);
+        assert_eq!(state.snapshot().unwrap().width, 6);
+        state.screens.last().unwrap().painted.store(true, Ordering::Relaxed);
+        assert_eq!(state.snapshot().unwrap().width, 10);
     }
 
     const SHORT: [Duration; 3] =

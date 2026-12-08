@@ -8,6 +8,8 @@ pub mod osc7;
 pub mod palette;
 mod view;
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -15,7 +17,7 @@ use std::time::SystemTime;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Config as TermConfig;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -114,6 +116,9 @@ pub enum TabStatus {
     Opening,
     Open,
     Closed(String),
+    /// The SSH connection did not open the shell or dropped it; the tab
+    /// can open a new shell in place.
+    Lost(String),
 }
 
 /// What the I/O task and the UI share for one tab.
@@ -123,7 +128,13 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     /// The directory last reported by OSC 7, for the SFTP column.
     cwd: Mutex<Option<String>>,
+    /// The value of [`SHELL_TAG`] in the shell's environment, which finds
+    /// its process on the server when the shell does not report OSC 7.
+    tag: String,
 }
+
+/// Under `LC_`, which OpenSSH servers accept from the client by default.
+pub const SHELL_TAG: &str = "LC_TRINECT_TAB";
 
 /// A poisoned lock only means a panic elsewhere; the terminal state is
 /// still drawable.
@@ -159,6 +170,7 @@ impl Tab {
             status: Mutex::new(TabStatus::Opening),
             title,
             cwd: Mutex::new(None),
+            tag: format!("{:016x}", RandomState::new().build_hasher().finish()),
         });
         let pty = pty_size(size, pixels);
         runtime.spawn(run(link, Arc::clone(&shared), receiver, pty, ctx.clone()));
@@ -174,7 +186,7 @@ impl Tab {
     fn label(&self) -> String {
         let label = t!("terminal-tab-title", number = self.number, title = self.title());
         match self.status() {
-            TabStatus::Closed(_) => t!("terminal-tab-closed", title = label),
+            TabStatus::Closed(_) | TabStatus::Lost(_) => t!("terminal-tab-closed", title = label),
             _ => label,
         }
     }
@@ -185,6 +197,10 @@ impl Tab {
 
     pub fn cwd(&self) -> Option<String> {
         lock(&self.shared.cwd).clone()
+    }
+
+    pub fn tag(&self) -> String {
+        self.shared.tag.clone()
     }
 
     /// Resizes the emulator at once and tells the server, which sends
@@ -242,14 +258,17 @@ async fn run(
         *lock(&shared.status) = status;
         ctx.request_repaint();
     };
-    let opened = match link.connection().await {
-        Ok(connection) => connection.shell(TERM, size).await,
-        Err(error) => Err(error),
+    let connection = link.connection().await;
+    let opened = match &connection {
+        Ok(connection) => {
+            connection.shell(TERM, size, &[(SHELL_TAG, &shared.tag)]).await.map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
     };
     let (mut reader, writer) = match opened {
         Ok(shell) => shell,
         Err(error) => {
-            return set_status(TabStatus::Closed(t!("terminal-not-opened", error = error.to_string())));
+            return set_status(TabStatus::Lost(t!("terminal-not-opened", error = error)));
         }
     };
     set_status(TabStatus::Open);
@@ -301,6 +320,8 @@ async fn run(
     if let Some(file) = log {
         let _ = file.finish();
     }
+    let closed = connection.as_ref().is_ok_and(|connection| connection.is_closed());
+    let lost = went_with_connection(ended.is_some(), reader.exit_status(), closed);
     let reason = match (ended, reader.exit_status()) {
         (Some(error), _) => t!("terminal-connection-lost", error = error),
         (None, Some(code)) => t!("terminal-shell-exited-code", code = code),
@@ -310,7 +331,15 @@ async fn run(
         Some(error) => t!("terminal-reason-and-error", reason = reason, error = error),
         None => reason,
     };
-    set_status(TabStatus::Closed(reason));
+    set_status(if lost { TabStatus::Lost(reason) } else { TabStatus::Closed(reason) });
+}
+
+/// Whether a shell that ended went with the connection, and so opens again
+/// when the host comes back: its writer failed, or its channel closed
+/// without an exit status together with the connection. `exit` or a
+/// shell that reported its status stays closed.
+fn went_with_connection(write_failed: bool, exit_status: Option<u32>, connection_closed: bool) -> bool {
+    write_failed || (exit_status.is_none() && connection_closed)
 }
 
 /// The terminal column of a session.
@@ -325,6 +354,11 @@ pub struct TerminalColumn {
     error: Option<String>,
     /// "+" was clicked in the bar; the tab opens with the size of the body.
     new_tab: bool,
+    /// The tabs that lost their shell open a new one with the size of the
+    /// body.
+    reopen: bool,
+    /// Typed with Enter in the tab `new_tab` opens.
+    new_tab_command: Option<String>,
     /// Saved commands for this connection, set by the app every frame.
     pub saved: Vec<SavedCommand>,
     /// What the bar asked this frame, returned by `show`.
@@ -449,6 +483,8 @@ impl TerminalColumn {
             settings: None,
             error: None,
             new_tab: false,
+            reopen: false,
+            new_tab_command: None,
             saved: Vec::new(),
             request: None,
         }
@@ -457,6 +493,22 @@ impl TerminalColumn {
     /// The working directory of the active tab, when its shell reports it.
     pub fn cwd(&self) -> Option<String> {
         self.tabs.get(self.active).and_then(Tab::cwd)
+    }
+
+    /// Opens a new shell in each tab whose shell went with the connection,
+    /// once the column is drawn.
+    pub fn reopen_lost(&mut self) {
+        self.reopen = true;
+    }
+
+    #[cfg(test)]
+    pub fn reopening(&self) -> bool {
+        self.reopen
+    }
+
+    /// The [`SHELL_TAG`] of the active tab's shell.
+    pub fn shell_tag(&self) -> Option<String> {
+        self.tabs.get(self.active).map(Tab::tag)
     }
 
     /// Gives the keyboard to the active terminal, for F6.
@@ -609,6 +661,13 @@ impl TerminalColumn {
         }
     }
 
+    /// Opens a tab that runs `command`, as "Acompanhar log" of the SFTP
+    /// column asks.
+    pub fn run_in_new_tab(&mut self, command: String) {
+        self.new_tab = true;
+        self.new_tab_command = Some(command);
+    }
+
     /// Writes `command` at the prompt of the active tab; `run` adds Enter.
     pub fn type_command(&mut self, command: &str, run: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -658,6 +717,14 @@ impl TerminalColumn {
 
         let font = view::TermFont::new(ui.ctx(), settings.font_size);
         let (size, pixels) = view::grid_for(available.size(), &font);
+        if std::mem::take(&mut self.reopen) {
+            for tab in &mut self.tabs {
+                if matches!(tab.status(), TabStatus::Lost(_)) {
+                    let link = Arc::clone(&self.link);
+                    *tab = Tab::open(tab.number, link, &self.runtime, ui.ctx(), settings, size, pixels);
+                }
+            }
+        }
         if new_tab {
             let tab = Tab::open(
                 self.next_number,
@@ -672,6 +739,10 @@ impl TerminalColumn {
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
             self.tabs[self.active].view.focus_next_frame();
+            // Queued until the shell starts, which then reads it.
+            if let Some(command) = self.new_tab_command.take() {
+                self.type_command(&command, true);
+            }
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             empty_state(ui, body);
@@ -690,11 +761,15 @@ impl TerminalColumn {
             self.error = tab.set_log(&self.session_name, true).err();
         }
         if let Some(path) = sftp_drop(ui, available) {
-            let _ = commands.send(Command::Write(format!("{} ", shell_quote(&path.0)).into_bytes()));
+            // As a paste, so the name lands as text even where the shell
+            // has no `$'...'`.
+            let bracketed = lock(&shared.term).mode().contains(TermMode::BRACKETED_PASTE);
+            let text = format!("{} ", shell_quote(&path.0));
+            let _ = commands.send(Command::Write(keys::paste_bytes(&text, bracketed)));
         }
-        if let TabStatus::Opening | TabStatus::Closed(_) = &status {
+        if let TabStatus::Opening | TabStatus::Closed(_) | TabStatus::Lost(_) = &status {
             let text = match &status {
-                TabStatus::Closed(reason) => reason.clone(),
+                TabStatus::Closed(reason) | TabStatus::Lost(reason) => reason.clone(),
                 _ => t!("terminal-opening"),
             };
             let area = body;
@@ -835,5 +910,16 @@ mod tests {
         drop(commands);
         assert_eq!(receiver.try_recv().err(), Some(tokio::sync::mpsc::error::TryRecvError::Disconnected));
         proxy.send_event(TermEvent::PtyWrite("ignored".into()));
+    }
+
+    #[test]
+    fn a_shell_that_went_with_the_connection_is_lost_not_closed() {
+        // A reboot: the channel closes with the connection, no status.
+        assert!(went_with_connection(false, None, true));
+        assert!(went_with_connection(true, None, false));
+        // `exit` reports a status; a shell closed by the server alone
+        // leaves the connection up.
+        assert!(!went_with_connection(false, Some(0), true));
+        assert!(!went_with_connection(false, None, false));
     }
 }

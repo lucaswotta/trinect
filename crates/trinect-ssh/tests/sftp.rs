@@ -8,7 +8,8 @@
 //!
 //! The 1 GB tests pause the container in the middle of the transfer, which
 //! drops the SSH connection on its keepalive, and check the sha256 after the
-//! queue resumes.
+//! queue resumes. `TRINECT_SFTP_MB` makes the file smaller where disk or
+//! time are short, as in the CI.
 
 mod common;
 
@@ -22,7 +23,6 @@ use trinect_ssh::transfer::{Direction, Job, JobState, Request};
 use trinect_ssh::{Config, Connection, EntryKind, Link, Transfers};
 
 const REMOTE_DIR: &str = "/home/ops/sftp-test";
-const SIZE_MB: u64 = 1024;
 // The tests run in parallel, each in a folder of its own.
 const PART_DIR: &str = "/home/ops/sftp-test-part";
 const WRITE_DIR: &str = "/home/ops/sftp-test-write";
@@ -30,6 +30,10 @@ const WRITE_DIR: &str = "/home/ops/sftp-test-write";
 fn sshd_config(dir: &TempDir) -> Config {
     let port = std::env::var("TRINECT_SSHD_PORT").map_or(2222, |port| port.parse().unwrap());
     Config { key_file: Some(fixture("id_ed25519")), ..config(port, dir) }
+}
+
+fn size_mb() -> u64 {
+    std::env::var("TRINECT_SFTP_MB").map_or(1024, |size| size.parse().unwrap())
 }
 
 fn container() -> String {
@@ -96,7 +100,7 @@ async fn openssh_sftp_lists_and_changes_files() {
 
     // The shell and SFTP share the connection.
     let size = trinect_ssh::PtySize { cols: 80, rows: 24, width: 640, height: 384 };
-    connection.shell("xterm-256color", size).await.unwrap();
+    connection.shell("xterm-256color", size, &[]).await.unwrap();
     sftp.list("/").await.unwrap();
 }
 
@@ -104,7 +108,7 @@ async fn openssh_sftp_lists_and_changes_files() {
 /// of the file. Returns the job as it ended and whether it was seen
 /// retrying.
 async fn run_with_drop(transfers: &Transfers, id: u64) -> (Job, bool) {
-    let third = SIZE_MB * 1024 * 1024 / 3;
+    let third = size_mb() * 1024 * 1024 / 3;
     let mut paused_at: Option<Instant> = None;
     let mut unpaused = false;
     let mut retried = false;
@@ -126,7 +130,9 @@ async fn run_with_drop(transfers: &Transfers, id: u64) -> (Job, bool) {
                 docker(&["pause", &container()]);
                 paused_at = Some(Instant::now());
             }
-            Some(at) if !unpaused && at.elapsed() > Duration::from_secs(8) => {
+            // Longer than the six unanswered keepalives 5 s apart that a
+            // connection survives, so the link does drop.
+            Some(at) if !unpaused && at.elapsed() > Duration::from_secs(40) => {
                 docker(&["unpause", &container()]);
                 unpaused = true;
             }
@@ -145,7 +151,8 @@ async fn openssh_transfers_1gb_resume_after_the_link_drops() {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
     remote_sh(&format!(
-        "rm -rf {REMOTE_DIR}; mkdir -p {REMOTE_DIR} && dd if=/dev/urandom of={REMOTE_DIR}/grande.bin bs=1048576 count={SIZE_MB}"
+        "rm -rf {REMOTE_DIR}; mkdir -p {REMOTE_DIR} && dd if=/dev/urandom of={REMOTE_DIR}/grande.bin bs=1048576 count={}",
+        size_mb()
     ));
     let remote_sum = sha256_remote(&format!("{REMOTE_DIR}/grande.bin"));
 
@@ -163,7 +170,7 @@ async fn openssh_transfers_1gb_resume_after_the_link_drops() {
     println!("download: {:?} em {:?}, retomado de {:?}", job.state, started.elapsed(), job.resumed_from);
     assert_eq!(job.state, JobState::Done);
     assert!(retried, "a queda não interrompeu o download");
-    assert!(job.resumed_from.is_some_and(|offset| offset > SIZE_MB * 1024 * 1024 / 3));
+    assert!(job.resumed_from.is_some_and(|offset| offset > size_mb() * 1024 * 1024 / 3));
     assert_eq!(sha256_local(&local), remote_sum);
     assert!(!work.join("grande.bin.part").exists());
 

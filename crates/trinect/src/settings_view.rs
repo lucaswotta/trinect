@@ -26,6 +26,9 @@ const APP_NAME: &str = "trinect";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// Written by cargo about in release.yml, with the notices of the crates
+/// and fonts the binary carries.
+const THIRD_PARTY_LICENSES: &str = "THIRD-PARTY-LICENSES.html";
 
 /// Sizes of the terminal font offered, as the mockup's select.
 const TERMINAL_SIZES: [f32; 4] = [12.0, 13.0, 14.0, 16.0];
@@ -74,6 +77,10 @@ pub struct SettingsView {
     commands_changed: bool,
     /// Name of the command deleted this frame, for the app to offer Undo.
     command_deleted: Option<String>,
+    /// What is typed in the filter of the saved commands.
+    command_filter: String,
+    /// Index of the saved command being edited under the list.
+    command_open: Option<usize>,
     /// The team being synced, set by the app before `show`.
     pub team_syncing: Option<String>,
     /// The last sync that failed: team id and the reason, shown in its row.
@@ -427,13 +434,8 @@ impl SettingsView {
             components::section_title(ui, &t!("settings-check-title"));
             components::form_grid(ui, "check", |ui| {
                 components::form_label(ui, &t!("settings-check-when"));
-                components::checkbox(
-                    ui,
-                    &mut prefs.periodic_check,
-                    t!("settings-check-periodic", minutes = crate::port_check::EVERY.as_secs() / 60),
-                );
+                note_box(ui, &t!("settings-check-manual-hint"));
                 ui.end_row();
-                components::form_hint(ui, &t!("settings-check-manual-hint"));
                 components::form_label(ui, &t!("settings-check-what"));
                 note_box(ui, &t!("settings-check-what-text"));
                 ui.end_row();
@@ -451,7 +453,6 @@ impl SettingsView {
                     &t!(
                         "settings-check-cost-text",
                         count = catalog.connections.len(),
-                        minutes = crate::port_check::EVERY.as_secs() / 60,
                         ports = ports,
                         parallel = crate::port_check::MAX_PARALLEL
                     ),
@@ -835,7 +836,9 @@ impl SettingsView {
         }
     }
 
-    /// `commandsPane` of the mockup: a card per saved command.
+    /// `commandsPane` of the mockup, as a list that keeps its height with
+    /// any number of commands: a filter, a row per command grouped by
+    /// scope, and the card of the one picked under it.
     fn commands_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) {
         let theme = theme::current(ui.ctx());
         components::note(ui, &t!("settings-commands-note"));
@@ -845,95 +848,194 @@ impl SettingsView {
         let scope_label = |scope: &str| {
             if scope.is_empty() { t!("terminal-commands-all") } else { scope.replace('/', " / ") }
         };
+        if self.command_open.is_some_and(|index| index >= catalog.commands.len()) {
+            self.command_open = None;
+        }
         let mut delete = None;
         let mut changed = false;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = style::SPACE_2;
-            for (index, command) in catalog.commands.iter_mut().enumerate() {
+        if !catalog.commands.is_empty() {
+            let edit = egui::TextEdit::singleline(&mut self.command_filter)
+                .hint_text(t!("settings-commands-filter"));
+            components::small_field(ui, edit, HOST_KEYS_FILTER_WIDTH);
+            let rows = command_rows(&catalog.commands, &self.command_filter);
+            if rows.is_empty() {
+                components::note(ui, &t!("settings-commands-none"));
+            } else {
+                let line = egui::Stroke::new(style::STROKE_THIN, theme.border.color32());
                 egui::Frame::new()
-                    .stroke(egui::Stroke::new(style::STROKE_THIN, theme.border.color32()))
+                    .stroke(line)
                     .corner_radius(egui::CornerRadius::same(style::RADIUS_M))
-                    .inner_margin(egui::Margin::same(style::SPACE_2 as i8))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        ui.horizontal(|ui| {
-                            let room =
-                                ui.available_width() - SCOPE_WIDTH - style::CONTROL_HEIGHT_SMALL - 12.0;
-                            let name = egui::TextEdit::singleline(&mut command.name)
-                                .font(egui::FontId::proportional(style::TEXT_CAPTION))
-                                .desired_width(room);
-                            changed |= components::field(ui, name, None).changed();
-                            egui::ComboBox::from_id_salt(("command-scope", index))
-                                .width(SCOPE_WIDTH)
-                                .height(f32::INFINITY)
-                                .selected_text(scope_label(&command.scope))
-                                .show_ui(ui, |ui| {
-                                    for scope in &scopes {
-                                        let label = scope_label(scope);
-                                        changed |= ui
-                                            .selectable_value(&mut command.scope, scope.clone(), label)
-                                            .changed();
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-commands")
+                            .max_height(COMMANDS_HEIGHT)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, 0.0);
+                                for index in rows {
+                                    let command = &catalog.commands[index];
+                                    let open = self.command_open == Some(index);
+                                    let scope = scope_label(&command.scope);
+                                    if command_row(ui, &theme, command, &scope, open).clicked() {
+                                        self.command_open = (!open).then_some(index);
                                     }
-                                });
-                            let hint = t!("settings-command-delete", name = command.name.as_str());
-                            if components::icon_button(ui, Icon::Trash, hint).clicked() {
-                                delete = Some(index);
-                            }
-                        });
-                        let line = egui::TextEdit::singleline(&mut command.command)
-                            .font(style::monospace(style::TEXT_CAPTION))
-                            .desired_width(f32::INFINITY);
-                        changed |= components::field(ui, line, None).changed();
-                        ui.horizontal(|ui| {
-                            let options =
-                                [(None, t!("settings-command-run")), (None, t!("settings-command-paste"))];
-                            let chosen = usize::from(command.paste);
-                            if let Some(picked) = components::segmented_small(
-                                ui,
-                                &options,
-                                chosen,
-                                &t!("settings-command-mode"),
-                            ) {
-                                changed |= command.paste != (picked == 1);
-                                command.paste = picked == 1;
-                            }
-                            let words = crate::multi_run::danger_words(&command.command);
-                            let hint = if command.paste {
-                                t!("settings-command-confirm-paste")
-                            } else if words.is_empty() {
-                                t!("settings-command-confirm-hint")
-                            } else {
-                                t!("settings-command-confirm-always", words = words.join(", "))
-                            };
-                            let mut checked = !command.paste && command.needs_confirm();
-                            let enabled = !command.paste && words.is_empty();
-                            let check = ui
-                                .add_enabled_ui(enabled, |ui| {
-                                    components::checkbox(ui, &mut checked, t!("settings-command-confirm"))
-                                })
-                                .inner;
-                            if check.on_hover_text(&hint).on_disabled_hover_text(&hint).changed() {
-                                command.confirm = checked;
-                                changed = true;
-                            }
-                        });
+                                }
+                            });
                     });
             }
-        });
+        }
+        if let Some(index) = self.command_open {
+            let command = &mut catalog.commands[index];
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(style::STROKE_THIN, theme.border.color32()))
+                .corner_radius(egui::CornerRadius::same(style::RADIUS_M))
+                .inner_margin(egui::Margin::same(style::SPACE_2 as i8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    ui.horizontal(|ui| {
+                        let room = ui.available_width() - SCOPE_WIDTH - style::CONTROL_HEIGHT_SMALL - 12.0;
+                        let name = egui::TextEdit::singleline(&mut command.name)
+                            .font(egui::FontId::proportional(style::TEXT_CAPTION))
+                            .desired_width(room);
+                        changed |= components::field(ui, name, None).changed();
+                        egui::ComboBox::from_id_salt(("command-scope", index))
+                            .width(SCOPE_WIDTH)
+                            .height(f32::INFINITY)
+                            .selected_text(scope_label(&command.scope))
+                            .show_ui(ui, |ui| {
+                                for scope in &scopes {
+                                    let label = scope_label(scope);
+                                    changed |= ui
+                                        .selectable_value(&mut command.scope, scope.clone(), label)
+                                        .changed();
+                                }
+                            });
+                        let hint = t!("settings-command-delete", name = command.name.as_str());
+                        if components::icon_button(ui, Icon::Trash, hint).clicked() {
+                            delete = Some(index);
+                        }
+                    });
+                    let line = egui::TextEdit::singleline(&mut command.command)
+                        .font(style::monospace(style::TEXT_CAPTION))
+                        .desired_width(f32::INFINITY);
+                    changed |= components::field(ui, line, None).changed();
+                    ui.horizontal(|ui| {
+                        let options =
+                            [(None, t!("settings-command-run")), (None, t!("settings-command-paste"))];
+                        let chosen = usize::from(command.paste);
+                        if let Some(picked) =
+                            components::segmented_small(ui, &options, chosen, &t!("settings-command-mode"))
+                        {
+                            changed |= command.paste != (picked == 1);
+                            command.paste = picked == 1;
+                        }
+                        let words = crate::multi_run::danger_words(&command.command);
+                        let hint = if command.paste {
+                            t!("settings-command-confirm-paste")
+                        } else if words.is_empty() {
+                            t!("settings-command-confirm-hint")
+                        } else {
+                            t!("settings-command-confirm-always", words = words.join(", "))
+                        };
+                        let mut checked = !command.paste && command.needs_confirm();
+                        let enabled = !command.paste && words.is_empty();
+                        let check = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                components::checkbox(ui, &mut checked, t!("settings-command-confirm"))
+                            })
+                            .inner;
+                        if check.on_hover_text(&hint).on_disabled_hover_text(&hint).changed() {
+                            command.confirm = checked;
+                            changed = true;
+                        }
+                    });
+                });
+        }
         if let Some(index) = delete {
             let gone = catalog.commands.remove(index);
             self.command_deleted = Some(gone.name);
+            self.command_open = None;
             changed = true;
         }
         components::note(ui, &t!("settings-commands-danger"));
         if ui.add(components::button(t!("settings-command-add")).icon(Icon::Plus)).clicked() {
             let name = t!("settings-command-new");
             catalog.commands.push(SavedCommand { name, ..Default::default() });
+            self.command_filter.clear();
+            self.command_open = Some(catalog.commands.len() - 1);
             changed = true;
         }
         self.commands_changed |= changed;
     }
+}
+
+/// Height of the list of saved commands: about eight rows.
+const COMMANDS_HEIGHT: f32 = 8.0 * COMMAND_ROW;
+const COMMAND_ROW: f32 = 30.0;
+
+/// The commands `filter` finds by name or text, those for every connection
+/// first and then group by group, each group in the order saved.
+fn command_rows(commands: &[SavedCommand], filter: &str) -> Vec<usize> {
+    let filter = filter.trim().to_lowercase();
+    let mut rows: Vec<usize> = (0..commands.len())
+        .filter(|&index| {
+            let command = &commands[index];
+            filter.is_empty()
+                || command.name.to_lowercase().contains(&filter)
+                || command.command.to_lowercase().contains(&filter)
+        })
+        .collect();
+    rows.sort_by(|&a, &b| commands[a].scope.cmp(&commands[b].scope));
+    rows
+}
+
+/// A row of the list: the name, its scope and the start of the command.
+fn command_row(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    command: &SavedCommand,
+    scope: &str,
+    open: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), COMMAND_ROW), egui::Sense::click());
+    if open || response.hovered() {
+        let fill = if open { theme.selection.color32() } else { theme.hover.color32() };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let inner = rect.shrink2(egui::vec2(12.0, 0.0));
+    let name_width = (inner.width() * 0.3).min(220.0);
+    let scope_width = SCOPE_WIDTH.min(inner.width() * 0.25);
+    let cells = [
+        (command.name.as_str(), style::proportional(style::TEXT_BODY), theme.text_strong, name_width),
+        (scope, style::proportional(style::TEXT_CAPTION), theme.text_weak, scope_width),
+        (
+            command.command.as_str(),
+            style::monospace(style::TEXT_CAPTION),
+            theme.text,
+            inner.width() - name_width - scope_width - 2.0 * style::SPACE_2,
+        ),
+    ];
+    let mut left = inner.left();
+    for (text, font, color, width) in cells {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(left, rect.top()),
+            egui::vec2(width.max(0.0), rect.height()),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.add(
+            egui::Label::new(egui::RichText::new(text).font(font).color(color.color32()))
+                .truncate()
+                .selectable(false),
+        );
+        left += width + style::SPACE_2;
+    }
+    let label = format!("{} · {scope}", command.name);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &label));
+    response.on_hover_text(&command.command)
 }
 
 /// Line height of the terminal preview, as the mockup's 12 px mono.
@@ -1047,6 +1149,15 @@ impl SettingsView {
         ui.horizontal_wrapped(|ui| {
             if ui.add(components::button(t!("settings-about-releases")).icon(Icon::External)).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{REPOSITORY}/releases")));
+            }
+            // Not found when run from cargo: only the packages carry it.
+            static NOTICES: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+                std::env::current_exe().ok().and_then(|exe| third_party_licenses(&exe))
+            });
+            if let Some(notices) = NOTICES.as_deref()
+                && ui.add(components::button(t!("settings-about-third-party")).icon(Icon::External)).clicked()
+            {
+                self.logs_error = open_folder(notices).err();
             }
             if ui.add(components::button(t!("settings-about-copy")).icon(Icon::Copy)).clicked() {
                 ui.ctx().copy_text(format!("{APP_NAME} {VERSION} ({system})"));
@@ -2043,7 +2154,18 @@ fn home_relative(path: &std::path::Path) -> String {
     }
 }
 
-/// Opens `folder` in the file manager of the system.
+/// The notices file of the package `exe` came in: next to it in the .zip,
+/// the installer and the .tar.gz; in `share/doc/trinect` beside `bin` in
+/// the .deb and the AppImage.
+fn third_party_licenses(exe: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    [dir.join(THIRD_PARTY_LICENSES), dir.join("../share/doc/trinect").join(THIRD_PARTY_LICENSES)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Opens `folder` in the file manager of the system; a file opens in the
+/// program the system picks for it.
 fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(program)
@@ -2095,7 +2217,51 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_key_matches, short_fingerprint};
+    use super::{
+        SettingsView, THIRD_PARTY_LICENSES, command_rows, host_key_matches, short_fingerprint,
+        third_party_licenses,
+    };
+    use crate::catalog::{Catalog, SavedCommand};
+    use crate::prefs::Preferences;
+    use eframe::egui;
+
+    fn saved(name: &str, command: &str, scope: &str) -> SavedCommand {
+        SavedCommand { name: name.into(), command: command.into(), scope: scope.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn command_filter_finds_name_or_text_grouped_by_scope() {
+        let commands = [
+            saved("Logs", "journalctl -f", "Filiais"),
+            saved("Disco", "df -h", ""),
+            saved("Reiniciar PDV", "systemctl restart pdv", "Filiais"),
+            saved("Memória", "free -m", ""),
+        ];
+        assert_eq!(command_rows(&commands, ""), [1, 3, 0, 2]);
+        assert_eq!(command_rows(&commands, " SYSTEMCTL "), [2]);
+        assert_eq!(command_rows(&commands, "disco"), [1]);
+        assert!(command_rows(&commands, "nada").is_empty());
+    }
+
+    /// Each command was a card in a column with no scroll of its own, so
+    /// the pane grew with the list.
+    #[test]
+    fn commands_pane_keeps_its_height_with_many_commands() {
+        let height = |count: usize| {
+            let commands = (0..count).map(|index| saved(&format!("Comando {index}"), "uptime", "")).collect();
+            let mut catalog = Catalog { commands, ..Catalog::default() };
+            let mut view = SettingsView::new(&Preferences::default());
+            let ctx = egui::Context::default();
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.scope(|ui| view.commands_ui(ui, &mut catalog)).response.rect.height();
+            });
+            output.textures_delta.clear();
+            height
+        };
+        assert_eq!(height(100), height(20));
+        assert!(height(5) < height(20));
+    }
 
     #[test]
     fn host_key_filter_finds_ssh_and_vnc_lines() {
@@ -2112,5 +2278,31 @@ mod tests {
         assert_eq!(short_fingerprint(whole), "SHA256:abcdefgh…TUVWXYZ0");
         assert_eq!(short_fingerprint("SHA256:short"), "SHA256:short");
         assert_eq!(short_fingerprint("MD5"), "MD5");
+    }
+
+    #[test]
+    fn third_party_licenses_are_found_in_each_package_layout() {
+        let root = std::env::temp_dir().join(format!("trinect-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // .zip, installer and .tar.gz: the file sits next to the executable.
+        let flat = root.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let exe = flat.join("trinect.exe");
+        assert_eq!(third_party_licenses(&exe), None);
+        std::fs::write(flat.join(THIRD_PARTY_LICENSES), "").unwrap();
+        assert_eq!(third_party_licenses(&exe), Some(flat.join(THIRD_PARTY_LICENSES)));
+        // .deb and AppImage: usr/bin/trinect and usr/share/doc/trinect.
+        let usr = root.join("usr");
+        std::fs::create_dir_all(usr.join("bin")).unwrap();
+        std::fs::create_dir_all(usr.join("share/doc/trinect")).unwrap();
+        let exe = usr.join("bin").join("trinect");
+        assert_eq!(third_party_licenses(&exe), None);
+        std::fs::write(usr.join("share/doc/trinect").join(THIRD_PARTY_LICENSES), "").unwrap();
+        let found = third_party_licenses(&exe).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            usr.join("share/doc/trinect").join(THIRD_PARTY_LICENSES).canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

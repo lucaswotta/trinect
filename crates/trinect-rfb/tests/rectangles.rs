@@ -172,3 +172,31 @@ async fn zlib_bomb_ends_the_session_before_inflating_it_all() {
         );
     }
 }
+
+/// A clipboard text over 1 MB used to end the session with a protocol
+/// error; it is skipped and the session goes on.
+#[tokio::test]
+async fn oversized_cut_text_is_skipped() {
+    let (session, mut server, mut events) = open(2, 2).await;
+    let length = 2_000_000u32;
+    let mut message = vec![3, 0, 0, 0];
+    message.extend(length.to_be_bytes());
+    message.resize(message.len() + length as usize, b'x');
+    message.extend([3, 0, 0, 0]);
+    message.extend(2u32.to_be_bytes());
+    message.extend(b"ok");
+    let mut update = vec![0, 0, 0, 1];
+    update.extend(rect_header(1, 1, 1, 1, 0));
+    update.extend([0xff, 0, 0, 0]);
+    message.extend(update);
+    let _server = tokio::spawn(async move {
+        server.write_all(&message).await.unwrap();
+        server
+    });
+
+    assert!(matches!(next_event(&mut events).await, Event::CutTextTooLong { length: 2_000_000 }));
+    assert!(matches!(next_event(&mut events).await, Event::CutText(text) if text == "ok"));
+    assert!(matches!(next_event(&mut events).await, Event::FramebufferUpdated));
+    let fb = session.framebuffer.lock().unwrap();
+    assert_eq!(fb.region_rgba(Rect { x: 1, y: 1, width: 1, height: 1 }), [0, 0, 0xff, 0xff]);
+}

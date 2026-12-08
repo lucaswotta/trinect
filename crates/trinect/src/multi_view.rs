@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
 use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use trinect_ssh::HostKeyPrompt;
 
@@ -55,6 +56,14 @@ pub struct MultiWizard {
     /// The connections of the result, for "Repetir nas que falharam".
     ran: Vec<Connection>,
     task: Option<JoinHandle<()>>,
+    /// Ends the running batch, leaving the result of each machine.
+    stop: Arc<Notify>,
+    /// Set when the batch ends early. A host key question waits in a task of
+    /// russh that outlives the aborted login, so the question is withdrawn
+    /// here; it would otherwise stay on screen for a machine already ended.
+    abandoned: watch::Sender<bool>,
+    /// Closing while machines run asks first whether to stop them.
+    confirm_stop: bool,
 }
 
 fn in_folder(connection: &Connection, folder: &str) -> bool {
@@ -82,6 +91,9 @@ impl MultiWizard {
             runs: Arc::new(Mutex::new(Vec::new())),
             ran: Vec::new(),
             task: None,
+            stop: Arc::default(),
+            abandoned: watch::Sender::new(false),
+            confirm_stop: false,
         };
         let ids = ids.unwrap_or_else(|| wizard.source_ids(catalog, sessions, false));
         wizard.picked = ids.into_iter().filter(|id| ended(sessions, id).is_none()).collect();
@@ -160,12 +172,28 @@ impl MultiWizard {
             let mut go = None;
             let mut cancel = false;
             let mut close = false;
+            let running = self.busy();
+            self.confirm_stop &= running;
+            let mut keep_running = false;
+            let mut stop = false;
+            let confirm_stop = self.confirm_stop;
             components::dialog_footer(
                 ui,
                 |ui| {
-                    cancel = self.step < 4 && ui.add(components::button(t!("app-cancel"))).clicked();
+                    if confirm_stop {
+                        let count =
+                            self.runs.lock().expect("runs lock poisoned").iter().filter(|r| r.busy()).count();
+                        ui.label(RichText::new(t!("multi-stop-question", count = count)).strong());
+                    } else {
+                        cancel = self.step < 4 && ui.add(components::button(t!("app-cancel"))).clicked();
+                    }
                 },
                 |ui| {
+                    if confirm_stop {
+                        keep_running = ui.add(components::button(t!("multi-keep-running"))).clicked();
+                        stop = ui.add(components::danger(t!("multi-stop"))).clicked();
+                        return;
+                    }
                     if (2..4).contains(&self.step) && ui.add(components::button(t!("multi-back"))).clicked() {
                         go = Some(self.step - 1);
                     }
@@ -191,8 +219,9 @@ impl MultiWizard {
                             }
                         }
                         _ => {
-                            let busy = self.busy();
-                            if ui.add_enabled(!busy, components::button(t!("multi-other-command"))).clicked()
+                            if ui
+                                .add_enabled(!running, components::button(t!("multi-other-command")))
+                                .clicked()
                             {
                                 go = Some(2);
                             }
@@ -203,6 +232,14 @@ impl MultiWizard {
             );
             if cancel || close {
                 action = Some(MultiAction::Close);
+            }
+            if keep_running {
+                self.confirm_stop = false;
+            }
+            if stop {
+                self.confirm_stop = false;
+                self.stop.notify_one();
+                self.abandoned.send_replace(true);
             }
             match go {
                 Some(4) => {
@@ -222,10 +259,17 @@ impl MultiWizard {
         if modal.should_close() && action.is_none() {
             action = Some(MultiAction::Close);
         }
+        // The batch would end with the window and lose what each machine
+        // did, while a command already sent may go on in its machine.
+        if matches!(action, Some(MultiAction::Close)) && self.busy() {
+            self.confirm_stop = true;
+            action = None;
+        }
         if matches!(action, Some(MultiAction::Close))
             && let Some(task) = self.task.take()
         {
             task.abort();
+            self.abandoned.send_replace(true);
         }
         action
     }
@@ -255,8 +299,10 @@ impl MultiWizard {
         let machines: Vec<(Connection, Option<Jump>)> =
             self.ran.iter().map(|c| (c.clone(), Jump::resolve(&c.ssh.jump, &catalog.connections))).collect();
         let machines = Arc::new(machines);
-        let (command, prefs, prompt) = (self.command.trim().to_string(), prefs.clone(), prompt.clone());
-        let exec = move |index: usize| {
+        self.abandoned = watch::Sender::new(false);
+        let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
+        let (command, prefs) = (self.command.trim().to_string(), prefs.clone());
+        let login = move |index: usize| {
             let (connection, jump) = machines[index].clone();
             let (command, prefs, prompt, sudo) =
                 (command.clone(), prefs.clone(), prompt.clone(), sudo.clone());
@@ -268,10 +314,7 @@ impl MultiWizard {
                 .await
                 .map_err(|error| error.to_string())??;
                 let config = target.ssh.ok_or_else(|| t!("multi-no-ssh-login"))?;
-                let link = trinect_ssh::Connection::open(&config, prompt).await.map_err(|e| e.to_string())?;
-                let result = link.exec(&command, sudo.as_deref()).await.map_err(|e| e.to_string());
-                link.close().await;
-                result
+                multi_run::login(&config, prompt, command, sudo).await
             }
         };
         let plan = Plan {
@@ -282,9 +325,11 @@ impl MultiWizard {
         };
         let repaint = ctx.clone();
         let runs = self.runs.clone();
-        self.task = Some(
-            runtime.spawn(multi_run::run_batch(runs, picked, plan, exec, move || repaint.request_repaint())),
-        );
+        self.stop = Arc::default();
+        let batch = multi_run::run_batch(runs, picked, plan, self.stop.clone(), login, move || {
+            repaint.request_repaint()
+        });
+        self.task = Some(runtime.spawn(batch));
     }
 
     fn targets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, sessions: &[OpenSession]) {
@@ -658,6 +703,20 @@ impl MultiWizard {
     }
 }
 
+/// `prompt`, answered "no" once `abandoned` is set. The question's own
+/// answer is then dropped, which takes it off the queue of the window.
+fn withdrawn_on(prompt: HostKeyPrompt, abandoned: watch::Receiver<bool>) -> HostKeyPrompt {
+    Arc::new(move |question| {
+        let (answer, mut abandoned) = (prompt(question), abandoned.clone());
+        Box::pin(async move {
+            tokio::select! {
+                trust = answer => trust,
+                _ = abandoned.wait_for(|set| *set) => false,
+            }
+        })
+    })
+}
+
 fn ended<'a>(sessions: &'a [OpenSession], id: &str) -> Option<&'a str> {
     let mut of_id = sessions.iter().filter(|s| s.id == id).peekable();
     of_id.peek()?;
@@ -687,22 +746,29 @@ fn users(targets: &[&Connection]) -> String {
 fn state_label(run: &MachineRun) -> String {
     match &run.state {
         RunState::Waiting => t!("multi-waiting"),
+        RunState::Connecting => t!("multi-connecting"),
         RunState::Running => t!("multi-running"),
         RunState::Ok => t!("multi-ok"),
         RunState::Failed(Failure::Exit(Some(code))) => t!("multi-failed-code", code = code.to_string()),
         RunState::Failed(Failure::Exit(None)) => t!("multi-failed-nocode"),
         RunState::Failed(Failure::Connect) => t!("multi-failed-code", code = "255"),
         RunState::Failed(Failure::Timeout) => t!("multi-failed-timeout"),
+        RunState::Failed(Failure::Interrupted) => t!("multi-interrupted"),
         RunState::Skipped => t!("multi-skipped"),
     }
+}
+
+fn cut_note(run: &MachineRun) -> Option<String> {
+    (run.cut > 0).then(|| t!("multi-output-cut", kb = run.cut.div_ceil(1024)))
 }
 
 /// One line per machine with its result, time and output.
 fn report(runs: &[MachineRun], comma: bool) -> String {
     runs.iter()
         .map(|r| {
+            let lines = r.output.lines().map(str::trim_end).filter(|l| !l.is_empty());
             let output =
-                r.output.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+                cut_note(r).into_iter().chain(lines.map(str::to_string)).collect::<Vec<_>>().join(" | ");
             let time = multi_run::seconds(r.elapsed, comma);
             format!("{}\t{}\t{}\t{time}\t{output}", r.name, r.host, state_label(r))
         })
@@ -787,15 +853,25 @@ fn result_row(ui: &mut egui::Ui, run: &MachineRun, comma: bool, theme: &crate::t
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt(("multi-out", &run.id)).max_height(120.0).show(
-                    ui,
-                    |ui| {
-                        let text = RichText::new(run.output.trim_end())
-                            .font(FontId::monospace(style::TEXT_CAPTION))
-                            .color(foreground);
-                        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap).selectable(true));
-                    },
-                );
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let font = FontId::monospace(style::TEXT_CAPTION);
+                if let Some(note) = cut_note(run) {
+                    ui.label(RichText::new(note).font(font.clone()).color(foreground.gamma_multiply(0.6)));
+                }
+                // Only the lines in view are laid out: the output may hold
+                // thousands, redrawn every frame.
+                let lines: Vec<&str> = run.output.trim_end().lines().collect();
+                let height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+                egui::ScrollArea::both()
+                    .id_salt(("multi-out", &run.id))
+                    .max_height(120.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, height, lines.len(), |ui, range| {
+                        for line in &lines[range] {
+                            let text = RichText::new(*line).font(font.clone()).color(foreground);
+                            ui.add(egui::Label::new(text).extend().selectable(true));
+                        }
+                    });
             });
     }
     clicked
@@ -954,6 +1030,36 @@ pub fn steps(ui: &mut egui::Ui, labels: &[String], current: usize) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stopping_withdraws_the_host_key_question() {
+        // As the window's prompt: the question waits on the user's answer.
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let prompt: HostKeyPrompt = Arc::new(move |_| {
+            let (reply, answer) = tokio::sync::oneshot::channel::<bool>();
+            asked_tx.send(reply).unwrap();
+            Box::pin(async move { answer.await.unwrap_or(false) })
+        });
+        let abandoned = watch::Sender::new(false);
+        let wrapped = withdrawn_on(prompt, abandoned.subscribe());
+        let question = trinect_ssh::UnknownHostKey {
+            protocol: "SSH",
+            host: "h".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:x".into(),
+        };
+        let trust = tokio::spawn(wrapped(question.clone()));
+        let reply = asked.recv().await.unwrap();
+        assert!(!reply.is_closed());
+        abandoned.send_replace(true);
+        assert!(!trust.await.unwrap());
+        assert!(reply.is_closed());
+        // A login that reaches the question after the stop has it withdrawn
+        // at once.
+        assert!(!wrapped(question).await);
+        assert!(asked.recv().await.unwrap().is_closed());
+    }
+
     fn session(id: &str, ended: Option<&str>) -> OpenSession {
         OpenSession { id: id.to_string(), ended: ended.map(str::to_string) }
     }
@@ -995,7 +1101,7 @@ mod tests {
         let mut ok = MachineRun::new("1", "web301", "192.0.2.1");
         ok.state = RunState::Ok;
         ok.elapsed = std::time::Duration::from_millis(1240);
-        ok.output = "a\n\nb\n".to_string();
+        ok.output = "a\n\nb\n".into();
         let mut down = MachineRun::new("2", "web303", "192.0.2.3");
         down.state = RunState::Failed(Failure::Connect);
         let text = report(&[ok, down], true);
@@ -1003,5 +1109,16 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("web301\t192.0.2.1\t") && lines[0].ends_with("\t1,2 s\ta | b"));
         assert!(lines[1].starts_with("web303\t192.0.2.3\t"));
+    }
+
+    #[test]
+    fn the_report_shows_an_interrupted_machine_and_a_cut_output() {
+        let mut stopped = MachineRun::new("1", "web301", "192.0.2.1");
+        stopped.state = RunState::Failed(Failure::Interrupted);
+        stopped.output = "fim\n".into();
+        stopped.cut = 3000;
+        let text = report(&[stopped], true);
+        assert!(text.contains(&format!("\t{}\t", t!("multi-interrupted"))), "{text}");
+        assert!(text.ends_with(&format!("{} | fim", t!("multi-output-cut", kb = 3))), "{text}");
     }
 }

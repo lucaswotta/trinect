@@ -5,7 +5,7 @@
 use chrono::{Local, TimeZone};
 
 use super::*;
-use crate::snapshot::{self, Gallery};
+use crate::snapshot::{self, Gallery, Picture};
 
 const LINE_1: f32 = 32.0;
 const LINE_2: f32 = 24.0;
@@ -167,7 +167,15 @@ impl CatalogView {
             let thumb =
                 Rect::from_min_size(inner.min, vec2(inner.width(), thumb_height - style::STROKE_THIN));
             let top = CornerRadius { nw: style::RADIUS_M - 1, ne: style::RADIUS_M - 1, sw: 0, se: 0 };
-            let shown = gallery.get(ui.ctx(), id);
+            // Only tiles on screen ask for their picture, so opening the
+            // grid reads a screenful and not the whole catalog.
+            let picture =
+                if ui.is_rect_visible(thumb) { gallery.get(ui.ctx(), id) } else { Picture::Loading };
+            let loading = matches!(picture, Picture::Loading);
+            let shown = match picture {
+                Picture::Ready(shown) => Some(shown),
+                _ => None,
+            };
             match shown {
                 Some(shown) => {
                     painter.rect_filled(thumb, top, Color32::BLACK);
@@ -177,6 +185,9 @@ impl CatalogView {
                     let image = Rect::from_min_size(thumb.min, size * (thumb.width() / size.x));
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                     painter.with_clip_rect(thumb).image(shown.texture.id(), image, uv, Color32::WHITE);
+                }
+                None if loading => {
+                    painter.rect_filled(thumb, top, theme.panel.color32());
                 }
                 None => {
                     // `.no-snap`: two lines, 4 apart, wrapped 12 from the sides.
@@ -205,6 +216,7 @@ impl CatalogView {
             );
             let text = match shown {
                 Some(shown) => snapshot_when(shown.taken, snapshot::now()),
+                None if loading => String::new(),
                 None => t!("catalog-tile-no-snapshot-short"),
             };
             if let Some(shown) = shown {
@@ -385,5 +397,39 @@ mod tests {
         assert_eq!(columns(1176.0), 5);
         // 720 px window with the rail: 720 - 44 - 32.
         assert_eq!(columns(644.0), 2);
+    }
+
+    /// Opening the grid on a large catalog read every picture in one
+    /// frame; tiles below the fold ask for none.
+    #[test]
+    fn only_tiles_on_screen_ask_for_their_picture() {
+        let connections: Vec<Connection> = (0..300)
+            .map(|index| {
+                let mut connection = Connection {
+                    name: format!("Estação {index}"),
+                    host: "192.0.2.31".into(),
+                    ..Connection::new()
+                };
+                connection.services.vnc = true;
+                connection
+            })
+            .collect();
+        let catalog = Catalog { connections, ..Catalog::default() };
+        let dir = std::env::temp_dir().join(format!("trinect-grid-visible-{}", std::process::id()));
+        let mut gallery = Gallery::new(Some(dir));
+        let mut view = CatalogView { home: Home::Grid, ..CatalogView::default() };
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                view.show(ui, &catalog, &mut gallery, &|_| RowState::Closed, true, |_| {});
+            });
+            output.textures_delta.clear();
+        }
+        let asked = gallery.asked();
+        assert!((1..=20).contains(&asked), "{asked} of 300 tiles asked");
     }
 }

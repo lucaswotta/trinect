@@ -204,6 +204,7 @@ impl ConnectForm {
             services: Services { sftp: ssh.is_some(), vnc, ssh: ssh.is_some() },
             vnc_port,
             vnc_user: None,
+            vnc_ca: None,
             vnc_password: non_empty(&self.vnc_password).filter(|_| vnc),
             tunnel: vnc && ssh.is_some() && self.tunnel,
             jump: None,

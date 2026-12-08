@@ -11,6 +11,9 @@ on:
     paths:
       - .github/workflows/release.yml
       - packaging/**
+      - about.hbs
+      - about.toml
+      - crates/trinect/assets/linux/**
       - crates/trinect/build.rs
   workflow_dispatch:
 
@@ -23,8 +26,29 @@ env:
   APP_ID: io.github.lucaswotta.Trinect
 
 jobs:
+  # The license notices of the crates linked into the binary, for both
+  # systems (the targets are listed in about.toml).
+  notices:
+    name: License notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Generate
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notices
+          path: THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
   linux:
     name: Linux x86_64
+    needs: notices
     # The oldest runner image: the binary needs glibc 2.35 or newer.
     runs-on: ubuntu-22.04
     steps:
@@ -42,13 +66,25 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match the crate version $version"
             exit 1
           fi
+          # Software centers show the newest <release> as the version.
+          metainfo=crates/trinect/assets/linux/$APP_ID.metainfo.xml
+          newest=$(grep -m1 -oP '<release version="\K[^"]+' "$metainfo")
+          if [[ "$GITHUB_REF" == refs/tags/* && "$newest" != "$version" ]]; then
+            echo "::error::$metainfo lists $newest as the newest release, not $version"
+            exit 1
+          fi
       - name: Build
         run: cargo build --release --locked -p trinect
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
       - name: Install packaging tools
         env:
           APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
           RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
         run: |
+          sudo apt-get update
+          sudo apt-get install -y appstream desktop-file-utils
           cargo install cargo-deb --version 3.8.0 --locked
           mkdir -p "$RUNNER_TEMP/tools"
           cd "$RUNNER_TEMP/tools"
@@ -57,6 +93,10 @@ jobs:
           echo "$APPIMAGETOOL_SHA256  appimagetool" | sha256sum -c -
           echo "$RUNTIME_SHA256  runtime-x86_64" | sha256sum -c -
           chmod +x appimagetool
+      - name: Check the desktop metadata
+        run: |
+          desktop-file-validate "crates/trinect/assets/linux/$APP_ID.desktop"
+          appstreamcli validate --pedantic --no-net "crates/trinect/assets/linux/$APP_ID.metainfo.xml"
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -70,19 +110,23 @@ jobs:
 
           stage="trinect-$VERSION-linux-x86_64"
           mkdir "$stage"
-          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE "$assets/linux/$APP_ID.desktop" "$assets/icon/$APP_ID.png" "$stage/"
+          notices=(THIRD-PARTY-LICENSES.html "$assets/fonts/OFL-Inter.txt" "$assets/fonts/OFL-JetBrainsMono.txt")
+          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE "${notices[@]}" "$assets/linux/$APP_ID.desktop" "$assets/icon/$APP_ID.png" "$stage/"
           tar -czf "dist/$stage.tar.gz" "$stage"
 
           appdir="$RUNNER_TEMP/AppDir"
           install -Dm755 "$bin" "$appdir/usr/bin/trinect"
           install -Dm644 "$assets/linux/$APP_ID.desktop" "$appdir/usr/share/applications/$APP_ID.desktop"
+          install -Dm644 "$assets/linux/$APP_ID.metainfo.xml" "$appdir/usr/share/metainfo/$APP_ID.metainfo.xml"
+          install -Dm644 -t "$appdir/usr/share/doc/trinect" README.md LICENSE-MIT LICENSE-APACHE "${notices[@]}"
           install -Dm644 "$assets/icon/$APP_ID.png" "$appdir/usr/share/icons/hicolor/256x256/apps/$APP_ID.png"
           install -Dm644 "$assets/icon/$APP_ID.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
           cp "$assets/linux/$APP_ID.desktop" "$assets/icon/$APP_ID.png" "$appdir/"
           cp "$assets/icon/$APP_ID.png" "$appdir/.DirIcon"
           ln -s usr/bin/trinect "$appdir/AppRun"
-          # The runner has no FUSE: the tool runs from its extracted copy.
-          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$RUNNER_TEMP/tools/appimagetool" --no-appstream \
+          # The runner has no FUSE: the tool runs from its extracted copy. It
+          # validates the AppDir's metainfo with appstreamcli.
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$RUNNER_TEMP/tools/appimagetool" \
             --runtime-file "$RUNNER_TEMP/tools/runtime-x86_64" "$appdir" "dist/trinect-$VERSION-x86_64.AppImage"
           ls -l dist
       - name: Check the packages
@@ -90,7 +134,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           dpkg-deb -I "dist/trinect_${VERSION}_amd64.deb"
-          dpkg-deb -c "dist/trinect_${VERSION}_amd64.deb"
+          dpkg-deb -c "dist/trinect_${VERSION}_amd64.deb" | tee "$RUNNER_TEMP/deb-files.txt"
+          tar -tzf "dist/trinect-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/tar-files.txt"
+          for notice in THIRD-PARTY-LICENSES.html OFL-Inter.txt OFL-JetBrainsMono.txt; do
+            grep -q "usr/share/doc/trinect/$notice\$" "$RUNNER_TEMP/deb-files.txt"
+            grep -q "/$notice\$" "$RUNNER_TEMP/tar-files.txt"
+          done
           sudo apt-get install -y "./dist/trinect_${VERSION}_amd64.deb"
           test "$(trinect --version)" = "trinect $VERSION"
           test "$(APPIMAGE_EXTRACT_AND_RUN=1 "dist/trinect-$VERSION-x86_64.AppImage" --version)" = "trinect $VERSION"
@@ -103,6 +152,7 @@ jobs:
 
   windows:
     name: Windows x86_64
+    needs: notices
     runs-on: windows-latest
     defaults:
       run:
@@ -118,6 +168,9 @@ jobs:
         run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "trinect") | .version')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: cargo build --release --locked -p trinect
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
       - name: Check the executable
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -142,7 +195,9 @@ jobs:
           mkdir dist
           stage="trinect-$VERSION-windows-x86_64"
           mkdir "$stage"
-          cp target/release/trinect.exe README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+          fonts=crates/trinect/assets/fonts
+          cp target/release/trinect.exe README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html \
+            "$fonts/OFL-Inter.txt" "$fonts/OFL-JetBrainsMono.txt" "$stage/"
           7z a -tzip "dist/$stage.zip" "$stage" > /dev/null
           echo "STAGE=$(cygpath -w "$PWD/$stage")" >> "$GITHUB_ENV"
       - name: Installer
@@ -164,9 +219,19 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  openssh:
+    uses: ./.github/workflows/openssh.yml
+
   release:
     name: GitHub release
-    needs: [linux, windows]
+    needs: [linux, windows, deny, openssh]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

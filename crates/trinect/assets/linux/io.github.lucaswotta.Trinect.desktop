@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=trinect
+Name=Trinect
+GenericName=Remote access client
+GenericName[pt_BR]=Cliente de acesso remoto
 Comment=VNC, SSH and SFTP in one session
 Comment[pt_BR]=VNC, SSH e SFTP numa sessão só
 Exec=trinect

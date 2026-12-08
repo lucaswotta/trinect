@@ -101,6 +101,37 @@ async fn host_key_is_asked_once_and_refused_when_it_changes() {
 }
 
 #[tokio::test]
+async fn host_key_trusted_by_the_system_ssh_is_not_asked() {
+    let dir = TempDir::new("system-known-hosts");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let port = start_server("host_a", ALL_METHODS).await;
+    let system = dir.0.join("system_known_hosts");
+    let config = Config {
+        password: Some(PASSWORD.into()),
+        system_known_hosts: Some(system.clone()),
+        ..config(port, &dir)
+    };
+    let line = |name: &str| {
+        let key = std::fs::read_to_string(fixture(&format!("{name}.pub"))).unwrap();
+        format!("[127.0.0.1]:{port} {key}")
+    };
+
+    // Another key for the host in the system file does not vouch for this one.
+    std::fs::write(&system, line("host_b")).unwrap();
+    let refused = Connection::open(&config, prompt(false, Arc::clone(&asked))).await.err().unwrap();
+    assert!(matches!(refused, Error::HostKeyRejected(_)), "{refused}");
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+    std::fs::write(&system, line("host_a")).unwrap();
+    Connection::open(&config, prompt(false, Arc::clone(&asked))).await.unwrap();
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    // Recorded in Trinect's own file, which then catches a change.
+    let recorded = std::fs::read_to_string(&config.known_hosts).unwrap();
+    assert!(recorded.contains(&format!("[127.0.0.1]:{port} ssh-ed25519 ")), "{recorded}");
+    assert_eq!(std::fs::read_to_string(&system).unwrap(), line("host_a"), "the system file is only read");
+}
+
+#[tokio::test]
 async fn link_reuses_and_replaces_the_connection() {
     let port = start_server("host_a", ALL_METHODS).await;
     let echo = start_echo().await;
@@ -202,6 +233,56 @@ async fn replaced_connection_still_times_out_a_hanging_target() {
     assert!(!link.connection().await.unwrap().same_as(&first));
 }
 
+/// Forwards to `target`; while `paused` is set no byte passes either way,
+/// and they all pass once it is cleared, like a link that stalls.
+async fn pausing_proxy(target: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let paused = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&paused);
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let (client_read, client_write) = client.into_split();
+            let (server_read, server_write) = server.into_split();
+            tokio::spawn(stalling_pipe(client_read, server_write, Arc::clone(&flag)));
+            tokio::spawn(stalling_pipe(server_read, client_write, Arc::clone(&flag)));
+        }
+    });
+    (port, paused)
+}
+
+async fn stalling_pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, paused: Arc<AtomicBool>) {
+    let mut buffer = [0u8; 4096];
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        while paused.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_few_silent_seconds_keep_the_connection() {
+    let (port, paused) = pausing_proxy(start_server("host_a", ALL_METHODS).await).await;
+    let echo = start_echo().await;
+    let dir = TempDir::new("stall");
+    let config = Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+    let connection = Connection::open(&config, accept_all()).await.unwrap();
+
+    // `docker pause` of the server for 4 s ended the connection, and with
+    // it every shell of the session.
+    paused.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!connection.is_closed());
+    paused.store(false, Ordering::SeqCst);
+    assert_echo(&connection, echo).await;
+    assert!(!connection.is_closed());
+}
+
 #[tokio::test]
 async fn silent_server_times_out() {
     // Accepts TCP and never sends the SSH banner, like a frozen host.
@@ -260,4 +341,39 @@ async fn local_forward_carries_sockets_until_dropped() {
     drop(forward);
     tokio::task::yield_now().await;
     assert!(TcpStream::connect(("127.0.0.1", listen)).await.is_err());
+}
+
+#[tokio::test]
+async fn forward_on_a_replaced_connection_is_stale_and_starts_again() {
+    let port = start_server("host_a", ALL_METHODS).await;
+    let echo = start_echo().await;
+    let dir = TempDir::new("forward-stale");
+    let config = Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+    let link = Link::new(config, accept_all());
+
+    let first = link.connection().await.unwrap();
+    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let forward = first.forward(Direction::Local, listen, "127.0.0.1", echo).await.unwrap();
+    assert!(!forward.is_stale(&link));
+
+    first.close().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !first.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The Ports dialog showed it as active while it refused every socket.
+    assert!(forward.is_stale(&link));
+    forward.stop().await;
+
+    let fresh = link.connection().await.unwrap();
+    let again = fresh.forward(Direction::Local, listen, "127.0.0.1", echo).await.unwrap();
+    assert!(!again.is_stale(&link));
+    let mut socket = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
 }

@@ -60,6 +60,14 @@ pub fn find(line: &str) -> Vec<Found> {
     found
 }
 
+/// The target of an OSC 8 hyperlink. The program sets its URI apart from
+/// the text shown, so a `file:`, `ms-msdt:` or `search-ms:` link may read
+/// as a web address; only the web schemes go to the browser.
+pub fn hyperlink(uri: &str) -> Option<Target> {
+    let lower = uri.to_ascii_lowercase();
+    SCHEMES.iter().any(|scheme| lower.starts_with(scheme)).then(|| Target::Url(uri.to_string()))
+}
+
 fn url_end(chars: &[char], start: usize) -> Option<usize> {
     let rest: String = chars[start..chars.len().min(start + 8)].iter().collect();
     let scheme = SCHEMES.iter().find(|scheme| rest.to_ascii_lowercase().starts_with(*scheme))?;
@@ -183,6 +191,17 @@ mod tests {
                 Target::Url("https://pt.wikipedia.org/wiki/Rust_(linguagem)".into())
             )]
         );
+    }
+
+    #[test]
+    fn hyperlinks_open_only_web_schemes() {
+        assert_eq!(hyperlink("HTTPS://intranet/a"), Some(Target::Url("HTTPS://intranet/a".into())));
+        assert_eq!(hyperlink("ftp://x.lan/f"), Some(Target::Url("ftp://x.lan/f".into())));
+        for uri in
+            ["file:///C:/Windows/System32/calc.exe", "ms-msdt:/id", "search-ms:query=x", "vscode://x", ""]
+        {
+            assert_eq!(hyperlink(uri), None, "{uri}");
+        }
     }
 
     #[test]

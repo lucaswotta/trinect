@@ -103,8 +103,9 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 /// The connections shown: those the filter admits and the query finds,
 /// in sections per group (groups by name, ungrouped after them and team
 /// groups last, as the sidebar) unless the list
-/// is flat. Inside a section, `sort` orders and the name breaks ties;
-/// without a `sort` the connections stay in the order of the catalog.
+/// is flat. Inside a section, `sort` orders and the name, then the host,
+/// break ties; without a `sort` the name and the host order, so
+/// "192.0.2.20" comes before "192.0.2.200" whatever was added first.
 /// `state` ranks a connection for the State column, lowest first.
 pub fn visible<'a>(
     catalog: &'a Catalog,
@@ -122,7 +123,9 @@ pub fn visible<'a>(
         found.sort_by_key(|connection| std::cmp::Reverse(connection.last_used));
         found.truncate(RECENT_MAX);
     }
-    let by_name = |a: &&Connection, b: &&Connection| natural_cmp(&a.name, &b.name);
+    let by_name = |a: &&Connection, b: &&Connection| {
+        natural_cmp(&a.name, &b.name).then_with(|| natural_cmp(&a.host, &b.host))
+    };
     let column = |a: &&Connection, b: &&Connection| -> Ordering {
         let Some(sort) = sort else { return Ordering::Equal };
         let order = match sort.key {
@@ -146,11 +149,15 @@ pub fn visible<'a>(
                 .then_with(|| natural_cmp(&a.folder, &b.folder))
         };
         let sorted = section.then_with(|| column(a, b));
-        // Without a column to sort by, a section keeps the order of the
-        // catalog, as `sortConns` of the mockup.
-        if sort.is_some() { sorted.then_with(|| by_name(a, b)) } else { sorted }
+        // The recent list without a column stays newest first.
+        if flat && sort.is_none() { sorted } else { sorted.then_with(|| by_name(a, b)) }
     });
     found
+}
+
+/// Connections the query finds in the whole catalog, whatever the filters.
+pub fn count_matching(catalog: &Catalog, query: &str) -> usize {
+    catalog.connections.iter().filter(|connection| connection.matches(query)).count()
 }
 
 /// Where "Connect to …" goes, read from `user@host`, `host` or `host:port`.
@@ -380,10 +387,24 @@ mod tests {
     }
 
     #[test]
-    fn sections_by_group_keep_the_order_of_the_catalog() {
+    fn sections_by_group_follow_the_name_then_the_host() {
         let catalog = catalog();
         let list = visible(&catalog, &Filter::All, "", None, |_| 0);
-        assert_eq!(names(&list), ["Estação 10", "Estação 9", "Impressora", "Servidor"]);
+        assert_eq!(names(&list), ["Estação 9", "Estação 10", "Impressora", "Servidor"]);
+        let mut lab = Catalog {
+            connections: vec![
+                connection("estacao-10", "192.0.2.5", "Lab"),
+                connection("PDV", "192.0.2.200", "Lab"),
+                connection("PDV", "192.0.2.1", "Lab"),
+                connection("estacao-2", "192.0.2.6", "Lab"),
+                connection("PDV", "192.0.2.20", "Lab"),
+            ],
+            ..Catalog::default()
+        };
+        lab.normalize();
+        let hosts: Vec<&str> =
+            visible(&lab, &Filter::All, "", None, |_| 0).iter().map(|c| c.host.as_str()).collect();
+        assert_eq!(hosts, ["192.0.2.6", "192.0.2.5", "192.0.2.1", "192.0.2.20", "192.0.2.200"]);
         let by_name = Sort::clicked(None, SortKey::Name);
         let list = visible(&catalog, &Filter::All, "", Some(by_name), |_| 0);
         assert_eq!(
@@ -413,8 +434,8 @@ mod tests {
     fn filters_by_group_favorites_recent_and_ungrouped() {
         let catalog = catalog();
         let shown = |filter: Filter, query: &str| names(&visible(&catalog, &filter, query, None, |_| 0));
-        assert_eq!(shown(Filter::Group("Filiais".into()), ""), ["Estação 10", "Estação 9", "Impressora"]);
-        assert_eq!(shown(Filter::Group("Filiais/Filial 117".into()), "10"), ["Estação 10", "Estação 9"]);
+        assert_eq!(shown(Filter::Group("Filiais".into()), ""), ["Estação 9", "Estação 10", "Impressora"]);
+        assert_eq!(shown(Filter::Group("Filiais/Filial 117".into()), "10"), ["Estação 9", "Estação 10"]);
         assert_eq!(shown(Filter::Group("Filiais/Filial 117".into()), "estação 9"), ["Estação 9"]);
         assert_eq!(shown(Filter::Favorites, ""), ["Estação 9"]);
         assert_eq!(shown(Filter::Recent, ""), ["Estação 9", "Impressora", "Estação 10"]);

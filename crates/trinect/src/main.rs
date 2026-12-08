@@ -222,6 +222,19 @@ struct OpenSession {
     ssh_failed: Option<SshFailed>,
 }
 
+impl OpenSession {
+    /// The screen alone coming back would leave the shells and the file
+    /// list that went down with the host, as after a reboot.
+    fn host_back(&mut self) {
+        if let Some(terminal) = &mut self.terminal {
+            terminal.reopen_lost();
+        }
+        if let Some(sftp) = &mut self.sftp {
+            sftp.refresh();
+        }
+    }
+}
+
 /// The SSH login that did not open in a session that has its screen.
 struct SshFailed {
     reason: String,
@@ -261,6 +274,12 @@ fn settle_maximized(columns: &mut Columns, before: [bool; 3], request: Option<us
     } else if now != before {
         columns.maximized = None;
     }
+}
+
+/// Drops the host key questions no login waits for any more: a stopped
+/// batch or a closed tab ended it, and its answer would go nowhere.
+fn drop_abandoned(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool>)>) {
+    questions.retain(|(_, reply)| !reply.is_closed());
 }
 
 /// The stored size of each position, or its default where none is stored.
@@ -392,8 +411,11 @@ struct KeyChanged {
 
 struct Trinect {
     runtime: Runtime,
-    /// The TCP test of each machine, on open, every 5 minutes and on request.
+    /// The TCP test of each machine, on request.
     checker: port_check::Checker,
+    /// Input held for the next frame, after a click or Tab that moves the
+    /// focus.
+    deferred_input: Vec<egui::Event>,
     sessions: Tabs<Tab>,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
@@ -532,6 +554,7 @@ impl Trinect {
         Self {
             runtime,
             checker: port_check::Checker::default(),
+            deferred_input: Vec::new(),
             sessions: Tabs::default(),
             shown: None,
             ctrl: CtrlHold::default(),
@@ -1028,25 +1051,34 @@ impl Trinect {
     /// and are not on the wall yet.
     fn ask_wall(&mut self, ids: &[String]) {
         let wall = self.wall.as_ref();
-        let candidates: Vec<_> = ids
+        // In the order the catalog list shows, whatever order the picks came in.
+        let candidates: Vec<_> = self
+            .catalog_view
+            .list_order(&self.catalog, ids)
             .iter()
             .filter_map(|id| self.catalog.get(id))
             .filter(|connection| {
                 connection.services.vnc && !wall.is_some_and(|wall| wall.contains(&connection.id))
             })
             .map(|connection| {
-                let down = self
-                    .checker
-                    .results
-                    .get(&connection.id)
-                    .filter(|result| result.state == port_check::CheckState::Down);
+                let checked = self.checker.results.get(&connection.id);
+                let up = checked.is_some_and(|result| result.state == port_check::CheckState::Up);
+                let down = checked.filter(|result| result.state == port_check::CheckState::Down);
                 let down = down.map(|result| {
                     let at = chrono::DateTime::from_timestamp(result.at as i64, 0)
                         .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
                         .unwrap_or_default();
                     t!("wall-down-at", at = at)
                 });
-                (connection.id.clone(), connection.name.clone(), connection.host.clone(), down)
+                wall::Candidate {
+                    id: connection.id.clone(),
+                    name: connection.name.clone(),
+                    host: connection.host.clone(),
+                    tags: connection.tags.clone(),
+                    down,
+                    up,
+                    checked: false,
+                }
             })
             .collect();
         if candidates.is_empty() {
@@ -1170,7 +1202,9 @@ impl Trinect {
     }
 
     fn close_wall(&mut self) {
-        let count = self.wall.take().map_or(0, |wall| wall.len());
+        let Some(wall) = self.wall.take() else { return };
+        let count = wall.len();
+        self.keep_wall_pictures(wall.close());
         self.wall_shown = false;
         if count > 0 {
             self.notices.push(NoticeKind::Info, t!("wall-closed", count = count), None, Instant::now());
@@ -1188,7 +1222,10 @@ impl Trinect {
             .map(|connection| (connection.id.clone(), connection.name.clone(), connection.host.clone()))
             .collect();
         let Some(wall) = &mut self.wall else { return };
-        match wall.show(ui, &self.prefs, &others) {
+        let action = wall.show(ui, &self.prefs, &others);
+        let pictures = wall.take_pictures();
+        self.keep_wall_pictures(pictures);
+        match action {
             Some(wall::WallAction::Close) => self.close_wall(),
             Some(wall::WallAction::Open(id)) => self.open_connection(&ctx, &id),
             Some(wall::WallAction::Add(ids)) => self.ask_wall(&ids),
@@ -1264,8 +1301,16 @@ impl Trinect {
                         && let Some(connection) = connection
                         && let Some(password) = self.session_passwords.remove(&connection)
                     {
+                        // An inherited login would read the group's password
+                        // first; the prompt promised this one is for the
+                        // connection.
+                        let inherits = self
+                            .catalog
+                            .get(&connection)
+                            .is_some_and(|saved| !saved.inherited_vaults.is_empty());
+                        let secret = if inherits { Secret::SshOwnPassword } else { Secret::SshPassword };
                         let change = Change::Set(password);
-                        self.vault_task(ctx, move || vault::apply(&connection, Secret::SshPassword, &change));
+                        self.vault_task(ctx, move || vault::apply(&connection, secret, &change));
                     }
                     // The tab keeps the form, to open the host again with
                     // a service it lacks.
@@ -1305,12 +1350,31 @@ impl Trinect {
                 Some(error) => t!("app-disconnected", error = failure::vnc_error(&error)),
                 None => t!("app-disconnected-by-server"),
             };
+            // The terminal and SFTP do not ride on the VNC connection: only
+            // the screen goes, its cause and "Reconectar" in the help of
+            // the missing column.
+            if let Some(Tab { state: TabState::Open(session), name, .. }) = self.sessions.get_mut(id)
+                && session.ssh.is_some()
+                && (session.terminal.is_some() || session.sftp.is_some())
+            {
+                let text = t!("session-vnc-lost", name = name.as_str(), reason = reason.as_str());
+                self.notices.error(text, Instant::now());
+                session.vnc = None;
+                session.vnc_route = None;
+                session.services.vnc = false;
+                session.vnc_failed = Some(reason);
+                return;
+            }
             return self.fail(id, failure::Stage::Lost, reason);
         }
         let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(id) else { return };
-        let Some((_, view)) = &mut session.vnc else { return };
+        let Some((rfb, view)) = &mut session.vnc else { return };
         match event {
             Event::CutText(text) => view.remote_clipboard(ctx, text),
+            Event::CutTextTooLong { length } => {
+                let text = t!("vnc-cut-text-too-long", size = length.div_ceil(1 << 20));
+                self.notices.push(NoticeKind::Warn, text, None, Instant::now());
+            }
             Event::CursorChanged => view.cursor_changed(),
             Event::Reconnecting { attempt, error, delay } => {
                 view.status = Some(lost_reason(&failure::vnc_error(&error)));
@@ -1321,10 +1385,13 @@ impl Trinect {
                 view.retry = None;
                 view.gave_up = true;
             }
-            Event::Reconnected => {
+            Event::Reconnected { security, encrypted } => {
+                // The header's lock shows the connection of now.
+                (rfb.security, rfb.encrypted) = (security, encrypted);
                 view.status = None;
                 view.retry = None;
                 view.gave_up = false;
+                session.host_back();
             }
             Event::Disconnected(_) | Event::FramebufferUpdated | Event::Bell => {}
         }
@@ -1356,9 +1423,35 @@ impl Trinect {
             let (width, height) = (usize::from(fb.width()), usize::from(fb.height()));
             snapshot::Snapshot::from_framebuffer(fb.rgba(), width, height, snapshot::now())
         };
-        if let Err(error) = self.gallery.save(id, &snapshot) {
+        self.save_snapshot(name, id, &snapshot);
+    }
+
+    /// The wall's screens leave their last picture on the catalog cards,
+    /// like a closing session does.
+    fn keep_wall_pictures(&mut self, pictures: Vec<(String, snapshot::Snapshot)>) {
+        for (id, snapshot) in pictures {
+            let name = self.catalog.get(&id).map_or_else(|| id.clone(), |connection| connection.name.clone());
+            self.save_snapshot(&name, &id, &snapshot);
+        }
+    }
+
+    fn save_snapshot(&mut self, name: &str, id: &str, snapshot: &snapshot::Snapshot) {
+        if let Err(error) = self.gallery.save(id, snapshot) {
             let text = t!("app-snapshot-error", name = name, error = error.to_string());
             self.notices.push(NoticeKind::Error, text, None, Instant::now());
+        }
+    }
+
+    /// A tunnel to a database stays in use while another tab is shown: the
+    /// forwards of every session start again when their connection is
+    /// replaced, not only those of the shown one.
+    fn poll_ports(&mut self, ctx: &egui::Context) {
+        for (_, tab) in self.sessions.iter_mut() {
+            if let TabState::Open(session) = &mut tab.state
+                && let Some(ports) = &mut session.ports
+            {
+                ports.poll(ctx);
+            }
         }
     }
 
@@ -1712,8 +1805,15 @@ impl Trinect {
                 self.group_credential =
                     Some(connection_form::GroupCredentialForm::new(&self.catalog, &group));
             }
-            CatalogAction::CheckAll => self.check(port_check::Scope::All),
-            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder)),
+            CatalogAction::CheckAll => self.check(port_check::Scope::All, false),
+            CatalogAction::CheckGroup(folder) => self.check(port_check::Scope::Group(folder), false),
+            CatalogAction::CheckScreens(folder) => {
+                self.check(folder.map_or(port_check::Scope::All, port_check::Scope::Group), true)
+            }
+            CatalogAction::CheckScreen(id) => {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.check(port_check::Scope::One { id, name }, true)
+            }
             CatalogAction::Wall(ids) => self.ask_wall(&ids),
             CatalogAction::Multi(folder) => {
                 let source = multi_view::Source::Group(folder);
@@ -2326,18 +2426,8 @@ impl Trinect {
                 ),
                 Err(error) => (NoticeKind::Error, t!("app-export-failed", error = error)),
             },
-            FileDialog::Import(path) => match std::fs::read_to_string(path.trim())
-                .map_err(|error| error.to_string())
-                .and_then(|text| Catalog::from_toml(&text))
-            {
-                Ok(imported) => {
-                    self.remember(ctx, Vec::new());
-                    let imported = self.catalog.import(imported);
-                    self.save_catalog();
-                    let mut text = t!("app-imported", count = imported.count, path = path.trim());
-                    if imported.replaced > 0 {
-                        text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
-                    }
+            FileDialog::Import(path) => match self.import_catalog_file(ctx, path.trim()) {
+                Ok(text) => {
                     self.notify_undo(text);
                     return;
                 }
@@ -2345,6 +2435,21 @@ impl Trinect {
             },
         };
         self.notices.push(kind, text, None, Instant::now());
+    }
+
+    /// Adds the connections of a catalog file as one step to undo; the
+    /// text of the notice.
+    fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let imported = Catalog::from_toml(&text)?;
+        self.remember(ctx, Vec::new());
+        let imported = self.catalog.import(imported);
+        self.save_catalog();
+        let mut text = t!("app-imported", count = imported.count, path = path);
+        if imported.replaced > 0 {
+            text = format!("{text}. {}", t!("app-imported-replaced", count = imported.replaced));
+        }
+        Ok(text)
     }
 
     fn import_ui(&mut self, ctx: &egui::Context) {
@@ -2554,6 +2659,7 @@ impl Trinect {
     }
 
     fn host_key_ui(&mut self, ctx: &egui::Context) {
+        drop_abandoned(&mut self.host_key_questions);
         let Some((question, _)) = self.host_key_questions.front() else {
             return;
         };
@@ -2828,55 +2934,43 @@ impl Trinect {
         }
     }
 
-    /// Starts a round by hand; one round at a time.
-    fn check(&mut self, scope: port_check::Scope) {
+    /// Starts a round by hand; one round at a time. With `screens` it also
+    /// takes a picture of each VNC screen that answers.
+    fn check(&mut self, scope: port_check::Scope, screens: bool) {
         if let Some(round) = &self.checker.round {
             let what = scope_text(&round.scope);
             self.notices.push(NoticeKind::Warn, t!("app-check-busy", what = what), None, Instant::now());
             return;
         }
-        let connections: Vec<&Connection> = self
-            .catalog
-            .connections
-            .iter()
-            .filter(|connection| match &scope {
-                port_check::Scope::All => true,
-                port_check::Scope::Group(folder) => connection.folder == *folder,
-            })
-            .collect();
+        let connections: Vec<&Connection> =
+            self.catalog.connections.iter().filter(|connection| scope.covers(connection)).collect();
         if !self.checker.start(
             self.runtime.handle(),
             &connections,
             &self.catalog.connections,
             &self.prefs,
             scope,
+            screens,
         ) {
             self.notices.push(NoticeKind::Warn, t!("app-check-empty"), None, Instant::now());
         }
     }
 
-    /// Takes the results that arrived and, with the periodic check on,
-    /// starts the automatic round when due; an automatic round over a
-    /// running one is skipped.
+    /// Takes the results that arrived. Rounds start only on request: an
+    /// automatic one would open connections to every machine of a large
+    /// catalog without the user asking.
     fn check_tick(&mut self, ctx: &egui::Context) {
         self.checker.poll();
-        let now = Instant::now();
-        let periodic = self.prefs.periodic_check;
-        if self.checker.automatic_due(periodic, now) {
-            let connections: Vec<&Connection> = self.catalog.connections.iter().collect();
-            self.checker.start(
-                self.runtime.handle(),
-                &connections,
-                &self.catalog.connections,
-                &self.prefs,
-                port_check::Scope::All,
-            );
+        for (id, snapshot) in self.checker.take_screens() {
+            if let Err(error) = self.gallery.save(&id, &snapshot) {
+                let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or(id);
+                let text = t!("app-snapshot-error", name = name, error = error.to_string());
+                self.notices.push(NoticeKind::Error, text, None, Instant::now());
+            }
         }
-        self.catalog_view.checks = self.checker.view(periodic);
+        self.catalog_view.checks = self.checker.view();
         if self.checker.is_running() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if periodic {
-            ctx.request_repaint_after(self.checker.schedule.wait(now));
         }
     }
 
@@ -3389,6 +3483,18 @@ impl Trinect {
 }
 
 impl eframe::App for Trinect {
+    /// Keys typed in the frame of a click reach the field the click
+    /// focuses, a frame later.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let mut events = std::mem::take(&mut self.deferred_input);
+        events.append(&mut raw_input.events);
+        self.deferred_input = keyboard::defer_after_focus_move(&mut events);
+        raw_input.events = events;
+        if !self.deferred_input.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Connections deleted and still undoable leave the vault now.
     fn on_exit(&mut self) {
         for id in self.undo.pending_deletes() {
@@ -3404,6 +3510,7 @@ impl eframe::App for Trinect {
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
         self.pump_open_queue(&ctx);
+        self.poll_ports(&ctx);
         // The catalog and the sidebar beside a session both open groups.
         self.catalog_view.open_many_ask_above = self.prefs.open_many_ask_above;
         self.sync_language();
@@ -3737,12 +3844,23 @@ fn session_ui(
     if let Some((vnc, view)) = &mut session.vnc
         && let Some(status) = view.status.clone()
     {
-        stop = lost_banner(ui, tab, vnc, view, &status);
+        match lost_banner(ui, tab, vnc, view, &status) {
+            Some(LostClick::Stop) => stop = true,
+            Some(LostClick::Reconnect) => session.host_back(),
+            None => {}
+        }
     }
 
     if let Some(sftp) = &mut session.sftp {
         sftp.poll();
         sftp.follow(session.terminal.as_ref().and_then(TerminalColumn::cwd));
+        sftp.set_shell_tag(session.terminal.as_ref().and_then(TerminalColumn::shell_tag));
+        if let Some(command) = sftp.take_terminal_command() {
+            match &mut session.terminal {
+                Some(terminal) => terminal.run_in_new_tab(command),
+                None => sftp.no_terminal(),
+            }
+        }
     }
     let services = session.services;
     let columns = &mut session.columns;
@@ -4263,11 +4381,24 @@ fn lost_reason(error: &str) -> String {
     t!("lost-reason", cause = failure::cause(error), error = error)
 }
 
+/// What the user asked in the strip of a lost screen.
+enum LostClick {
+    /// Stop the tries.
+    Stop,
+    /// Try again now.
+    Reconnect,
+}
+
 /// The 36 point strip under the session header while the VNC connection
 /// is lost (`.banner` of the mockup): what happened, when the next try
-/// comes and what was kept, and the ways out. Returns whether the user
-/// stopped the tries.
-fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView, reason: &str) -> bool {
+/// comes and what was kept, and the ways out.
+fn lost_banner(
+    ui: &mut egui::Ui,
+    tab: TabId,
+    vnc: &Session,
+    view: &mut VncView,
+    reason: &str,
+) -> Option<LostClick> {
     let theme = theme::current(ui.ctx());
     let (fill, accent) =
         if view.gave_up { (theme.danger_bg, theme.danger) } else { (theme.warn_bg, theme.warn) };
@@ -4285,7 +4416,7 @@ fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView,
         }
         None => t!("vnc-retrying"),
     };
-    let mut stop = false;
+    let mut click = None;
     egui::Panel::top(egui::Id::unique(("lost-banner", tab)))
         .exact_size(36.0)
         .frame(egui::Frame::NONE.fill(fill.color32()).inner_margin(egui::Margin::symmetric(12, 4)))
@@ -4307,18 +4438,19 @@ fn lost_banner(ui: &mut egui::Ui, tab: TabId, vnc: &Session, view: &mut VncView,
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = style::SPACE_1;
                     if !view.gave_up && ui.add(components::ghost(t!("lost-stop")).small()).clicked() {
-                        stop = true;
+                        click = Some(LostClick::Stop);
                     }
                     let again = components::button(t!("lost-reconnect")).icon(Icon::Refresh).small();
                     if ui.add(again).clicked() {
                         vnc.retry();
                         view.gave_up = false;
                         view.retry = None;
+                        click = Some(LostClick::Reconnect);
                     }
                 });
             });
         });
-    stop
+    click
 }
 
 /// Room of "Reconectar agora" and "Parar" at the right of the strip.
@@ -5285,6 +5417,7 @@ fn scope_text(scope: &port_check::Scope) -> String {
         port_check::Scope::Group(folder) => {
             t!("app-check-scope-group", group = folder.replace(catalog::FOLDER_SEPARATOR, " / "))
         }
+        port_check::Scope::One { name, .. } => t!("app-check-scope-group", group = name.as_str()),
     }
 }
 
@@ -5454,6 +5587,18 @@ impl VncTrust {
         })))
     }
 
+    /// Whether an RSA-AES key of the server is recorded. The server then
+    /// has shown it speaks RSA-AES, and one that stops offering it may be
+    /// someone else answering in its place. A file that cannot be read
+    /// fails the opening: taking it as "not recorded" would drop that
+    /// protection without a word.
+    fn rsa_aes_known(&self, host: &str, port: u16) -> Result<bool, failure::Failed> {
+        let Some(path) = &self.known_hosts else { return Ok(false) };
+        known_hosts::is_recorded(path, host, port).map_err(|error| {
+            failure::Failed::new(failure::Reason::Other, format!("{}: {error}", path.display()))
+        })
+    }
+
     /// Asks about a key the check turned down; `Ok` once it is recorded.
     async fn decide(self, host: &str, port: u16, offered: &trinect_rfb::ServerKey) -> Result<(), String> {
         let Some(path) = self.known_hosts else {
@@ -5502,6 +5647,29 @@ fn vnc_key_status(
     known_hosts::check(path, host, port, &key)
 }
 
+/// How a session tab reconnects. Every attempt gets as long as the first
+/// connection: over a slow link or a tunnel the handshake takes more than
+/// the library's 2 s default, and the attempts would expire one by one.
+fn reconnect_policy() -> ReconnectPolicy {
+    ReconnectPolicy {
+        first_delay: RETRY_DELAY,
+        max_delay: RETRY_DELAY,
+        max_failures: RETRY_MAX,
+        attempt_timeout: CONNECT_TIMEOUT,
+        ..ReconnectPolicy::default()
+    }
+}
+
+/// The CA file of the connection, read at every opening so a renewed CA is
+/// picked up without editing the connection.
+fn read_ca(path: Option<&Path>) -> Result<Option<Vec<u8>>, failure::Failed> {
+    let Some(path) = path else { return Ok(None) };
+    std::fs::read(path).map(Some).map_err(|error| {
+        let detail = format!("{}: {error}", path.display());
+        failure::Failed::new(failure::Reason::Other, t!("vnc-error-invalid-ca", detail = detail))
+    })
+}
+
 /// Opens the RFB session, through the SSH tunnel when there is a link. An
 /// RSA-AES key not yet trusted is asked about outside the connect timeout,
 /// and the session is opened again once it is accepted.
@@ -5521,8 +5689,10 @@ pub(crate) async fn open_vnc(
         jpeg_quality: options.jpeg_quality,
         compress_level: options.compress_level,
         update_interval: options.update_interval,
-        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: None },
+        tls: TlsConfig { server_name: Some(host.clone()), ca_pem: read_ca(target.vnc_ca.as_deref())? },
         server_key_check: trust.check(&host, vnc_port),
+        require_rsa_aes: trust.rsa_aes_known(&host, vnc_port)?,
+        private_link: link.is_some(),
         ..Config::default()
     };
     let described = match link {
@@ -5563,13 +5733,7 @@ pub(crate) async fn open_vnc(
         let on_event = move |event| on_event(event);
         let connecting = async move {
             if options.reconnect {
-                let policy = ReconnectPolicy {
-                    first_delay: RETRY_DELAY,
-                    max_delay: RETRY_DELAY,
-                    max_failures: RETRY_MAX,
-                    ..ReconnectPolicy::default()
-                };
-                trinect_rfb::connect_with_reconnect(dial, config, policy, on_event).await
+                trinect_rfb::connect_with_reconnect(dial, config, reconnect_policy(), on_event).await
             } else {
                 let stream = dial().await.map_err(trinect_rfb::Error::from)?;
                 trinect_rfb::connect(stream, config, on_event).await
@@ -5606,6 +5770,23 @@ pub(crate) async fn open_vnc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_key_questions_of_ended_logins_are_dropped() {
+        let question = |host: &str| UnknownHostKey {
+            protocol: "SSH",
+            host: host.into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:x".into(),
+        };
+        let (ended, ended_answer) = oneshot::channel();
+        let (waiting, _waiting_answer) = oneshot::channel();
+        let mut questions = VecDeque::from([(question("a"), ended), (question("b"), waiting)]);
+        drop(ended_answer);
+        drop_abandoned(&mut questions);
+        assert_eq!(questions.iter().map(|(q, _)| q.host.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
     fn vnc_key(fill: u8) -> trinect_rfb::ServerKey {
         let mut modulus = vec![fill; 256];
         modulus[255] |= 1;
@@ -5628,6 +5809,23 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_attempt_gets_as_long_as_the_first_connection() {
+        assert_eq!(reconnect_policy().attempt_timeout, CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn vnc_ca_file_that_cannot_be_read_names_the_field() {
+        assert_eq!(read_ca(None).unwrap(), None);
+        let missing = std::env::temp_dir().join(format!("trinect-no-ca-{}.pem", std::process::id()));
+        let failed = read_ca(Some(&missing)).unwrap_err();
+        assert!(failed.message.contains("Editar > VNC"), "{}", failed.message);
+        let path = std::env::temp_dir().join(format!("trinect-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, b"pem").unwrap();
+        assert_eq!(read_ca(Some(&path)).unwrap().as_deref(), Some(&b"pem"[..]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn vnc_server_key_is_asked_once_then_checked_and_a_change_blocks() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let dir = std::env::temp_dir().join(format!("trinect-vnc-key-{}", std::process::id()));
@@ -5639,6 +5837,7 @@ mod tests {
 
         let check = vnc_trust(&path, true, Arc::clone(&changed)).check("srv", 5900).unwrap();
         assert!(!(check.0)(&first), "an unknown key does not pass the handshake");
+        assert!(!vnc_trust(&path, true, Arc::clone(&changed)).rsa_aes_known("srv", 5900).unwrap());
 
         let refused =
             runtime.block_on(vnc_trust(&path, false, Arc::clone(&changed)).decide("srv", 5900, &first));
@@ -5647,6 +5846,9 @@ mod tests {
 
         runtime.block_on(vnc_trust(&path, true, Arc::clone(&changed)).decide("srv", 5900, &first)).unwrap();
         assert!((check.0)(&first));
+        let trust = vnc_trust(&path, true, Arc::clone(&changed));
+        assert!(trust.rsa_aes_known("srv", 5900).unwrap(), "a recorded key makes RSA-AES required");
+        assert!(!trust.rsa_aes_known("srv", 5901).unwrap() && !trust.rsa_aes_known("other", 5900).unwrap());
         assert!(!(check.0)(&second));
 
         let blocked =
@@ -5657,6 +5859,20 @@ mod tests {
         assert!(!(check.0)(&second));
         // The SSH key of the same host on port 22 is a separate entry.
         assert!(matches!(vnc_key_status(&path, "srv", 22, &first), Ok(trinect_ssh::HostKeyStatus::Unknown)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A known_hosts that did not parse used to read as "no RSA-AES key",
+    /// which silently stopped requiring RSA-AES.
+    #[test]
+    fn an_unreadable_known_hosts_fails_instead_of_dropping_rsa_aes() {
+        let dir = std::env::temp_dir().join(format!("trinect-vnc-bad-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        std::fs::write(&path, "[srv]:5900 ssh-rsa not-base64\n").unwrap();
+        let changed = Arc::new(std::sync::Mutex::new(None));
+        let failed = vnc_trust(&path, true, changed).rsa_aes_known("srv", 5900).unwrap_err();
+        assert!(failed.message.contains("known_hosts"), "{}", failed.message);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5767,6 +5983,137 @@ mod tests {
         assert!(app.quick.is_none() && app.sessions.get_mut(tab).unwrap().form.is_some());
     }
 
+    /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
+    /// the screen; nothing is connected.
+    fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+        let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        let terminal = terminal.then(|| {
+            TerminalColumn::new(Arc::clone(&link), app.runtime.handle().clone(), "127.0.0.1".into())
+        });
+        let session = OpenSession {
+            name: "127.0.0.1".into(),
+            address: "ops@127.0.0.1:22".into(),
+            services: Services { sftp: false, vnc, ssh: terminal.is_some() },
+            vnc: None,
+            ssh: Some(SshLink { link }),
+            terminal,
+            sftp: None,
+            columns: Columns::default(),
+            ports: None,
+            host: "127.0.0.1".into(),
+            jump: None,
+            vnc_route: vnc.then_some((true, 5900, 22)),
+            vnc_failed: None,
+            ssh_failed: None,
+        };
+        app.sessions.open_with(|_| Tab {
+            name: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            connection: None,
+            form: None,
+            state: TabState::Open(Box::new(session)),
+        })
+    }
+
+    #[test]
+    fn a_screen_that_drops_for_good_keeps_the_terminal() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, true, true);
+        let refused = trinect_rfb::Error::AuthFailed("senha trocada".into());
+        app.session_event(&ctx, tab, Event::Disconnected(Some(refused)));
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            panic!("the tab failed with its terminal")
+        };
+        assert!(session.terminal.is_some());
+        assert!(!session.services.vnc && session.vnc_route.is_none());
+        assert!(session.vnc_failed.as_deref().is_some_and(|reason| reason.contains("senha trocada")));
+
+        // Without a terminal or SFTP, nothing is left to keep.
+        let alone = open_session_tab(&mut app, true, false);
+        app.session_event(&ctx, alone, Event::Disconnected(None));
+        assert!(matches!(app.sessions.get_mut(alone).unwrap().state, TabState::Failed(_)));
+    }
+
+    #[test]
+    fn the_host_coming_back_reopens_the_shells_and_reads_the_files_again() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let tab = open_session_tab(&mut app, true, true);
+        // A port nobody listens on: SFTP fails as on a host that rebooted.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = trinect_ssh::Config { port, ..trinect_ssh::Config::new("127.0.0.1", "ops").unwrap() };
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        let sftp = SftpColumn::new(link, app.runtime.handle().clone(), &ctx);
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tab) else {
+            unreachable!()
+        };
+        let sftp = session.sftp.insert(sftp);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sftp.error().is_none() {
+            assert!(Instant::now() < deadline, "SFTP did not fail");
+            std::thread::sleep(Duration::from_millis(10));
+            sftp.poll();
+        }
+
+        // The screen coming back by itself, as with automatic reconnection.
+        session.host_back();
+        let terminal = session.terminal.as_ref().unwrap();
+        assert!(terminal.reopening(), "the tabs that lost their shell open again");
+        assert!(session.sftp.as_ref().unwrap().error().is_none(), "SFTP starts again");
+    }
+
+    #[test]
+    fn the_forwards_of_a_background_session_start_again() {
+        use ports::ssh_server::*;
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let runtime = app.runtime.handle().clone();
+        let (port, echo) =
+            runtime.block_on(async { (start_server("host_a", ALL_METHODS).await, start_echo().await) });
+        let dir = TempDir::new("ports-background");
+        let config = trinect_ssh::Config { password: Some(PASSWORD.into()), ..config(port, &dir) };
+        let link = Arc::new(Link::new(config, accept_all()));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let forward = catalog::Forward {
+            remote: false,
+            listen,
+            host: "127.0.0.1".into(),
+            port: echo,
+            auto: true,
+            note: String::new(),
+        };
+        let ports = runtime.block_on(ports::Ports::connect(Arc::clone(&link), &[forward]));
+        let tunnel = open_session_tab(&mut app, false, false);
+        let Some(Tab { state: TabState::Open(session), .. }) = app.sessions.get_mut(tunnel) else {
+            unreachable!()
+        };
+        session.ports = Some(ports);
+        // Work goes on in another tab.
+        open_session_tab(&mut app, false, true);
+
+        runtime.block_on(async {
+            let first = link.connection().await.unwrap();
+            first.close().await;
+            while !first.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let ctx = egui::Context::default();
+        let active = |app: &Trinect| match &app.sessions.get(tunnel).unwrap().state {
+            TabState::Open(session) => session.ports.as_ref().unwrap().active(),
+            _ => unreachable!(),
+        };
+        app.poll_ports(&ctx);
+        assert_eq!(active(&app), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while active(&app) == 0 {
+            assert!(Instant::now() < deadline, "the forward of the background tab did not start again");
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_ports(&ctx);
+        }
+    }
+
     /// A configuration folder with an editable team `n2` whose shared file,
     /// `base.toml` and `local.toml` hold connection `a`.
     fn team_config(name: &str) -> (PathBuf, PathBuf) {
@@ -5810,6 +6157,27 @@ mod tests {
         assert!(app.team_syncing.is_none(), "no sync starts");
         let shared = Catalog::load(&dir.join("shared.toml")).unwrap();
         assert!(shared.get("a").is_some(), "the team keeps its connection");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_file_imported_over_an_id_here_leaves_a_step_to_undo() {
+        let (dir, _) = team_config("import-toml");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut mine = Connection::new();
+        mine.id = "p".into();
+        mine.name = "Antiga".into();
+        app.catalog.upsert(mine.clone());
+        app.save_catalog();
+        let file = dir.join("import.toml");
+        let mut theirs = Connection { name: "Nova".into(), ..mine };
+        theirs.host = "192.0.2.40".into();
+        Catalog { connections: vec![theirs], ..Catalog::default() }.save(&file).unwrap();
+        let text = app.import_catalog_file(&egui::Context::default(), &file.to_string_lossy()).unwrap();
+        assert!(text.contains(&t!("app-imported-replaced", count = 1)), "{text}");
+        assert_eq!(Catalog::load(&dir.join(CATALOG_FILE)).unwrap().get("p").unwrap().name, "Nova");
+        let restored = app.undo.undo(&app.catalog).expect("the import is a step");
+        assert_eq!(restored.get("p").unwrap().name, "Antiga");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

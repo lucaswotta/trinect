@@ -1,12 +1,13 @@
-//! State of the machines: a TCP test on the port of each service, when
-//! the app opens, every few minutes and on request. A test only opens and
-//! closes a connection; nothing is sent.
+//! State of the machines: a TCP test on the port of each service, only
+//! when the user asks. A test only opens and closes a connection; nothing
+//! is sent. Asked to, a round also takes one picture of each VNC screen
+//! that answered, for the catalog grid.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -15,14 +16,15 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::catalog::Connection;
 use crate::prefs::Preferences;
-use crate::target::Jump;
+use crate::snapshot::Snapshot;
+use crate::target::{Jump, Secrets, Target};
 
 /// Tests running at the same time, as `prefs.checkMax` of the mockup.
 pub const MAX_PARALLEL: usize = 8;
-/// Time between two automatic rounds.
-pub const EVERY: Duration = Duration::from_secs(5 * 60);
 /// A port that does not answer within this is down.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Time a screen has to send its first picture once the session is open.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CheckState {
@@ -51,6 +53,16 @@ pub struct Probe {
     /// Tested through this jump, logging in with its saved secrets; an
     /// unknown jump host key counts as not answering, since nobody is asked.
     pub jump: Option<(Jump, Preferences)>,
+    /// The VNC screen to take a picture of once the ports answer.
+    pub screen: Option<Screen>,
+}
+
+/// What opening a VNC session for one picture needs.
+#[derive(Debug, Clone)]
+pub struct Screen {
+    pub connection: Connection,
+    pub jump: Option<Jump>,
+    pub prefs: Preferences,
 }
 
 impl Probe {
@@ -65,7 +77,22 @@ impl Probe {
             ssh_port: (services.ssh || services.sftp || tunnel).then_some(connection.ssh.port),
             other_port: (services.vnc && !connection.vnc.tunnel).then_some(connection.vnc.port),
             jump: Jump::resolve(&connection.ssh.jump, catalog).map(|jump| (jump, prefs.clone())),
+            screen: None,
         }
+    }
+
+    /// Also takes a picture of the screen, for a connection with VNC.
+    pub fn with_screen(
+        mut self,
+        connection: &Connection,
+        catalog: &[Connection],
+        prefs: &Preferences,
+    ) -> Self {
+        if connection.services.vnc {
+            let jump = Jump::resolve(&connection.ssh.jump, catalog);
+            self.screen = Some(Screen { connection: connection.clone(), jump, prefs: prefs.clone() });
+        }
+        self
     }
 
     pub fn ports(&self) -> Vec<u16> {
@@ -106,36 +133,99 @@ pub async fn tcp_probe(probe: Probe, port: u16) -> bool {
     opened
 }
 
+/// Opens a VNC session only to read one picture of the screen and closes
+/// it. Nothing goes to the server: no key, pointer or clipboard. Unknown
+/// host keys are refused, since nobody is there to be asked, and any
+/// failure gives `None`, which keeps the picture the grid had.
+pub async fn grab_screen(screen: Screen) -> Option<Snapshot> {
+    let Screen { connection, jump, prefs } = screen;
+    let loaded = tokio::task::spawn_blocking(move || {
+        let (secrets, _) = Secrets::load(&connection.id, &connection.inherited_vaults);
+        Target::from_connection(&connection, &prefs, secrets, jump).map(|target| (target, prefs))
+    });
+    let (target, prefs) = loaded.await.ok()?.ok()?;
+    grab_target(&target, &prefs).await
+}
+
+/// `grab_screen` once the secrets are read.
+async fn grab_target(target: &Target, prefs: &Preferences) -> Option<Snapshot> {
+    let known_hosts = prefs.known_hosts_path();
+    let quality = prefs.thumbnail_quality.params();
+    let refuse: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { false }));
+    let link = match target.ssh.as_ref().filter(|_| target.tunnel) {
+        Some(config) => {
+            let link = Arc::new(trinect_ssh::Link::new(config.clone(), refuse.clone()));
+            link.connection().await.ok()?;
+            Some(link)
+        }
+        None => None,
+    };
+    let options = crate::VncOptions {
+        jpeg_quality: Some(quality.jpeg_quality),
+        compress_level: Some(quality.compress_level),
+        reconnect: false,
+        update_interval: None,
+    };
+    let trust = crate::VncTrust { known_hosts, prompt: refuse, on_changed: Box::new(|_| {}) };
+    let updated = Arc::new(tokio::sync::Notify::new());
+    let on_update = Arc::clone(&updated);
+    let on_event = move |event| {
+        if matches!(event, trinect_rfb::Event::FramebufferUpdated) {
+            on_update.notify_one();
+        }
+    };
+    let session = crate::open_vnc(target, link, options, on_event, trust).await.ok()?;
+    tokio::time::timeout(PICTURE_TIMEOUT, updated.notified()).await.ok()?;
+    let framebuffer = session.framebuffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (width, height) = (usize::from(framebuffer.width()), usize::from(framebuffer.height()));
+    Some(Snapshot::from_framebuffer(framebuffer.rgba(), width, height, crate::snapshot::now()))
+}
+
 pub enum Event {
     Started(String),
     Finished(String, CheckResult),
+    Screen(String, Snapshot),
 }
 
 /// Tests every probe, at most `max` at a time, the ports of one probe
-/// one after the other. Returns when all are done or `events` is gone.
-pub async fn run_round<P, F>(probes: Vec<Probe>, max: usize, probe_port: P, events: Sender<Event>)
-where
+/// one after the other, then takes the picture of a screen that answered
+/// within the same limit. Returns when all are done or `events` is gone.
+pub async fn run_round<P, F, G, H>(
+    probes: Vec<Probe>,
+    max: usize,
+    probe_port: P,
+    grab: G,
+    events: Sender<Event>,
+) where
     P: Fn(Probe, u16) -> F + Send + Sync + 'static,
     F: Future<Output = bool> + Send,
+    G: Fn(Screen) -> H + Send + Sync + 'static,
+    H: Future<Output = Option<Snapshot>> + Send,
 {
     let permits = Arc::new(Semaphore::new(max.max(1)));
     let probe_port = Arc::new(probe_port);
+    let grab = Arc::new(grab);
     let mut tasks = JoinSet::new();
     for probe in probes {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else { break };
         if events.send(Event::Started(probe.id.clone())).is_err() {
             break;
         }
-        let probe_port = Arc::clone(&probe_port);
+        let (probe_port, grab) = (Arc::clone(&probe_port), Arc::clone(&grab));
         let events = events.clone();
         tasks.spawn(async move {
             let mut answered = Vec::new();
             for port in probe.ports() {
                 answered.push((port, probe_port(probe.clone(), port).await));
             }
-            drop(permit);
             let find = |port: Option<u16>| port.map(|p| answered.iter().any(|&(q, ok)| q == p && ok));
             let state = state_of(find(probe.ssh_port), find(probe.other_port));
+            if let Some(screen) = probe.screen.filter(|_| state != CheckState::Down)
+                && let Some(snapshot) = grab(screen).await
+            {
+                let _ = events.send(Event::Screen(probe.id.clone(), snapshot));
+            }
+            drop(permit);
             let result = CheckResult { state, at: unix_now(), ports: answered };
             let _ = events.send(Event::Finished(probe.id, result));
         });
@@ -151,7 +241,23 @@ pub fn unix_now() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     All,
+    /// The group and its subgroups, as "Abrir todas" of the same menu.
     Group(String),
+    /// One connection, by id, with its name for the notices.
+    One {
+        id: String,
+        name: String,
+    },
+}
+
+impl Scope {
+    pub fn covers(&self, connection: &Connection) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Group(folder) => connection.in_folder(folder),
+            Scope::One { id, .. } => connection.id == *id,
+        }
+    }
 }
 
 /// One round in progress.
@@ -163,55 +269,21 @@ pub struct Round {
     task: JoinHandle<()>,
 }
 
-/// When the next automatic round is due: right away, then every `every`.
-#[derive(Debug, Clone)]
-pub struct Schedule {
-    every: Duration,
-    next: Option<Instant>,
-}
-
-impl Schedule {
-    pub fn new(every: Duration) -> Self {
-        Self { every, next: None }
-    }
-
-    /// True once per period; the next one counts from `now`.
-    pub fn due(&mut self, now: Instant) -> bool {
-        match self.next {
-            Some(next) if now < next => false,
-            _ => {
-                self.next = Some(now + self.every);
-                true
-            }
-        }
-    }
-
-    /// Time left until the next round, to wake the window for it.
-    pub fn wait(&self, now: Instant) -> Duration {
-        self.next.map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
-    }
-}
-
 /// The last result of each connection and the round in progress.
+#[derive(Default)]
 pub struct Checker {
     pub results: HashMap<String, CheckResult>,
     /// Connections being tested now.
     pub running: HashSet<String>,
     pub round: Option<Round>,
-    pub schedule: Schedule,
-}
-
-impl Default for Checker {
-    fn default() -> Self {
-        Self { results: HashMap::new(), running: HashSet::new(), round: None, schedule: Schedule::new(EVERY) }
-    }
+    /// Pictures the round took, for the app to keep in the gallery.
+    screens: Vec<(String, Snapshot)>,
 }
 
 impl Checker {
-    /// Whether the automatic round is due now: only with `periodic` on,
-    /// once per period, and never over a running round.
-    pub fn automatic_due(&mut self, periodic: bool, now: Instant) -> bool {
-        periodic && self.schedule.due(now) && !self.is_running()
+    /// The pictures taken since the last call.
+    pub fn take_screens(&mut self) -> Vec<(String, Snapshot)> {
+        std::mem::take(&mut self.screens)
     }
 
     pub fn is_running(&self) -> bool {
@@ -226,14 +298,21 @@ impl Checker {
         catalog: &[Connection],
         prefs: &Preferences,
         scope: Scope,
+        screens: bool,
     ) -> bool {
         if self.round.is_some() || connections.is_empty() {
             return false;
         }
-        let probes: Vec<Probe> = connections.iter().map(|c| Probe::of(c, catalog, prefs)).collect();
+        let probes: Vec<Probe> = connections
+            .iter()
+            .map(|c| {
+                let probe = Probe::of(c, catalog, prefs);
+                if screens { probe.with_screen(c, catalog, prefs) } else { probe }
+            })
+            .collect();
         let (sender, events) = mpsc::channel();
         let total = probes.len();
-        let task = runtime.spawn(run_round(probes, MAX_PARALLEL, tcp_probe, sender));
+        let task = runtime.spawn(run_round(probes, MAX_PARALLEL, tcp_probe, grab_screen, sender));
         self.round = Some(Round { scope, total, done: 0, events, task });
         true
     }
@@ -259,6 +338,7 @@ impl Checker {
                     self.results.insert(id, result);
                     round.done += 1;
                 }
+                Event::Screen(id, snapshot) => self.screens.push((id, snapshot)),
             }
         }
         if round.done >= round.total || round.task.is_finished() && round.events.try_recv().is_err() {
@@ -268,11 +348,9 @@ impl Checker {
         None
     }
 
-    /// What the catalog draws this frame, `periodic` as the preferences
-    /// say.
-    pub fn view(&self, periodic: bool) -> CheckView {
+    /// What the catalog draws this frame.
+    pub fn view(&self) -> CheckView {
         CheckView {
-            periodic,
             states: self.results.iter().map(|(id, result)| (id.clone(), result.state)).collect(),
             running: self.running.clone(),
             progress: self.round.as_ref().map(|round| (round.done, round.total)),
@@ -291,8 +369,6 @@ pub struct CheckView {
     pub progress: Option<(usize, usize)>,
     /// Unix seconds of the newest result.
     pub last_at: Option<u64>,
-    /// The periodic check is on.
-    pub periodic: bool,
 }
 
 impl CheckView {
@@ -317,11 +393,19 @@ impl CheckView {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     fn probe(id: &str, port: u16) -> Probe {
-        Probe { id: id.into(), host: "127.0.0.1".into(), ssh_port: Some(port), other_port: None, jump: None }
+        Probe {
+            id: id.into(),
+            host: "127.0.0.1".into(),
+            ssh_port: Some(port),
+            other_port: None,
+            jump: None,
+            screen: None,
+        }
     }
 
     #[test]
@@ -355,30 +439,159 @@ mod tests {
     }
 
     #[test]
-    fn checks_only_by_hand_unless_periodic() {
-        let mut checker = Checker::default();
-        let start = Instant::now();
-        assert!(!Preferences::default().periodic_check);
-        assert!(!checker.automatic_due(false, start));
-        assert!(!checker.automatic_due(false, start + 3 * EVERY));
-        assert!(checker.automatic_due(true, start));
-        assert!(!checker.automatic_due(true, start + Duration::from_secs(1)));
-        assert!(checker.automatic_due(true, start + EVERY));
-        let old: Preferences = toml::from_str("auto_reconnect = true\n").unwrap();
-        assert!(!old.periodic_check);
+    fn group_scope_covers_the_subgroups() {
+        let in_folder = |folder: &str| Connection { folder: folder.into(), ..Connection::new() };
+        let scope = Scope::Group("Filiais".into());
+        assert!(scope.covers(&in_folder("Filiais")));
+        assert!(scope.covers(&in_folder("Filiais/Filial 117")));
+        assert!(!scope.covers(&in_folder("Filiais 2")));
+        assert!(!scope.covers(&in_folder("")));
+        assert!(Scope::All.covers(&in_folder("")));
+        let one = in_folder("Filiais");
+        let scope = Scope::One { id: one.id.clone(), name: "Estação 301".into() };
+        assert!(scope.covers(&one));
+        assert!(!scope.covers(&in_folder("Filiais")));
     }
 
     #[test]
-    fn schedule_runs_on_open_then_every_period() {
-        let start = Instant::now();
-        let mut schedule = Schedule::new(EVERY);
-        assert!(schedule.due(start));
-        assert!(!schedule.due(start + Duration::from_secs(1)));
-        assert!(!schedule.due(start + EVERY - Duration::from_millis(1)));
-        assert_eq!(schedule.wait(start + Duration::from_secs(60)), EVERY - Duration::from_secs(60));
-        assert!(schedule.due(start + EVERY));
-        assert!(!schedule.due(start + EVERY + Duration::from_secs(1)));
-        assert!(schedule.due(start + 2 * EVERY));
+    fn preferences_with_the_old_periodic_check_still_load() {
+        let old: Preferences = toml::from_str("auto_reconnect = false\nperiodic_check = true\n").unwrap();
+        assert_eq!(old, Preferences { auto_reconnect: false, ..Preferences::default() });
+    }
+
+    async fn no_screen(_: Screen) -> Option<Snapshot> {
+        None
+    }
+
+    /// Screens that answer get their picture; one that is down is not
+    /// opened, and a grab that fails sends nothing, so the old picture stays.
+    #[tokio::test]
+    async fn round_takes_pictures_of_the_screens_that_answer() {
+        let screen = |id: &str| {
+            let mut connection = named(id, "127.0.0.1");
+            connection.id = id.into();
+            connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: false };
+            Screen { connection, jump: None, prefs: Preferences::default() }
+        };
+        let probes: Vec<Probe> = ["up", "down", "broken", "plain"]
+            .into_iter()
+            .map(|id| Probe { screen: (id != "plain").then(|| screen(id)), ..probe(id, 22) })
+            .collect();
+        let answers = |probe: Probe, _: u16| async move { probe.id != "down" };
+        let grabbed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = Arc::clone(&grabbed);
+        let grab = move |screen: Screen| {
+            asked.lock().unwrap().push(screen.connection.id.clone());
+            async move {
+                (screen.connection.id == "up").then(|| Snapshot {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                    taken: 7,
+                })
+            }
+        };
+        let (sender, events) = mpsc::channel();
+        run_round(probes, MAX_PARALLEL, answers, grab, sender).await;
+        let pictures: Vec<String> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Screen(id, snapshot) => Some(format!("{id}@{}", snapshot.taken)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pictures, ["up@7"]);
+        let mut asked = grabbed.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, ["broken", "up"]);
+    }
+
+    /// A VNC server of 8x8 that sends one gray picture, without password,
+    /// and returns the types of the messages the client sent.
+    async fn fake_vnc_server() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"RFB 003.008\n").await.unwrap();
+            stream.read_exact(&mut [0u8; 12]).await.unwrap();
+            stream.write_all(&[1, 1]).await.unwrap();
+            stream.read_u8().await.unwrap();
+            stream.write_all(&0u32.to_be_bytes()).await.unwrap();
+            stream.read_u8().await.unwrap();
+            let mut init = vec![0, 8, 0, 8, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
+            init.extend_from_slice(&0u32.to_be_bytes());
+            stream.write_all(&init).await.unwrap();
+            let mut kinds = Vec::new();
+            let mut answered = false;
+            while let Ok(kind) = stream.read_u8().await {
+                kinds.push(kind);
+                let rest = match kind {
+                    0 => 19,
+                    2 => {
+                        stream.read_u8().await.unwrap();
+                        4 * usize::from(stream.read_u16().await.unwrap())
+                    }
+                    3 => 9,
+                    4 => 7,
+                    5 => 5,
+                    6 => {
+                        stream.read_exact(&mut [0u8; 3]).await.unwrap();
+                        stream.read_u32().await.unwrap() as usize
+                    }
+                    _ => break,
+                };
+                let mut skipped = vec![0u8; rest];
+                if stream.read_exact(&mut skipped).await.is_err() {
+                    break;
+                }
+                if kind == 3 && !answered {
+                    answered = true;
+                    let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 0];
+                    update.extend(std::iter::repeat_n(0x80, 8 * 8 * 4));
+                    stream.write_all(&update).await.unwrap();
+                }
+            }
+            kinds
+        });
+        (port, server)
+    }
+
+    /// "Verificar e atualizar a imagem" keeps the first picture and only
+    /// reads: no key, pointer or clipboard message reaches the server.
+    #[tokio::test]
+    async fn grab_reads_one_picture_and_sends_no_input() {
+        let (port, server) = fake_vnc_server().await;
+        let mut connection = named("tela", "127.0.0.1");
+        connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: false };
+        connection.vnc.tunnel = false;
+        connection.vnc.port = port;
+        let dir = std::env::temp_dir().join(format!("trinect-grab-{}", std::process::id()));
+        let prefs = Preferences { known_hosts: Some(dir.join("known_hosts")), ..Preferences::default() };
+        let target = Target::from_connection(&connection, &prefs, Secrets::default(), None).unwrap();
+        let snapshot = grab_target(&target, &prefs).await.expect("a picture");
+        assert_eq!((snapshot.width, snapshot.height), (8, 8));
+        assert_eq!(&snapshot.rgba[..3], &[0x80, 0x80, 0x80]);
+        let kinds = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert!(kinds.contains(&3), "{kinds:?}");
+        assert!(kinds.iter().all(|kind| ![4, 5, 6].contains(kind)), "{kinds:?}");
+    }
+
+    /// A screen that does not answer gives no picture, so the grid keeps
+    /// the one it had.
+    #[tokio::test]
+    async fn grab_of_a_closed_port_gives_nothing() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut connection = named("tela", "127.0.0.1");
+        connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: false };
+        connection.vnc.tunnel = false;
+        connection.vnc.port = port;
+        let prefs = Preferences::default();
+        let target = Target::from_connection(&connection, &prefs, Secrets::default(), None).unwrap();
+        assert!(grab_target(&target, &prefs).await.is_none());
     }
 
     /// A fake server that keeps each connection until the client closes it.
@@ -418,12 +631,12 @@ mod tests {
         };
         let probes: Vec<Probe> = (0..20).map(|n| probe(&format!("c{n}"), 22)).collect();
         let (sender, events) = mpsc::channel();
-        run_round(probes, MAX_PARALLEL, slow_probe, sender).await;
+        run_round(probes, MAX_PARALLEL, slow_probe, no_screen, sender).await;
         let finished: Vec<CheckResult> = events
             .try_iter()
             .filter_map(|event| match event {
                 Event::Finished(_, result) => Some(result),
-                Event::Started(_) => None,
+                Event::Started(_) | Event::Screen(..) => None,
             })
             .collect();
         assert_eq!(finished.len(), 20);
@@ -453,8 +666,15 @@ mod tests {
         down.id = "down".into();
         down.ssh.port = 1;
         let mut checker = Checker::default();
-        assert!(checker.start(runtime.handle(), &[&up, &down], &[], &Preferences::default(), Scope::All));
-        assert!(!checker.start(runtime.handle(), &[&up], &[], &Preferences::default(), Scope::All));
+        assert!(checker.start(
+            runtime.handle(),
+            &[&up, &down],
+            &[],
+            &Preferences::default(),
+            Scope::All,
+            false
+        ));
+        assert!(!checker.start(runtime.handle(), &[&up], &[], &Preferences::default(), Scope::All, false));
         let deadline = Instant::now() + Duration::from_secs(5);
         let round = loop {
             if let Some(round) = checker.poll() {
@@ -464,10 +684,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!((round.done, round.total), (2, 2));
-        assert_eq!(checker.view(false).state(&up.id), Some(CheckState::Up));
-        assert_eq!(checker.view(false).state(&down.id), Some(CheckState::Down));
+        assert_eq!(checker.view().state(&up.id), Some(CheckState::Up));
+        assert_eq!(checker.view().state(&down.id), Some(CheckState::Down));
         assert!(checker.running.is_empty());
-        let view = checker.view(false);
+        let view = checker.view();
         assert_eq!(view.progress, None);
         assert_eq!(
             view.summary([up.id.as_str(), down.id.as_str()].into_iter()),

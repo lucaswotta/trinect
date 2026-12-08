@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use trinect_ssh::transfer::{Direction, Job, JobState, Request};
 use trinect_ssh::{Config, Connection, Link, Transfers};
 
+type Change = Box<dyn FnOnce(&mut Disk) + Send>;
+
 #[derive(Default)]
 struct Disk {
     /// Contents and permission bits.
@@ -24,6 +26,11 @@ struct Disk {
     drop_on: Option<(&'static str, String)>,
     /// Each file created by an open, with the permissions it asked for.
     created: Vec<(String, Option<u32>)>,
+    /// Runs on the first open of this path, as a file changing under a copy.
+    on_open: Option<(String, Change)>,
+    /// Appended to this path each time it is opened, like a log being
+    /// written while it is read.
+    grows: Option<(String, Vec<u8>)>,
 }
 
 impl Disk {
@@ -110,6 +117,10 @@ impl russh_sftp::server::Handler for FakeSftp {
         }
         {
             let mut disk = self.disk.lock().unwrap();
+            if disk.on_open.as_ref().is_some_and(|(path, _)| *path == filename) {
+                let (_, change) = disk.on_open.take().unwrap();
+                change(&mut disk);
+            }
             let exists = disk.files.contains_key(&filename);
             if exists && pflags.contains(OpenFlags::EXCLUDE) {
                 return Err(StatusCode::Failure);
@@ -123,6 +134,11 @@ impl russh_sftp::server::Handler for FakeSftp {
             }
             if pflags.contains(OpenFlags::TRUNCATE) {
                 disk.files.get_mut(&filename).unwrap().0.clear();
+            }
+            if let Some((path, more)) = disk.grows.clone()
+                && path == filename
+            {
+                disk.files.get_mut(&filename).unwrap().0.extend(more);
             }
         }
         self.next_handle += 1;
@@ -376,6 +392,50 @@ async fn a_retry_does_not_resume_a_part_it_never_truncated() {
     let job = wait_done(&transfers, id).await;
     assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
     assert_eq!(disk.lock().unwrap().files["/srv/envio.log"].0, b"novo-conteudo");
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_grows_is_copied_whole_or_not_at_all() {
+    let dir = TempDir::new("fake-grow");
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-grow");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let disk = Disk::new(&[("/srv/app.log", b"linha 1\n", 0o644)]);
+    // The log grows on every open: the download stops at the size its
+    // stat saw instead of retrying until it gives up.
+    disk.lock().unwrap().grows = Some(("/srv/app.log".into(), b"linha 2\n".to_vec()));
+    let port = start(&disk).await;
+    let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
+    let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
+
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: "/srv/app.log".into(),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
+    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"linha 1\n");
+
+    // The local file grows after its size was taken: the upload fails and
+    // the remote file is not replaced by a copy of the wrong length.
+    let local = work.join("envio.log");
+    std::fs::write(&local, "linha 1\n").unwrap();
+    let grown = local.clone();
+    disk.lock().unwrap().on_open = Some((
+        "/srv/envio.log.part".into(),
+        Box::new(move |_: &mut Disk| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&grown).unwrap();
+            file.write_all(b"linha 2\n").unwrap();
+        }),
+    ));
+    let id = transfers.push(Request { direction: Direction::Upload, local, remote: "/srv/envio.log".into() });
+    let job = wait_done(&transfers, id).await;
+    assert!(matches!(&job.state, JobState::Failed(error) if error.contains("mudou")), "{job:?}");
+    assert!(!disk.lock().unwrap().files.contains_key("/srv/envio.log"));
 
     std::fs::remove_dir_all(&work).unwrap();
 }

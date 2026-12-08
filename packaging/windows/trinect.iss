@@ -5,7 +5,7 @@
   #error Pass /DAppVersion=<version>
 #endif
 #ifndef StageDir
-  #error Pass /DStageDir=<folder with trinect.exe, README.md and the licenses>
+  #error Pass /DStageDir=<folder with trinect.exe, README.md, the licenses and the notices>
 #endif
 
 [Setup]
@@ -44,6 +44,9 @@ Source: "{#StageDir}\trinect.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD-PARTY-LICENSES.html"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\OFL-Inter.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\OFL-JetBrainsMono.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Trinect"; Filename: "{app}\trinect.exe"

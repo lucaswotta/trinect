@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::auth::vnc_auth_response;
+use crate::auth::{ms_logon_ii_response, vnc_auth_response};
 use crate::encoding::cursor::{self, Cursor};
 use crate::encoding::hextile;
 use crate::encoding::tight::{Tight, TightRect};
@@ -25,6 +26,8 @@ use crate::vencrypt::{self, TlsConfig};
 const SECURITY_NONE: u8 = 1;
 const SECURITY_VNC: u8 = 2;
 const SECURITY_VENCRYPT: u8 = 19;
+/// UltraVNC's MS-Logon II: a Windows account instead of the VNC password.
+const SECURITY_MS_LOGON_II: u8 = 113;
 
 /// Largest remote desktop accepted, per side and in area. 16384 px fits
 /// four 4K monitors side by side; 64 Mpx is 256 MiB of RGBA. The server
@@ -32,6 +35,11 @@ const SECURITY_VENCRYPT: u8 = 19;
 /// allocate gigabytes and abort.
 const MAX_SCREEN_SIDE: u16 = 16384;
 const MAX_SCREEN_PIXELS: u32 = 1 << 26;
+
+/// Longest clipboard text taken from the server. A larger one is read and
+/// thrown away: putting part of it on the local clipboard would paste
+/// something other than what was copied.
+const MAX_CUT_TEXT: u32 = 1 << 20;
 
 /// 32 bpp, depth 24, little endian, true colour, max 255, shifts 16/8/0.
 const PIXEL_FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
@@ -50,10 +58,41 @@ pub enum Error {
     PasswordRequired,
     #[error("server requires a user name")]
     UsernameRequired,
-    #[error("authentication failed: {0}")]
+    /// The reason the server gave; empty when it gives none (RFB 3.3 and
+    /// 3.7).
+    #[error("authentication failed: {}", if .0.is_empty() { "wrong password" } else { .0.as_str() })]
     AuthFailed(String),
+    /// RSA-AES carries the user name and the password in at most 255 bytes
+    /// each; MS-Logon II in 255 and 63.
+    #[error("the user name or the password is longer than the security type carries")]
+    CredentialTooLong,
     #[error("TLS: {0}")]
     Tls(String),
+    /// The server offers only the VeNCrypt X509 subtypes, which need the CA
+    /// that signed its certificate.
+    #[error("server only offers X509 subtypes; configure the CA certificate")]
+    CaRequired,
+    /// The configured CA could not be read as PEM certificates.
+    #[error("CA certificate: {0}")]
+    InvalidCa(String),
+    /// The certificate of an X509 subtype did not pass the configured CA or
+    /// is for another name.
+    #[error("server certificate rejected: {0}")]
+    CertificateRejected(String),
+    /// The server offers only TLSPlain, which would send the password to a
+    /// server whose certificate is not checked.
+    #[error(
+        "server only offers TLSPlain, which would send the password to a server whose certificate is not \
+         checked"
+    )]
+    PlainWithoutCa,
+    /// The TLS subtype failed the handshake, most likely because the server
+    /// runs anonymous Diffie-Hellman, which rustls does not implement.
+    #[error(
+        "TLS handshake for {0} failed; the server likely requires anonymous TLS, which is not implemented: \
+         configure its CA to use an X509 subtype"
+    )]
+    AnonymousTls(String),
     #[error("server stopped responding")]
     Timeout,
     #[error("protocol violation: {0}")]
@@ -62,6 +101,21 @@ pub enum Error {
     /// credentials were not sent.
     #[error("the server's RSA key is not trusted")]
     UntrustedServerKey(ServerKey),
+    /// `Config::require_rsa_aes` was set and the server offered no RSA-AES
+    /// type; nothing was sent. Someone in the path may be answering in the
+    /// server's place to get the VncAuth response.
+    #[error("the server no longer offers RSA-AES (offered {0:?})")]
+    RsaAesWithdrawn(Vec<u32>),
+    /// The session opened encrypted and, on reconnecting, the server
+    /// offered no type that encrypts with a checked identity; nothing was
+    /// sent.
+    #[error("on reconnecting the server no longer offers encrypted security (offered {0:?})")]
+    EncryptionWithdrawn(Vec<u32>),
+    /// The server offers only MS-Logon II and `Config::private_link` is
+    /// not set; the account was not sent, since anyone who sees or answers
+    /// the 64-bit exchange reads it.
+    #[error("server only offers MS-Logon II, which exposes the account outside a private link")]
+    MsLogonWithoutPrivateLink,
 }
 
 impl Error {
@@ -112,7 +166,8 @@ impl std::fmt::Debug for ServerKeyCheck {
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub password: Option<String>,
-    /// User name for the VeNCrypt Plain subtypes and RSA-AES (RA2).
+    /// User name for the VeNCrypt Plain subtypes, RSA-AES (RA2) and
+    /// MS-Logon II.
     pub username: Option<String>,
     /// Keep other viewers connected instead of asking the server to drop them.
     pub shared: bool,
@@ -130,6 +185,15 @@ pub struct Config {
     /// Checks the RSA-AES server key. `None` accepts any key, and the
     /// session then does not count as encrypted.
     pub server_key_check: Option<ServerKeyCheck>,
+    /// Accept only the RSA-AES types, for a server whose RSA-AES key is
+    /// already trusted: it has shown it speaks RSA-AES, so an answer with
+    /// only weaker types is refused before any credential goes out.
+    pub require_rsa_aes: bool,
+    /// The stream runs over a link already private, such as an SSH tunnel.
+    /// Only then is MS-Logon II used: its 64-bit Diffie-Hellman, with
+    /// parameters the server picks, hands the account to anyone in the
+    /// path.
+    pub private_link: bool,
 }
 
 /// Link supervision and backoff. The wait before an attempt starts at
@@ -188,6 +252,11 @@ pub enum Event {
     CursorChanged,
     Bell,
     CutText(String),
+    /// The server copied a text longer than the client takes; it was
+    /// skipped and the local clipboard kept what it had.
+    CutTextTooLong {
+        length: u32,
+    },
     /// The link dropped and attempt number `attempt` is about to start.
     Reconnecting {
         attempt: u32,
@@ -195,7 +264,13 @@ pub enum Event {
         /// Wait before the attempt starts.
         delay: Duration,
     },
-    Reconnected,
+    /// The link is back. A reconnect never takes security weaker than the
+    /// first connection's, but the type may differ, so the session's
+    /// `security` and `encrypted` are replaced by these.
+    Reconnected {
+        security: String,
+        encrypted: bool,
+    },
     /// `max_failures` attempts in a row failed; nothing more is tried until
     /// `Session::retry`.
     GaveUp {
@@ -279,7 +354,7 @@ where
     S: Transport + 'static,
     F: Fn(Event) + Send + Sync + 'static,
 {
-    let handshake = handshake(Box::new(stream), &config).await?;
+    let handshake = handshake(Box::new(stream), &config, false).await?;
     Ok(start(handshake, None, config, ReconnectPolicy::default(), Arc::new(on_event)))
 }
 
@@ -302,7 +377,7 @@ where
         let attempt = dial();
         Box::pin(async move { attempt.await.map(|stream| Box::new(stream) as BoxedTransport) })
     });
-    let handshake = handshake(dialer().await?, &config).await?;
+    let handshake = handshake(dialer().await?, &config, false).await?;
     Ok(start(handshake, Some(dialer), config, policy, Arc::new(on_event)))
 }
 
@@ -392,6 +467,10 @@ async fn supervise(
     on_event: EventSink,
 ) {
     let mut backoff = Backoff { policy, failures: 0, attempts: 0 };
+    // Whoever cuts the link could answer the next dial with a weaker type
+    // and read the screen or get the password; a session that opened
+    // encrypted only comes back encrypted.
+    let encrypted_only = current.encrypted;
     loop {
         // Dropping the session closes the input channel, which ends the
         // connection after the queued input is written.
@@ -449,7 +528,7 @@ async fn supervise(
             while control.input.try_recv().is_ok() {}
             let attempt_result = tokio::select! {
                 result = tokio::time::timeout(policy.attempt_timeout, async {
-                    handshake(dial().await?, &config).await
+                    handshake(dial().await?, &config, encrypted_only).await
                 }) => result,
                 _ = &mut control.shutdown => return,
             };
@@ -464,13 +543,22 @@ async fn supervise(
             }
             backoff.failures += 1;
         };
-        on_event(Event::Reconnected);
+        on_event(Event::Reconnected { security: current.security.clone(), encrypted: current.encrypted });
     }
 }
 
-async fn handshake(mut stream: BoxedTransport, config: &Config) -> Result<Handshake, Error> {
+/// `encrypted_only` accepts only the types that encrypt with a checked
+/// server identity, refusing the others before any credential is sent.
+async fn handshake(
+    mut stream: BoxedTransport,
+    config: &Config,
+    encrypted_only: bool,
+) -> Result<Handshake, Error> {
     let minor = negotiate_version(&mut stream).await?;
-    let (mut stream, security, encrypted) = authenticate(stream, minor, config).await?;
+    let (mut stream, security, encrypted) = authenticate(stream, minor, config, encrypted_only).await?;
+    if encrypted_only && !encrypted {
+        return Err(Error::EncryptionWithdrawn(Vec::new()));
+    }
 
     stream.write_u8(u8::from(config.shared)).await?;
     stream.flush().await?;
@@ -517,7 +605,7 @@ pub fn accepted_minor(greeting: &[u8]) -> Option<u8> {
 
 /// Whether the client can authenticate with this security type.
 pub fn is_supported_security(kind: u32) -> bool {
-    [SECURITY_NONE, SECURITY_VNC, SECURITY_VENCRYPT, RA2, RA2NE, RA2_256, RA2NE_256]
+    [SECURITY_NONE, SECURITY_VNC, SECURITY_VENCRYPT, RA2, RA2NE, RA2_256, RA2NE_256, SECURITY_MS_LOGON_II]
         .into_iter()
         .any(|known| u32::from(known) == kind)
 }
@@ -534,7 +622,9 @@ async fn authenticate(
     mut stream: BoxedTransport,
     minor: u8,
     config: &Config,
+    encrypted_only: bool,
 ) -> Result<(BoxedTransport, String, bool), Error> {
+    let allowed = |kind: u8| allowed(kind, config, encrypted_only);
     let security = if minor == 3 {
         let chosen = stream.read_u32().await?;
         if chosen == 0 {
@@ -548,12 +638,20 @@ async fn authenticate(
         }
         let mut offered = vec![0u8; usize::from(count)];
         stream.read_exact(&mut offered).await?;
-        let Some(chosen) = preference(config).into_iter().find(|kind| offered.contains(kind)) else {
-            return Err(Error::NoSupportedSecurity(offered.into_iter().map(u32::from).collect()));
+        let usable = |kind: &u8| offered.contains(kind);
+        let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind)).find(usable) else {
+            let offered = offered.iter().copied().map(u32::from).collect();
+            return Err(match preference(config).iter().any(usable) {
+                true => refusal(offered, config, encrypted_only),
+                false => Error::NoSupportedSecurity(offered),
+            });
         };
         stream.write_u8(chosen).await?;
         chosen
     };
+    if !allowed(security) {
+        return Err(refusal(vec![u32::from(security)], config, encrypted_only));
+    }
 
     match security {
         SECURITY_NONE => {
@@ -569,10 +667,15 @@ async fn authenticate(
             Ok((stream, "VNC".into(), false))
         }
         SECURITY_VENCRYPT => {
-            let (stream, subtype, verified) = vencrypt::negotiate(stream, config).await?;
+            let (stream, subtype, verified) = vencrypt::negotiate(stream, config, encrypted_only).await?;
             let mut stream = stream;
             check_security_result(&mut stream, minor).await?;
             Ok((stream, format!("VeNCrypt {subtype}"), verified))
+        }
+        SECURITY_MS_LOGON_II => {
+            ms_logon_ii(&mut stream, config).await?;
+            check_security_result(&mut stream, minor).await?;
+            Ok((stream, "MS-Logon II".into(), false))
         }
         RA2 | RA2NE | RA2_256 | RA2NE_256 => {
             let mut stream = ra2::negotiate(stream, security, config).await?;
@@ -581,6 +684,35 @@ async fn authenticate(
             Ok((stream, ra2::name(security).into(), encrypted))
         }
         other => Err(Error::NoSupportedSecurity(vec![u32::from(other)])),
+    }
+}
+
+/// Whether the client may authenticate with `kind`, a type it supports.
+/// With `encrypted_only`, only the types that can encrypt with a checked
+/// identity pass: RSA-AES with a key check and VeNCrypt with a CA, which
+/// then uses only its X509 subtypes. MS-Logon II needs a private link.
+fn allowed(kind: u8, config: &Config, encrypted_only: bool) -> bool {
+    if kind == SECURITY_MS_LOGON_II && !config.private_link {
+        return false;
+    }
+    let rsa_aes = matches!(kind, RA2 | RA2NE | RA2_256 | RA2NE_256);
+    let encrypts = match kind {
+        RA2 | RA2_256 => config.server_key_check.is_some(),
+        SECURITY_VENCRYPT => config.tls.ca_pem.is_some(),
+        _ => false,
+    };
+    (!config.require_rsa_aes || rsa_aes) && (!encrypted_only || encrypts)
+}
+
+/// Why the server's supported types were all turned down by `allowed`.
+fn refusal(offered: Vec<u32>, config: &Config, encrypted_only: bool) -> Error {
+    let rsa_aes = offered.iter().any(|&kind| matches!(kind, 5 | 6 | 129 | 130));
+    if config.require_rsa_aes && !rsa_aes {
+        Error::RsaAesWithdrawn(offered)
+    } else if encrypted_only {
+        Error::EncryptionWithdrawn(offered)
+    } else {
+        Error::MsLogonWithoutPrivateLink
     }
 }
 
@@ -597,7 +729,7 @@ async fn authenticate(
 fn preference(config: &Config) -> Vec<u8> {
     let has_ca = config.tls.ca_pem.is_some();
     let has_password = config.password.is_some();
-    let mut order = Vec::with_capacity(7);
+    let mut order = Vec::with_capacity(8);
     if has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -608,7 +740,7 @@ fn preference(config: &Config) -> Vec<u8> {
     if !has_password {
         order.extend([RA2_256, RA2]);
     }
-    order.extend([RA2NE_256, RA2NE, SECURITY_VNC]);
+    order.extend([RA2NE_256, RA2NE, SECURITY_VNC, SECURITY_MS_LOGON_II]);
     if !has_ca {
         order.push(SECURITY_VENCRYPT);
     }
@@ -628,6 +760,29 @@ pub(crate) async fn vnc_auth<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn ms_logon_ii<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &Config,
+) -> Result<(), Error> {
+    let generator = stream.read_u64().await?;
+    let modulus = stream.read_u64().await?;
+    let server_public = stream.read_u64().await?;
+    let username = config.username.as_deref().ok_or(Error::UsernameRequired)?;
+    let password = config.password.as_deref().ok_or(Error::PasswordRequired)?;
+    if modulus < 2 {
+        return Err(Error::Protocol(format!("MS-Logon II modulus {modulus}")));
+    }
+    // The thread's generator is not `Send`, so it is gone before the write.
+    let response = {
+        let mut rng = rand::rng();
+        let private = rng.random::<u64>();
+        let mut fill = |field: &mut [u8]| rng.fill(field);
+        ms_logon_ii_response(generator, modulus, server_public, private, username, password, &mut fill)?
+    };
+    stream.write_all(&response).await?;
+    Ok(())
+}
+
 async fn check_security_result<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     minor: u8,
@@ -636,7 +791,7 @@ async fn check_security_result<S: AsyncRead + AsyncWrite + Unpin>(
     if stream.read_u32().await? == 0 {
         return Ok(());
     }
-    let reason = if minor == 8 { read_string(stream).await? } else { "wrong password".into() };
+    let reason = if minor == 8 { read_string(stream).await? } else { String::new() };
     Err(Error::AuthFailed(reason))
 }
 
@@ -913,7 +1068,20 @@ async fn read_loop<R: AsyncRead + Unpin>(
             3 => {
                 let mut padding = [0u8; 3];
                 reader.read_exact(&mut padding).await?;
-                on_event(Event::CutText(read_string(reader).await?));
+                let length = reader.read_u32().await?;
+                if length > MAX_CUT_TEXT {
+                    let skipped =
+                        tokio::io::copy(&mut (&mut *reader).take(u64::from(length)), &mut tokio::io::sink())
+                            .await?;
+                    if skipped < u64::from(length) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
+                    on_event(Event::CutTextTooLong { length });
+                } else {
+                    let mut bytes = vec![0u8; length as usize];
+                    reader.read_exact(&mut bytes).await?;
+                    on_event(Event::CutText(latin1_to_string(&bytes)));
+                }
             }
             other => return Err(Error::Protocol(format!("unknown server message {other}"))),
         }

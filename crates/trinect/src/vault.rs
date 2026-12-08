@@ -14,16 +14,23 @@ pub enum Secret {
     VncPassword,
     SshPassword,
     SshKeyPassphrase,
+    /// Typed in the login prompt of a connection that inherits its group's
+    /// login, for that connection only. Apart from `SshPassword`, which may
+    /// hold an old copy of the group's password.
+    SshOwnPassword,
 }
 
 impl Secret {
-    pub const ALL: [Secret; 3] = [Secret::VncPassword, Secret::SshPassword, Secret::SshKeyPassphrase];
+    /// The secrets of the connection editor come first, in its order.
+    pub const ALL: [Secret; 4] =
+        [Secret::VncPassword, Secret::SshPassword, Secret::SshKeyPassphrase, Secret::SshOwnPassword];
 
     fn suffix(self) -> &'static str {
         match self {
             Secret::VncPassword => "vnc",
             Secret::SshPassword => "ssh",
             Secret::SshKeyPassphrase => "ssh-key",
+            Secret::SshOwnPassword => "ssh-own",
         }
     }
 }

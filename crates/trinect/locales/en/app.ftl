@@ -157,6 +157,7 @@ failure-guidance = { $cause ->
 }
 session-ssh-failed = { $reason }. The screen of { $name } opened straight on the VNC port, without the tunnel. Click SFTP or SSH in the header to see why.
 session-vnc-failed = The screen of { $name } did not open: { $reason }. The terminal and the files are still available.
+session-vnc-lost = The screen of { $name } dropped: { $reason }. The terminal and the files stay open.
 failure-retry = Try again
 failure-edit = Edit connection
 failure-copy = Copy details

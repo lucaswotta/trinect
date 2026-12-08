@@ -374,12 +374,18 @@ catalog-state-down-short = fora do ar
 catalog-state-unchecked-short = não verificado
 catalog-check-all = Verificar tudo
 catalog-check-all-hint = Testa as portas de todas as conexões, até { $max } por vez
+catalog-check-all-title = Verificar { $count } conexões?
+catalog-check-all-text = Abre e fecha uma conexão TCP com cada máquina do catálogo, até { $max } por vez. Nenhum dado é enviado.
+catalog-check-all-yes = Verificar { $count }
+catalog-check-screens = Verificar tudo e atualizar as imagens
+catalog-check-screen = Verificar e atualizar a imagem
+catalog-check-group-screens = Verificar e atualizar as imagens ({ $count })
+catalog-check-screens-text = Cada tela VNC que responder abre uma sessão só de leitura para guardar a imagem do card. Uma tela que falhar mantém a imagem anterior.
 catalog-check-group = Verificar estado
 catalog-check-group-hint = Testa as portas de cada conexão deste grupo, até { $max } por vez
 catalog-check-progress = Verificando { $done } de { $total }, até { $max } por vez
 catalog-check-cancel = Cancelar
-catalog-checked-at = Verificado às { $time }, de novo a cada { $minutes } min
-catalog-checked-at-manual = Verificado às { $time }
+catalog-checked-at = Verificado às { $time }
 catalog-sum-up = { $count } no ar
 catalog-sum-ssh = { $count } só com SSH
 catalog-sum-down = { $count } fora do ar
@@ -388,7 +394,14 @@ catalog-connect-before = Conectar a{" "}
 catalog-connect-after = {" "}sem salvar
 catalog-connect-key = Enter
 catalog-empty-filter = Nenhuma conexão neste estado. Troque o filtro de estado para ver as outras.
-catalog-see-all = Ver todas as conexões
+catalog-found-elsewhere = { $count ->
+    [one] 1 conexão com esse texto está fora deste filtro, em outro grupo ou estado.
+   *[other] { $count } conexões com esse texto estão fora deste filtro, em outros grupos ou estados.
+}
+catalog-see-elsewhere = { $count ->
+    [one] Ver 1 no catálogo todo
+   *[other] Ver { $count } no catálogo todo
+}
 catalog-services-hint = O que as três barras querem dizer
 catalog-services-legend = Três barras, sempre na ordem SFTP · VNC · SSH. Cheia: a conexão tem o serviço. Vazada: não tem.
 catalog-services-all = SFTP, VNC e SSH
@@ -423,7 +436,6 @@ catalog-term-hint = Nome, host, grupo ou tag
 catalog-term-drop = Tirar este termo
 catalog-groups-drop-hint = Solte aqui para tirar do grupo
 catalog-group-rename-hint = Duplo clique ou F2 renomeia
-catalog-group-no-direct = Este grupo só tem subgrupos: verifique um deles.
 catalog-group-name-hint = Nome do grupo
 catalog-group-name-slash = O nome do grupo não pode ter /.
 catalog-group-exists = Já existe o grupo { $name }.
@@ -590,7 +602,9 @@ editor-inherit-key = chave { $path }
 editor-inherit-agent = agente SSH
 editor-inherit-via = via { $name }
 editor-vnc-inherit = Herdar as credenciais de { $group }
-editor-vnc-user-hint = só se o servidor pedir (RealVNC com login do sistema)
+editor-vnc-user-hint = só se o servidor pedir (RealVNC com login do sistema, UltraVNC com MS-Logon, este só por túnel SSH)
+editor-vnc-ca = Certificado da CA
+editor-vnc-ca-hint = arquivo PEM, só para servidor VeNCrypt X509
 editor-vnc-inherited = Sem senha própria, usa a senha VNC de { $group }, se houver.
 editor-vnc-own = Não herda: { $group } tem credenciais padrão.
 editor-key-pick = Escolher…

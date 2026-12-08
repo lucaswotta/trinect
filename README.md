@@ -74,6 +74,8 @@ Também:
 - Chaves de host são aceitas no primeiro uso e conferidas nas conexões seguintes, num `known_hosts` próprio. Vale para o SSH e para a chave RSA-AES do servidor VNC; chave desconhecida ou alterada abre um diálogo antes de qualquer senha ser enviada.
 - Por padrão o VNC vai pelo túnel SSH. Sem o túnel, o tráfego só é criptografado com VeNCrypt X509 ou RSA-AES, e a barra da sessão indica quando a conexão está criptografada.
 
+Falhas de segurança são relatadas em privado, como descreve o [SECURITY.md](SECURITY.md). Para compilar, testar e propor mudanças, veja o [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Instalação
 
 Cada versão publicada em [Releases](https://github.com/lucaswotta/trinect/releases) traz:
