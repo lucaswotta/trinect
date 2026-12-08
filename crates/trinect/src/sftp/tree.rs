@@ -71,16 +71,22 @@ pub struct Owners {
 
 impl Owners {
     /// Both files have the name first and the number third, split by `:`.
+    /// When two names share a number (`root` and `toor` on uid 0), the
+    /// first line wins, as it does for `getpwuid` on the server.
     pub fn parse(passwd: &str, group: &str) -> Self {
         let names = |file: &str| {
-            file.lines()
-                .filter_map(|line| {
-                    let mut fields = line.split(':');
-                    let name = fields.next().filter(|name| !name.is_empty() && !name.starts_with('#'))?;
-                    let id = fields.nth(1)?.parse().ok()?;
-                    Some((id, name.to_string()))
-                })
-                .collect()
+            let mut names = HashMap::new();
+            for line in file.lines() {
+                let mut fields = line.split(':');
+                let Some(name) = fields.next().filter(|name| !name.is_empty() && !name.starts_with('#'))
+                else {
+                    continue;
+                };
+                if let Some(id) = fields.nth(1).and_then(|id| id.parse().ok()) {
+                    names.entry(id).or_insert_with(|| name.to_string());
+                }
+            }
+            names
         };
         Self { users: names(passwd), groups: names(group) }
     }
@@ -575,6 +581,15 @@ mod tests {
         assert_eq!(owners.gid("adm"), Some(4));
         // Without the files, the numbers.
         assert_eq!(Sort::Owner.text(&file, &Owners::default()), "1000:1000");
+    }
+
+    #[test]
+    fn owners_keep_the_first_name_of_a_shared_number() {
+        let owners = Owners::parse(
+            "root:x:0:0::/root:/bin/sh\ntoor:x:0:0::/root:/bin/csh\n",
+            "wheel:x:0:root\nroot:x:0:\n",
+        );
+        assert_eq!((owners.user(0), owners.group(0)), ("root".to_string(), "wheel".to_string()));
     }
 
     #[test]
