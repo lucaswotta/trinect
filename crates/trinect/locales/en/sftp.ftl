@@ -8,6 +8,7 @@ sftp-open-remote-failed = Could not open { $remote }: { $error }
 sftp-read-failed = Could not read { $path }: { $error }
 sftp-open-local-failed = Could not open { $path }: { $error }
 sftp-invalid-file-name = invalid file name
+sftp-unsafe-names = Names from the server that are not valid local file names were changed or skipped: { $names }
 sftp-opening = Opening SFTP…
 sftp-up-hint = Parent folder
 sftp-refresh = Refresh

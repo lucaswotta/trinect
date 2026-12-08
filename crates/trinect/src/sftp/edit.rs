@@ -52,6 +52,8 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// remote files with the same name do not meet.
 pub fn local_copy(edit_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let name =
+        super::safe_local_name(name).ok_or_else(|| std::io::Error::other(t!("sftp-invalid-file-name")))?;
     let dir = edit_dir.join(COUNTER.fetch_add(1, Ordering::Relaxed).to_string());
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(name))
@@ -92,6 +94,16 @@ mod tests {
         edit.local_modified = Some(later);
         edit.state = EditState::Watching;
         assert_eq!(edit.saved(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_copy_stays_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("trinect-edit-escape-{}", std::process::id()));
+        let path = local_copy(&dir, "../../.bashrc").unwrap();
+        assert_eq!(path.parent().and_then(Path::parent), Some(dir.as_path()));
+        assert_eq!(path.file_name().unwrap(), ".._.._.bashrc");
+        assert!(local_copy(&dir, "..").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,6 +8,7 @@ sftp-open-remote-failed = { $remote } não foi aberto: { $error }
 sftp-read-failed = { $path } não foi lido: { $error }
 sftp-open-local-failed = { $path } não abriu: { $error }
 sftp-invalid-file-name = nome de arquivo inválido
+sftp-unsafe-names = Nomes recebidos do servidor que não servem como nome de arquivo local foram trocados ou ignorados: { $names }
 sftp-opening = Abrindo o SFTP…
 sftp-up-hint = Pasta acima
 sftp-refresh = Atualizar
