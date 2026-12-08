@@ -116,6 +116,46 @@ async fn host_key_is_asked_once_and_refused_when_it_changes() {
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }
 
+/// The wall opens several machines at once: each unknown host key waits in
+/// the app's queue, past the connect timeout, until its turn is answered.
+#[tokio::test]
+async fn two_host_key_questions_wait_their_turn() {
+    let dir = TempDir::new("two-questions");
+    let (tx, mut questions) = tokio::sync::mpsc::unbounded_channel();
+    let queued: trinect_ssh::HostKeyPrompt = Arc::new(move |question| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tx.send((question, reply)).unwrap();
+        Box::pin(async move { answer.await.unwrap_or(false) })
+    });
+    let open = |host_key: &'static str| {
+        let (dir, queued) = (dir.0.clone(), Arc::clone(&queued));
+        tokio::spawn(async move {
+            let port = start_server(host_key, ALL_METHODS).await;
+            let config = Config {
+                password: Some(PASSWORD.into()),
+                port,
+                use_agent: false,
+                known_hosts: dir.join(format!("known_hosts_{host_key}")),
+                system_known_hosts: None,
+                connect_timeout: Duration::from_millis(300),
+                ..Config::new("127.0.0.1", USER).unwrap()
+            };
+            Connection::open(&config, queued).await.map(drop)
+        })
+    };
+    let (first, second) = (open("host_a"), open("host_b"));
+    let (_, first_reply) = questions.recv().await.unwrap();
+    let (_, second_reply) = questions.recv().await.unwrap();
+    // Both are asked before either is answered; the second waits longer
+    // than the connect timeout.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    first_reply.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    second_reply.send(true).unwrap();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn host_key_trusted_by_the_system_ssh_is_not_asked() {
     let dir = TempDir::new("system-known-hosts");
