@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use tokio::runtime::Handle;
 use trinect_ssh::sftp::{self, Entry, EntryKind, Sftp, Stamp};
-use trinect_ssh::transfer::{Direction, JobState, Request};
+use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
 use edit::{Edit, EditState};
@@ -46,7 +46,9 @@ enum Reply {
         refresh: Vec<String>,
         error: Option<String>,
     },
-    Enqueue(Vec<Request>),
+    /// Files to download, and the remote names that were renamed or
+    /// skipped to stay inside the local folder.
+    Enqueue(Vec<Request>, Vec<String>),
     /// Local files and folders picked to be sent to the remote folder.
     Upload(String, Vec<PathBuf>),
     /// Items to download and the local folder picked for them.
@@ -56,6 +58,8 @@ enum Reply {
         remote: String,
         stamp: Stamp,
         local_modified: SystemTime,
+        /// Rewritten in place, as the server refused a temporary file beside it.
+        in_place: bool,
     },
     EditConflict(String),
     EditFailed(String, String),
@@ -535,16 +539,22 @@ impl SftpColumn {
                     self.download(entry, &folder);
                 }
             }
-            Reply::Enqueue(requests) => {
+            Reply::Enqueue(requests, unsafe_names) => {
                 for request in requests {
                     self.transfers.push(request);
                 }
+                if !unsafe_names.is_empty() {
+                    self.error = Some(t!("sftp-unsafe-names", names = unsafe_names.join(", ")));
+                }
             }
             Reply::EditReady(edit) => {
-                self.error = edit::open_with_system(&edit.local).err();
+                self.error = edit::open_for_editing(&edit.local).err();
                 self.edits.push(edit);
             }
-            Reply::EditSent { remote, stamp, local_modified } => {
+            Reply::EditSent { remote, stamp, local_modified, in_place } => {
+                if in_place {
+                    self.error = Some(t!("sftp-edit-in-place", remote = remote.as_str()));
+                }
                 if let Some(edit) = self.edits.iter_mut().find(|edit| edit.remote == remote) {
                     edit.remote_stamp = stamp;
                     edit.local_modified = Some(local_modified);
@@ -632,9 +642,9 @@ impl SftpColumn {
                         return Ok(Reply::EditConflict(remote));
                     }
                     let contents = std::fs::read(&local)?;
-                    sftp.write_file(&remote, &contents).await?;
+                    let in_place = !sftp.write_file(&remote, &contents).await?;
                     let stamp = sftp.stamp(&remote).await?.unwrap_or(Stamp { size: 0, modified: None });
-                    Ok(Reply::EditSent { remote, stamp, local_modified })
+                    Ok(Reply::EditSent { remote, stamp, local_modified, in_place })
                 }
             },
         );
@@ -674,8 +684,13 @@ impl SftpColumn {
 
     /// Queues `entry`, with what is in it when a folder, to be copied
     /// into the local `dir`.
-    fn download(&self, entry: Entry, dir: &Path) {
-        let target = unique_local(dir, &entry.name);
+    fn download(&mut self, entry: Entry, dir: &Path) {
+        let name = safe_local_name(&entry.name);
+        if name.as_deref() != Some(entry.name.as_str()) {
+            self.error = Some(t!("sftp-unsafe-names", names = entry.path.as_str()));
+        }
+        let Some(name) = name else { return };
+        let target = unique_local(dir, &name);
         if entry.kind != EntryKind::Dir {
             self.transfers.push(Request {
                 direction: Direction::Download,
@@ -693,10 +708,18 @@ impl SftpColumn {
                 let (root, target) = (entry.path.clone(), target.clone());
                 async move {
                     let mut requests = Vec::new();
+                    let mut unsafe_names = Vec::new();
                     let mut folders = vec![(root, target)];
                     while let Some((remote, local)) = folders.pop() {
                         for item in sftp.list(&remote).await? {
-                            let local = local.join(&item.name);
+                            let Some(name) = safe_local_name(&item.name) else {
+                                unsafe_names.push(item.path);
+                                continue;
+                            };
+                            if name != item.name {
+                                unsafe_names.push(item.path.clone());
+                            }
+                            let local = local.join(name);
                             match item.kind {
                                 // A link to a folder is not followed, so a
                                 // loop of links cannot run forever.
@@ -710,7 +733,7 @@ impl SftpColumn {
                             }
                         }
                     }
-                    Ok(Reply::Enqueue(requests))
+                    Ok(Reply::Enqueue(requests, unsafe_names))
                 }
             },
         );
@@ -1496,7 +1519,7 @@ impl SftpColumn {
             }
             Action::Edit(entry) => {
                 if let Some(edit) = self.edits.iter().position(|edit| edit.remote == entry.path) {
-                    self.error = edit::open_with_system(&self.edits[edit].local).err();
+                    self.error = edit::open_for_editing(&self.edits[edit].local).err();
                 } else {
                     self.open_in_editor(entry);
                 }
@@ -2170,10 +2193,46 @@ fn upload_requests(path: &Path, dir: &str) -> std::io::Result<Vec<Request>> {
     Ok(requests)
 }
 
-/// `dir/name`, or `dir/name (2).ext` and so on when it exists.
+/// A name the server sent made into one local file name, or `None` when
+/// nothing usable is left. `Path::join` follows `..`, an absolute path or,
+/// on Windows, `\` and a drive prefix such as `C:`, out of the folder the
+/// file is meant for.
+fn safe_local_name(name: &str) -> Option<String> {
+    local_name(name, cfg!(windows))
+}
+
+fn local_name(name: &str, windows: bool) -> Option<String> {
+    if name.contains('\0') {
+        return None;
+    }
+    let forbidden =
+        |c: char| c == '/' || c == '\\' || (windows && (c.is_control() || ":<>\"|?*".contains(c)));
+    let replaced: String = name.chars().map(|c| if forbidden(c) { '_' } else { c }).collect();
+    // Windows drops trailing dots and spaces, so `a.bat.` would run as `a.bat`.
+    let name = if windows { replaced.trim_end_matches(['.', ' ']) } else { replaced.as_str() };
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    let name = if windows && reserved { format!("_{name}") } else { name.to_string() };
+    let mut components = Path::new(&name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// `dir/name`, or `dir/name (2).ext` and so on when it exists. A name whose
+/// `.part` exists is taken too: the download would overwrite that file.
 fn unique_local(dir: &Path, name: &str) -> PathBuf {
+    let free = |path: &PathBuf| {
+        let mut part = path.as_os_str().to_owned();
+        part.push(transfer::PART_SUFFIX);
+        !path.exists() && !Path::new(&part).exists()
+    };
     let first = dir.join(name);
-    if !first.exists() {
+    if free(&first) {
         return first;
     }
     let (stem, extension) = match name.rsplit_once('.') {
@@ -2182,7 +2241,7 @@ fn unique_local(dir: &Path, name: &str) -> PathBuf {
     };
     (2..)
         .map(|number| dir.join([stem, &format!(" ({number})"), &extension].concat()))
-        .find(|candidate| !candidate.exists())
+        .find(free)
         .unwrap_or(first)
 }
 
@@ -2310,7 +2369,31 @@ mod tests {
         assert_eq!(unique_local(&dir, "a.txt"), dir.join("a (3).txt"));
         std::fs::write(dir.join(".bashrc"), "").unwrap();
         assert_eq!(unique_local(&dir, ".bashrc"), dir.join(".bashrc (2)"));
+        // The download writes `<name>.part`, which may be a file of the user.
+        std::fs::write(dir.join("app.log.part"), "").unwrap();
+        assert_eq!(unique_local(&dir, "app.log"), dir.join("app (2).log"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remote_names_stay_inside_the_local_folder() {
+        for windows in [false, true] {
+            assert_eq!(local_name("relatorio.txt", windows).as_deref(), Some("relatorio.txt"));
+            assert_eq!(local_name("../x", windows).as_deref(), Some(".._x"));
+            assert_eq!(local_name("/etc/x", windows).as_deref(), Some("_etc_x"));
+            assert_eq!(local_name("..\\..\\x", windows).as_deref(), Some(".._.._x"));
+            for refused in ["", ".", "..", "a\0b"] {
+                assert_eq!(local_name(refused, windows), None, "{refused:?}");
+            }
+        }
+        assert_eq!(local_name("C:x", true).as_deref(), Some("C_x"));
+        assert_eq!(local_name("C:x", false).as_deref(), Some("C:x"));
+        assert_eq!(local_name("a.bat. ", true).as_deref(), Some("a.bat"));
+        assert_eq!(local_name("...", true), None);
+        assert_eq!(local_name("con.txt", true).as_deref(), Some("_con.txt"));
+        assert_eq!(local_name("COM1", true).as_deref(), Some("_COM1"));
+        assert_eq!(local_name("console.txt", true).as_deref(), Some("console.txt"));
+        assert_eq!(local_name("con.txt", false).as_deref(), Some("con.txt"));
     }
 
     #[test]
