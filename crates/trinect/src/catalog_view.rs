@@ -547,6 +547,7 @@ impl CatalogView {
         let action = match action {
             Some(CatalogAction::Open(id)) => self.open_or_ask(vec![id]),
             Some(CatalogAction::OpenMany(ids)) => self.open_or_ask(ids),
+            Some(CatalogAction::CheckAll) => self.check_all_or_ask(catalog.connections.len()),
             other => other,
         };
         let mut answered = None;
@@ -673,10 +674,12 @@ impl CatalogView {
         }
     }
 
-    /// `.toolbar`: the search that also connects, the state filter, "Verificar
-    /// tudo", Grade or Lista, the split "Nova conexão" and "…". When the
+    /// `.toolbar`: the search that also connects, the state filter, Grade or
+    /// Lista, the split "Nova conexão", "Verificar tudo" and "…". When the
     /// search would be left with less than 240 points the buttons lose their
-    /// labels, as `fitToolbar` of the mockup.
+    /// labels, as `fitToolbar` of the mockup. "Verificar tudo" is an icon
+    /// at the same distance from the right edge at any width: the buttons
+    /// before it shrinking used to move it under the pointer.
     fn toolbar_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -692,9 +695,8 @@ impl CatalogView {
         let gap = style::SPACE_2;
         let caret = style::CONTROL_HEIGHT_SMALL;
         let new_button = || btn(new_label.clone()).icon(Icon::Plus).large_icon().primary().split_left();
-        let check_button = || btn(check_label.clone()).icon(Icon::Refresh);
         let full = STATE_FILTER_WIDTH
-            + check_button().natural_width(ui)
+            + style::CONTROL_HEIGHT
             + controls::view_switch_width(ui, &view_labels, chosen, false)
             + new_button().natural_width(ui)
             + caret
@@ -735,17 +737,7 @@ impl CatalogView {
             }
             ui.add_space((available - buttons - search.rect.width()).max(0.0));
             self.state_filter_ui(ui, catalog, compact);
-            let max = port_check::MAX_PARALLEL;
             let running = self.checks.progress.is_some();
-            let check_hint = t!("catalog-check-all-hint", max = max);
-            let check = if compact {
-                ui.add_enabled(!running, icon_btn(Icon::Refresh, check_hint))
-            } else {
-                ui.add_enabled(!running, check_button()).on_hover_text(check_hint)
-            };
-            if check.clicked() {
-                *action = Some(CatalogAction::CheckAll);
-            }
             // Switching only swaps the body: nothing on this bar moves.
             if let Some(index) = controls::view_switch(ui, &view_labels, chosen, compact, &t!("catalog-view"))
             {
@@ -782,6 +774,11 @@ impl CatalogView {
                     }
                 });
             });
+            let check_hint =
+                format!("{check_label}: {}", t!("catalog-check-all-hint", max = port_check::MAX_PARALLEL));
+            if ui.add_enabled(!running, icon_btn(Icon::Refresh, check_hint)).clicked() {
+                *action = Some(CatalogAction::CheckAll);
+            }
             let more = ui.add(icon_btn(Icon::More, t!("catalog-more")).large_icon());
             egui::Popup::menu(&more).show(|ui| {
                 menu_start(ui);
@@ -3739,6 +3736,37 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(point), button(true), button(false)]
+    }
+
+    /// The toolbar loses labels on a narrow window; "Verificar tudo" stays
+    /// as far from the right edge as on a wide one.
+    #[test]
+    fn check_all_stays_in_place_at_any_width() {
+        let catalog = Catalog {
+            connections: vec![Connection { name: "Estação 301".into(), ..Connection::new() }],
+            ..Catalog::default()
+        };
+        let label = format!(
+            "{}: {}",
+            t!("catalog-check-all"),
+            t!("catalog-check-all-hint", max = port_check::MAX_PARALLEL)
+        );
+        let from_right = |width: f32| {
+            let ctx = egui::Context::default();
+            let mut view = CatalogView::default();
+            let mut found = None;
+            for _ in 0..3 {
+                found = buttons_in_frame(&ctx, &mut view, &catalog, width, vec![])
+                    .into_iter()
+                    .find(|(text, _)| *text == label)
+                    .map(|(_, rect)| (width - rect.right(), rect.width()));
+            }
+            found.expect("the button is on the toolbar")
+        };
+        let wide = from_right(1440.0);
+        assert!(wide.0 > 0.0, "{wide:?}");
+        assert_eq!(from_right(1000.0), wide);
+        assert_eq!(from_right(800.0), wide);
     }
 
     /// A search inside a group that only finds connections of another
