@@ -305,11 +305,8 @@ async fn run(
     if let Some(file) = log {
         let _ = file.finish();
     }
-    // A shell whose channel closes without an exit status went with the
-    // connection.
-    let lost = ended.is_some()
-        || (reader.exit_status().is_none()
-            && connection.as_ref().is_ok_and(|connection| connection.is_closed()));
+    let closed = connection.as_ref().is_ok_and(|connection| connection.is_closed());
+    let lost = went_with_connection(ended.is_some(), reader.exit_status(), closed);
     let reason = match (ended, reader.exit_status()) {
         (Some(error), _) => t!("terminal-connection-lost", error = error),
         (None, Some(code)) => t!("terminal-shell-exited-code", code = code),
@@ -320,6 +317,14 @@ async fn run(
         None => reason,
     };
     set_status(if lost { TabStatus::Lost(reason) } else { TabStatus::Closed(reason) });
+}
+
+/// Whether a shell that ended went with the connection, and so opens again
+/// when the host comes back: its writer failed, or its channel closed
+/// without an exit status together with the connection. `exit` or a
+/// shell that reported its status stays closed.
+fn went_with_connection(write_failed: bool, exit_status: Option<u32>, connection_closed: bool) -> bool {
+    write_failed || (exit_status.is_none() && connection_closed)
 }
 
 /// The terminal column of a session.
@@ -476,6 +481,11 @@ impl TerminalColumn {
     /// once the column is drawn.
     pub fn reopen_lost(&mut self) {
         self.reopen = true;
+    }
+
+    #[cfg(test)]
+    pub fn reopening(&self) -> bool {
+        self.reopen
     }
 
     /// Gives the keyboard to the active terminal, for F6.
@@ -862,5 +872,16 @@ mod tests {
         drop(commands);
         assert_eq!(receiver.try_recv().err(), Some(tokio::sync::mpsc::error::TryRecvError::Disconnected));
         proxy.send_event(TermEvent::PtyWrite("ignored".into()));
+    }
+
+    #[test]
+    fn a_shell_that_went_with_the_connection_is_lost_not_closed() {
+        // A reboot: the channel closes with the connection, no status.
+        assert!(went_with_connection(false, None, true));
+        assert!(went_with_connection(true, None, false));
+        // `exit` reports a status; a shell closed by the server alone
+        // leaves the connection up.
+        assert!(!went_with_connection(false, Some(0), true));
+        assert!(!went_with_connection(false, None, false));
     }
 }
