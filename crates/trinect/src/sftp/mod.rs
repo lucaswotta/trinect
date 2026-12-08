@@ -242,6 +242,9 @@ pub struct SftpColumn {
     refocus: bool,
     /// The bar of several selected items was shown in the last frame.
     batch_shown: bool,
+    /// The UI the tree was last drawn in, and how far it was scrolled.
+    tree_parent: egui::Id,
+    tree_offset: egui::Vec2,
     /// The folder the session starts in, what `~` stands for.
     home: Option<String>,
     /// Listings asked for and not answered yet.
@@ -314,6 +317,8 @@ impl SftpColumn {
             shell_tag: None,
             dialog: None,
             error: None,
+            tree_parent: egui::Id::NULL,
+            tree_offset: egui::Vec2::ZERO,
             transfers,
             download_dir: download_dir.display().to_string(),
             edit_dir,
@@ -1096,7 +1101,13 @@ impl SftpColumn {
                 ui.weak(t!("sftp-opening"));
             });
         } else {
-            egui::ScrollArea::both().auto_shrink(false).show_rows(ui, TREE_ROW, rows.len(), |ui, range| {
+            // Maximizing the column draws it in another panel, whose scroll
+            // area would start at the top: the offset goes with the tree.
+            let mut area = egui::ScrollArea::both().auto_shrink(false);
+            if std::mem::replace(&mut self.tree_parent, ui.scope_id()) != ui.scope_id() {
+                area = area.scroll_offset(self.tree_offset);
+            }
+            let scrolled = area.show_rows(ui, TREE_ROW, rows.len(), |ui, range| {
                 if let Some(index) = reveal {
                     let top = ui.max_rect().top() + (index as f32 - range.start as f32) * TREE_ROW;
                     let row = egui::Rect::from_min_size(
@@ -1189,6 +1200,7 @@ impl SftpColumn {
                     menu::check(ui, &t!("sftp-follow-hint"), self.follow_terminal)
                 })
                 .inner
+            self.tree_offset = scrolled.state.clamped_offset();
                 .on_disabled_hover_text(t!("sftp-follow-unavailable"));
             if follow.clicked() {
                 self.follow_terminal = !self.follow_terminal;
@@ -2859,3 +2871,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+    /// A column on a port nobody listens on, as no test reaches a server.
+    fn offline_column(runtime: &tokio::runtime::Runtime, ctx: &egui::Context) -> SftpColumn {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = trinect_ssh::Config { port, ..trinect_ssh::Config::new("127.0.0.1", "ops").unwrap() };
+        let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
+        SftpColumn::new(link, runtime.handle().clone(), ctx)
+    }
+
+    fn file(path: &str) -> Entry {
+        Entry {
+            name: sftp::file_name(path).to_string(),
+            path: path.to_string(),
+            kind: EntryKind::File,
+            symlink: false,
+            size: 1,
+            modified: Some(0),
+            mode: Some(0o644),
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[test]
+    fn the_tree_keeps_its_scroll_when_the_column_is_maximized() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut column = offline_column(&runtime, &ctx);
+        let files = (0..300).map(|index| file(&format!("/f{index:03}"))).collect();
+        column.root = Some("/".into());
+        column.dirs.insert("/".into(), Listing::Loaded(files));
+        column.selection.focus("/f250");
+        column.reveal = true;
+        // The side panel and the central one of the session, by their ids.
+        let frame = |column: &mut SftpColumn, place: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.push_id(place, |ui| column.show(ui));
+            });
+            output.textures_delta.clear();
+        };
+        for _ in 0..30 {
+            frame(&mut column, "side");
+        }
+        let revealed = column.tree_offset.y;
+        assert!(revealed > 0.0);
+        frame(&mut column, "maximized");
+        assert_eq!(column.tree_offset.y, revealed);
+        frame(&mut column, "side");
+        assert_eq!(column.tree_offset.y, revealed);
+    }
