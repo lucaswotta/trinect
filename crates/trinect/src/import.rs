@@ -478,7 +478,14 @@ fn split_csv(text: &str, separator: char) -> Vec<Vec<String>> {
                 field.push('"');
                 chars.next();
             }
-            '"' => quoted = !quoted,
+            '"' if quoted => quoted = false,
+            // A quote opens a quoted field only at its start, as in RFC 4180:
+            // a stray one inside a field would swallow the rest of the file
+            // as one field.
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+            }
             '\r' if chars.peek() == Some(&'\n') => {}
             '\n' if !quoted => end_record(&mut fields, &mut field),
             c if c == separator && !quoted => fields.push(std::mem::take(&mut field).trim().to_string()),
@@ -1064,6 +1071,12 @@ mod tests {
                 vec![s("PDV 2"), s("192.0.2.11"), s("ok")],
             ]
         );
+    }
+
+    #[test]
+    fn csv_stray_quote_inside_a_field_stays_in_its_row() {
+        let table = parse_csv("Nome;Host\nTV 32\";192.0.2.1\nPDV 2;192.0.2.2\n");
+        assert_eq!(table.rows, vec![vec![s("TV 32\""), s("192.0.2.1")], vec![s("PDV 2"), s("192.0.2.2")]]);
     }
 
     #[test]
