@@ -24,6 +24,9 @@ struct Disk {
     drop_on: Option<(&'static str, String)>,
     /// Each file created by an open, with the permissions it asked for.
     created: Vec<(String, Option<u32>)>,
+    /// Appended to this path each time it is opened, like a log being
+    /// written while it is read.
+    grows: Option<(String, Vec<u8>)>,
 }
 
 impl Disk {
@@ -123,6 +126,11 @@ impl russh_sftp::server::Handler for FakeSftp {
             }
             if pflags.contains(OpenFlags::TRUNCATE) {
                 disk.files.get_mut(&filename).unwrap().0.clear();
+            }
+            if let Some((path, more)) = disk.grows.clone()
+                && path == filename
+            {
+                disk.files.get_mut(&filename).unwrap().0.extend(more);
             }
         }
         self.next_handle += 1;
@@ -376,6 +384,30 @@ async fn a_retry_does_not_resume_a_part_it_never_truncated() {
     let job = wait_done(&transfers, id).await;
     assert_eq!((job.state, job.resumed_from), (JobState::Done, None));
     assert_eq!(disk.lock().unwrap().files["/srv/envio.log"].0, b"novo-conteudo");
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_of_a_growing_file_stops_at_the_size_it_saw() {
+    let dir = TempDir::new("fake-grow");
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-grow");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let disk = Disk::new(&[("/srv/app.log", b"linha 1\n", 0o644)]);
+    disk.lock().unwrap().grows = Some(("/srv/app.log".into(), b"linha 2\n".to_vec()));
+    let port = start(&disk).await;
+    let link = Arc::new(Link::new(sftp_config(port, &dir), accept_all()));
+    let transfers = Transfers::start(link, &tokio::runtime::Handle::current(), || {});
+
+    let id = transfers.push(Request {
+        direction: Direction::Download,
+        local: work.join("app.log"),
+        remote: "/srv/app.log".into(),
+    });
+    let job = wait_done(&transfers, id).await;
+    assert_eq!(job.state, JobState::Done);
+    assert_eq!(std::fs::read(work.join("app.log")).unwrap(), b"linha 1\n");
 
     std::fs::remove_dir_all(&work).unwrap();
 }

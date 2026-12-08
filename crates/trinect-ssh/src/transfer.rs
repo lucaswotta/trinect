@@ -446,7 +446,10 @@ async fn download(
     let existing = tokio::fs::metadata(&part).await.ok().map(|metadata| metadata.len());
     let offset = resume_offset(existing, source, first_seen);
 
-    let mut reader = sftp.open_read(&request.remote, offset).await?;
+    // A log still being written grows past the stat; the copy stops at the
+    // size seen there, or it would never match and every retry would
+    // start over.
+    let mut reader = sftp.open_read(&request.remote, offset).await?.take(source.size - offset);
     let mut writer = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
