@@ -347,7 +347,33 @@ tab-menu-save = Save to the catalog…
 tab-menu-close-others = Close the others
 tab-menu-window = Move to a new window
 tab-menu-back = Back to the main window
-tab-menu-back-hint = The session goes back to a tab of the main window without reconnecting; closing this window does the same
+tab-drag-new-window = Let go to open it in a window of its own
+tabs-away = { $count ->
+    [one] 1 session in another window
+   *[other] { $count } sessions in other windows
+}
+tabs-away-title = In other windows
+window-close-title = { $count ->
+    [one] Close the session window?
+   *[other] Close the window of { $count } sessions?
+}
+window-close-body = { $count ->
+    [one] The session can go back to the main window, without reconnecting, or be disconnected.
+   *[other] The sessions can go back to the main window, without reconnecting, or be disconnected.
+}
+window-close-all = { $count ->
+    [one] Disconnect
+   *[other] Disconnect all { $count }
+}
+quit-windows-title = Close trinect?
+quit-windows-body = { $windows ->
+    [one] A session window is open, with { $count ->
+        [one] 1 session
+       *[other] { $count } sessions
+    }. Closing trinect disconnects every session.
+   *[other] { $windows } session windows are open, with { $count } sessions. Closing trinect disconnects every session.
+}
+quit-windows-close = Close all
 session-window-title = { $name }: trinect
 app-catalog-file = File
 quick-title = Quick connection to { $host }

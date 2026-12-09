@@ -21,10 +21,12 @@ pub enum Action {
     Edit,
     Cycle,
     Settings,
+    /// The shown session tab into a window of its own.
+    Detach,
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Self::Search,
         Self::New,
         Self::Open,
@@ -34,6 +36,7 @@ impl Action {
         Self::Edit,
         Self::Cycle,
         Self::Settings,
+        Self::Detach,
     ];
 
     /// Name of the action in the preferences file.
@@ -48,6 +51,7 @@ impl Action {
             Self::Edit => "edit",
             Self::Cycle => "cycle",
             Self::Settings => "settings",
+            Self::Detach => "detach",
         }
     }
 
@@ -65,6 +69,8 @@ impl Action {
             Self::Edit => KeyboardShortcut::new(Modifiers::NONE, Key::F2),
             Self::Cycle => KeyboardShortcut::new(Modifiers::NONE, Key::F6),
             Self::Settings => KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::S),
+            // Ctrl+N alone is "New connection".
+            Self::Detach => KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::N),
         }
     }
 
@@ -79,6 +85,7 @@ impl Action {
             Self::Edit => t!("shortcut-edit"),
             Self::Cycle => t!("shortcut-cycle"),
             Self::Settings => t!("shortcut-settings"),
+            Self::Detach => t!("shortcut-detach"),
         }
     }
 
@@ -88,7 +95,7 @@ impl Action {
                 t!("shortcut-group-general")
             }
             Self::SelectAll | Self::Edit => t!("shortcut-group-catalog"),
-            Self::Cycle => t!("shortcut-group-sessions"),
+            Self::Cycle | Self::Detach => t!("shortcut-group-sessions"),
         }
     }
 }

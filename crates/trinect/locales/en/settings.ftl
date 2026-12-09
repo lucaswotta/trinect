@@ -352,6 +352,7 @@ settings-shortcut-back-to = Back to { $key }
 settings-release-only = To release the keyboard, use one key alone among { $keys }.
 settings-required = Fill in this field.
 shortcut-settings = Settings
+shortcut-detach = Move the tab to a window of its own
 settings-pixels = px
 # The terminal preview, cut at | into the parts painted in their colors.
 settings-terminal-preview = admin@srv01|:|~|$ tail app.log  |WARN| |ERROR| |192.0.2.10

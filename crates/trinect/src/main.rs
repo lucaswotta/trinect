@@ -34,6 +34,7 @@ mod opener;
 mod port_check;
 mod ports;
 mod prefs;
+mod screens;
 mod service_help;
 mod session_layout;
 mod settings_view;
@@ -43,6 +44,7 @@ mod shortcuts_view;
 mod snapshot;
 mod ssh_import_view;
 mod style;
+mod tab_drag;
 mod tabs;
 mod target;
 mod team;
@@ -117,12 +119,7 @@ fn main() -> eframe::Result {
             .with_title("trinect")
             // The app id names the .desktop file, so the dock shows its icon.
             .with_app_id("io.github.lucaswotta.Trinect")
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!(
-                    "../assets/icon/io.github.lucaswotta.Trinect.png"
-                ))
-                .expect("embedded icon is a valid PNG"),
-            )
+            .with_icon(app_icon())
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0]),
         ..Default::default()
@@ -382,9 +379,19 @@ enum TabClick {
     Duplicate(TabId),
     CloseOthers(TabId),
     SaveQuick(TabId),
-    /// Into a window of its own, or back into the tab bar.
+    /// Into a window of its own, or back into the tab bar of the main
+    /// window.
     Detach(TabId),
     Attach(TabId),
+    /// A tab held and let go somewhere else.
+    Drop(tab_drag::Drag),
+    /// The answers to closing a session window: close its sessions, or
+    /// bring them back to the main window.
+    CloseWindow(u64),
+    AttachWindow(u64),
+    /// The wall into a window of its own, or back to its tab.
+    DetachWall(Option<egui::Pos2>),
+    AttachWall,
 }
 
 /// The action of a notice of the status bar.
@@ -428,19 +435,76 @@ struct KeyChanged {
     forget: Option<String>,
 }
 
-/// A session in a window of its own: a viewport of this process, so its
-/// connections, transfers and terminal history stay as they are.
+/// Sessions in a window of their own: a viewport of this process, so
+/// their connections, transfers and terminal history stay as they are.
 struct SessionWindow {
-    tab: TabId,
+    key: u64,
+    /// In the order of the window's tab bar; never empty while it lives.
+    tabs: Vec<TabId>,
+    active: TabId,
     /// No system shortcut capture: the platform grab belongs to the main
     /// window, and the keys reach the remote screen through egui.
     grab: Option<KeyboardGrab>,
+    /// Where it opens; the builder keeps it, so moving the window later
+    /// is not undone.
+    place: prefs::WindowPlace,
+    /// Where it is now, kept for its connections when they leave it.
+    now: Option<prefs::WindowPlace>,
+    /// Its close button was clicked: it asks what to do with the sessions.
+    asking: bool,
 }
 
 impl SessionWindow {
     fn viewport(&self) -> egui::ViewportId {
-        egui::ViewportId::from_hash_of(("session-window", self.tab))
+        egui::ViewportId::from_hash_of(("session-window", self.key))
     }
+}
+
+fn wall_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("wall-window")
+}
+
+/// The size of a session window the first time, in interface points.
+const SESSION_WINDOW_SIZE: [f32; 2] = [1100.0, 720.0];
+
+/// Where a new session window opens: under the pointer that dragged its
+/// tab out, or where the connection's last window was if that is still on
+/// a monitor (`shows` says `Some(false)` when it is not), in its size.
+fn window_place(
+    kept: Option<prefs::WindowPlace>,
+    at: Option<egui::Pos2>,
+    pixels_per_point: f32,
+    shows: impl Fn(screens::Area) -> Option<bool>,
+) -> prefs::WindowPlace {
+    let [width, height] = kept.map_or(SESSION_WINDOW_SIZE, |kept| [kept.width, kept.height]);
+    // The tab's title under the pointer, as if it were held.
+    let (x, y) = match (at, kept.and_then(|kept| kept.x.zip(kept.y))) {
+        (Some(at), _) => (Some(at.x - 60.0), Some(at.y - 18.0)),
+        (None, Some((x, y))) => {
+            let physical = |points: f32| (points * pixels_per_point).round() as i32;
+            let area = screens::Area {
+                x: physical(x),
+                y: physical(y),
+                width: physical(width),
+                height: physical(height),
+            };
+            if shows(area) == Some(false) { (None, None) } else { (Some(x), Some(y)) }
+        }
+        (None, None) => (None, None),
+    };
+    prefs::WindowPlace { x, y, width, height }
+}
+
+fn app_icon() -> Arc<egui::IconData> {
+    static ICON: std::sync::LazyLock<Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
+        Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!(
+                "../assets/icon/io.github.lucaswotta.Trinect.png"
+            ))
+            .expect("embedded icon is a valid PNG"),
+        )
+    });
+    Arc::clone(&ICON)
 }
 
 struct Trinect {
@@ -453,6 +517,13 @@ struct Trinect {
     sessions: Tabs<Tab>,
     /// Sessions moved to a window of their own, out of the tab bar.
     windows: Vec<SessionWindow>,
+    /// The key of the next session window.
+    next_window: u64,
+    /// Where the wall's window opened, while the wall is in one.
+    wall_window: Option<prefs::WindowPlace>,
+    /// Closing the main window with session windows open asks first.
+    quit_asking: bool,
+    quit_confirmed: bool,
     /// The tab shown in the last frame, to release the keyboard and set the
     /// window title when it changes.
     shown: Option<Option<TabId>>,
@@ -598,6 +669,10 @@ impl Trinect {
             deferred_input: Vec::new(),
             sessions: Tabs::default(),
             windows: Vec::new(),
+            next_window: 0,
+            wall_window: None,
+            quit_asking: false,
+            quit_confirmed: false,
             shown: None,
             ctrl: CtrlHold::default(),
             config_dir,
@@ -1274,12 +1349,17 @@ impl Trinect {
             .get_or_insert_with(|| wall::WallView::new(self.runtime.handle().clone(), prompt, ask.rate));
         wall.add(ctx, connections, &self.prefs);
         self.catalog_view.clear_selection();
+        if self.wall_window.is_some() {
+            ctx.send_viewport_cmd_to(wall_viewport(), egui::ViewportCommand::Focus);
+            return;
+        }
         self.sessions.show_catalog();
         self.wall_shown = true;
     }
 
     fn close_wall(&mut self) {
         let Some(wall) = self.wall.take() else { return };
+        self.wall_window = None;
         let count = wall.len();
         self.keep_wall_pictures(wall.close());
         self.wall_shown = false;
@@ -1289,9 +1369,54 @@ impl Trinect {
     }
 
     fn wall_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool) {
-        let ctx = ui.ctx().clone();
         let away = self.away();
-        tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, None, click);
+        let view = BarView::main(&self.sessions, &away, self.wall_tab(), numbers, None);
+        tab_bar_panel(ui, &self.sessions, &view, click);
+        self.wall_body(ui);
+    }
+
+    /// The wall in a window of its own, with a way back to its tab.
+    /// Closing the window brings it back too: the wall goes on.
+    fn wall_window_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
+        if self.wall.is_none() {
+            self.wall_window = None;
+        }
+        let Some(place) = self.wall_window else { return };
+        let title = self.wall.as_ref().map(|wall| t!("wall-tab", count = wall.len())).unwrap_or_default();
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(t!("session-window-title", name = title.as_str()))
+            .with_app_id("io.github.lucaswotta.Trinect")
+            .with_icon(app_icon())
+            .with_inner_size([place.width, place.height])
+            .with_min_inner_size([480.0, 320.0]);
+        if let (Some(x), Some(y)) = (place.x, place.y) {
+            builder = builder.with_position([x, y]);
+        }
+        ctx.show_viewport_immediate(wall_viewport(), builder, |ui, _| {
+            if ui.input(|input| input.viewport().close_requested()) {
+                *click = Some(TabClick::AttachWall);
+            }
+            egui::Panel::top(egui::Id::unique("wall-window-bar"))
+                .exact_size(style::TAB_BAR_HEIGHT)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::current(ui.ctx()).panel.color32())
+                        .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if ui.add(components::button(t!("tab-menu-back")).icon(Icon::Home)).clicked() {
+                            *click = Some(TabClick::AttachWall);
+                        }
+                    });
+                });
+            self.wall_body(ui);
+        });
+    }
+
+    fn wall_body(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let others: Vec<_> = self
             .catalog
             .connections
@@ -1314,6 +1439,9 @@ impl Trinect {
     /// The wall's tab after the Catalog: its title, hover text and whether
     /// it is shown.
     fn wall_tab(&self) -> Option<WallTab> {
+        if self.wall_window.is_some() {
+            return None;
+        }
         self.wall.as_ref().map(|wall| WallTab {
             title: t!("wall-tab", count = wall.len()),
             hint: t!("wall-tab-hint", summary = wall.summary()),
@@ -1605,6 +1733,12 @@ impl Trinect {
         let keys = shortcuts::current(ctx);
         if !self.dialog_open() && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Open)) {
             self.opener = Some(opener::Opener::default());
+        }
+        if !self.dialog_open()
+            && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Detach))
+            && let Some(id) = self.sessions.active()
+        {
+            self.detach(ctx, id, None);
         }
         for (index, key) in NUMBERS.into_iter().enumerate() {
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, key)) {
@@ -3114,12 +3248,10 @@ impl Trinect {
     fn home_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool) {
         let ctx = ui.ctx().clone();
         let dialog_open = self.dialog_open();
-        let wall_tab = self.wall_tab();
         let away = self.away();
         let sessions = &self.sessions;
-        let side = Some(!self.catalog_view.rail);
-        let tabs =
-            |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, &away, wall_tab.as_ref(), numbers, side);
+        let bar = BarView::main(sessions, &away, self.wall_tab(), numbers, Some(!self.catalog_view.rail));
+        let tabs = |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, &bar);
         let state = |id: &str| {
             sessions
                 .iter()
@@ -3269,9 +3401,7 @@ impl Trinect {
         if !window && keys_free && ctx.input_mut(|input| keys.pressed(input, shortcuts::Action::Sidebar)) {
             self.session_side = !self.session_side;
         }
-        if window {
-            window_bar_panel(ui, id, click);
-        } else if self.session_side {
+        if !window && self.session_side {
             let (action, picked) = self.catalog_view.session_sidebar(ui, &self.catalog);
             if picked {
                 *click = Some(TabClick::Catalog);
@@ -3282,8 +3412,9 @@ impl Trinect {
         }
         if !window {
             let away = self.away();
-            let side = Some(self.session_side);
-            tab_bar_panel(ui, &self.sessions, &away, self.wall_tab(), numbers, side, click);
+            let view =
+                BarView::main(&self.sessions, &away, self.wall_tab(), numbers, Some(self.session_side));
+            tab_bar_panel(ui, &self.sessions, &view, click);
         }
         let meta = self.sessions.get(id).map(|tab| {
             let columns = match &tab.state {
@@ -3599,7 +3730,7 @@ impl Trinect {
                 self.wall_shown = true;
             }
             TabClick::CloseWall => self.close_wall(),
-            TabClick::Activate(id) => self.sessions.activate(id),
+            TabClick::Activate(id) => self.activate_tab(ctx, id),
             TabClick::Close(id) => {
                 let busy = match self.sessions.get(id) {
                     Some(Tab { state: TabState::Open(session), .. }) => {
@@ -3639,36 +3770,152 @@ impl Trinect {
                     self.editor = Some(ConnectionForm::new(connection, true, &self.catalog.connections));
                 }
             }
-            TabClick::Detach(id) => self.detach(id),
-            TabClick::Attach(id) => self.attach(id),
+            TabClick::Detach(id) => self.detach(ctx, id, None),
+            TabClick::Attach(id) => self.attach(ctx, id),
+            TabClick::Drop(drag) => self.drop_tab(ctx, drag),
+            TabClick::CloseWindow(key) => self.end_window(ctx, key, true),
+            TabClick::DetachWall(at) => {
+                self.wall_window = Some(window_place(None, at, ctx.pixels_per_point(), screens::shows));
+                self.wall_shown = false;
+            }
+            TabClick::AttachWall => {
+                self.wall_window = None;
+                self.sessions.show_catalog();
+                self.wall_shown = true;
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            }
+            TabClick::AttachWindow(key) => self.end_window(ctx, key, false),
         }
     }
 
     /// The tabs in windows of their own.
     fn away(&self) -> Vec<TabId> {
-        self.windows.iter().map(|window| window.tab).collect()
+        self.windows.iter().flat_map(|window| window.tabs.iter().copied()).collect()
     }
 
-    fn detach(&mut self, id: TabId) {
-        if self.sessions.get(id).is_none() || self.away().contains(&id) {
-            return;
+    fn window_of(&self, id: TabId) -> Option<usize> {
+        self.windows.iter().position(|window| window.tabs.contains(&id))
+    }
+
+    /// A tab clicked: shown in its bar, and its window brought forward
+    /// when it lives in a window of its own.
+    fn activate_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        match self.window_of(id) {
+            Some(index) => {
+                let window = &mut self.windows[index];
+                window.active = id;
+                ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::Focus);
+            }
+            None => self.sessions.activate(id),
         }
-        // Moving releases the keyboard, as switching tabs does.
+    }
+
+    /// Into a new window: by the menu or the shortcut where the
+    /// connection's last window was, or where a dragged tab was let go.
+    /// The only tab of a session window stays where it is.
+    fn detach(&mut self, ctx: &egui::Context, id: TabId, at: Option<egui::Pos2>) {
+        let Some(connection) = self.sessions.get(id).map(|tab| tab.connection.clone()) else { return };
+        if let Some(index) = self.window_of(id) {
+            if self.windows[index].tabs.len() == 1 {
+                ctx.send_viewport_cmd_to(self.windows[index].viewport(), egui::ViewportCommand::Focus);
+                return;
+            }
+            self.leave_window(index, id);
+        } else {
+            self.leave_main(id);
+        }
+        let kept = connection.as_deref().and_then(|id| self.prefs.window_places.get(id)).copied();
+        let place = window_place(kept, at, ctx.pixels_per_point(), screens::shows);
+        self.next_window += 1;
+        self.windows.push(SessionWindow {
+            key: self.next_window,
+            tabs: vec![id],
+            active: id,
+            grab: Some(KeyboardGrab::unavailable()),
+            place,
+            now: None,
+            asking: false,
+        });
+    }
+
+    /// Back into the tab bar of the main window, shown: where it was
+    /// before it left, as the bar keeps the order of every session.
+    fn attach(&mut self, ctx: &egui::Context, id: TabId) {
+        if let Some(index) = self.window_of(id) {
+            self.leave_window(index, id);
+        }
+        if self.sessions.get(id).is_some() {
+            self.sessions.activate(id);
+            self.wall_shown = false;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// A tab let go in a bar or out of every bar.
+    fn drop_tab(&mut self, ctx: &egui::Context, drag: tab_drag::Drag) {
+        match drag.target {
+            tab_drag::Target::Out(at) => self.detach(ctx, drag.tab, at),
+            tab_drag::Target::Bar { bar: tab_drag::Bar::Main, before } => {
+                self.attach(ctx, drag.tab);
+                self.sessions.move_before(drag.tab, before);
+            }
+            tab_drag::Target::Bar { bar: tab_drag::Bar::Window(key), before } => {
+                if !self.windows.iter().any(|window| window.key == key) {
+                    return;
+                }
+                match self.window_of(drag.tab) {
+                    Some(index) if self.windows[index].key != key => self.leave_window(index, drag.tab),
+                    Some(index) => self.windows[index].tabs.retain(|id| *id != drag.tab),
+                    None => self.leave_main(drag.tab),
+                }
+                let Some(window) = self.windows.iter_mut().find(|window| window.key == key) else { return };
+                let at = before
+                    .and_then(|before| window.tabs.iter().position(|id| *id == before))
+                    .unwrap_or(window.tabs.len());
+                window.tabs.insert(at, drag.tab);
+                window.active = drag.tab;
+                ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::Focus);
+            }
+        }
+        // The bars that drew the insertion line take it away.
+        for window in &self.windows {
+            ctx.request_repaint_of(window.viewport());
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// A tab leaves the main window's bar: the keyboard goes back, as when
+    /// switching tabs.
+    fn leave_main(&mut self, id: TabId) {
         if let Some(grab) = &mut self.grab {
             grab.set_active(false);
         }
         if self.sessions.active() == Some(id) {
             self.sessions.show_catalog();
         }
-        self.windows.push(SessionWindow { tab: id, grab: Some(KeyboardGrab::unavailable()) });
     }
 
-    /// Back into the tab bar of the main window, shown.
-    fn attach(&mut self, id: TabId) {
-        self.windows.retain(|window| window.tab != id);
-        if self.sessions.get(id).is_some() {
-            self.sessions.activate(id);
-            self.wall_shown = false;
+    /// A tab leaves its session window, which keeps its place for the
+    /// connection; the window closes with its last tab.
+    fn leave_window(&mut self, index: usize, id: TabId) {
+        let window = &mut self.windows[index];
+        let Some(at) = window.tabs.iter().position(|tab| *tab == id) else { return };
+        window.tabs.remove(at);
+        if window.active == id
+            && let Some(next) = window.tabs.get(at.min(window.tabs.len().saturating_sub(1)))
+        {
+            window.active = *next;
+        }
+        if let Some(grab) = &mut window.grab {
+            grab.set_active(false);
+        }
+        let now = window.now;
+        if window.tabs.is_empty() {
+            self.windows.remove(index);
+        }
+        let connection = self.sessions.get(id).and_then(|tab| tab.connection.clone());
+        if let (Some(now), Some(connection)) = (now, connection) {
+            self.prefs.window_places.insert(connection, now);
         }
     }
 
@@ -3676,33 +3923,247 @@ impl Trinect {
     /// a window of its own brings that window to the front instead. Runs
     /// before the main window draws, so no session is drawn in two windows.
     fn raise_away_tab(&mut self, ctx: &egui::Context) {
-        let active = self.sessions.active();
-        if let Some(window) = self.windows.iter().find(|window| Some(window.tab) == active) {
+        let Some(active) = self.sessions.active() else { return };
+        if let Some(index) = self.window_of(active) {
+            let window = &mut self.windows[index];
+            window.active = active;
             ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::Focus);
             self.sessions.show_catalog();
         }
     }
 
-    /// Each session in a window of its own, drawn as in the main window
-    /// without the tab bar. Closing the window brings the tab back, so no
-    /// session is left without a window.
+    /// Each session window, with its own tab bar and the session of its
+    /// shown tab drawn as in the main window. Closing it asks whether its
+    /// sessions close or come back, so no session is left without a window.
     fn session_windows_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
-        self.windows.retain(|window| self.sessions.get(window.tab).is_some());
+        let sessions = &self.sessions;
+        for window in &mut self.windows {
+            window.tabs.retain(|id| sessions.get(*id).is_some());
+            if !window.tabs.contains(&window.active)
+                && let Some(first) = window.tabs.first()
+            {
+                window.active = *first;
+            }
+        }
+        self.windows.retain(|window| !window.tabs.is_empty());
+        let keys: Vec<u64> = self.windows.iter().map(|window| window.key).collect();
+        tab_drag::keep_bars(ctx, |bar| match bar {
+            tab_drag::Bar::Main => true,
+            tab_drag::Bar::Window(key) => keys.contains(&key),
+        });
         for index in 0..self.windows.len() {
-            let (id, viewport) = (self.windows[index].tab, self.windows[index].viewport());
+            let window = &self.windows[index];
+            let (id, viewport, place) = (window.active, window.viewport(), window.place);
             let name = self.sessions.get(id).map(|tab| tab.name.clone()).unwrap_or_default();
-            let builder = egui::ViewportBuilder::default()
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(t!("session-window-title", name = name.as_str()))
-                .with_inner_size([1100.0, 720.0])
+                .with_app_id("io.github.lucaswotta.Trinect")
+                .with_icon(app_icon())
+                .with_inner_size([place.width, place.height])
                 .with_min_inner_size([480.0, 320.0]);
+            if let (Some(x), Some(y)) = (place.x, place.y) {
+                builder = builder.with_position([x, y]);
+            }
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
-                if ui.input(|input| input.viewport().close_requested()) {
-                    *click = Some(TabClick::Attach(id));
+                let ctx = ui.ctx().clone();
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.windows[index].asking = true;
                 }
+                let (outer, size) =
+                    ctx.input(|input| (input.viewport().outer_rect, input.content_rect().size()));
+                self.windows[index].now = Some(prefs::WindowPlace {
+                    x: outer.map(|rect| rect.min.x),
+                    y: outer.map(|rect| rect.min.y),
+                    width: size.x,
+                    height: size.y,
+                });
+                self.window_keys(&ctx, index, click);
+                let view = BarView::window(&self.windows[index]);
+                tab_bar_panel(ui, &self.sessions, &view, click);
                 std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
                 self.session_tab_ui(ui, id, click, false, true);
                 std::mem::swap(&mut self.grab, &mut self.windows[index].grab);
+                if self.windows[index].asking {
+                    self.window_close_ui(&ctx, index, click);
+                }
             });
+        }
+    }
+
+    /// The shortcuts a session window answers itself: moving its tab out,
+    /// and the search and settings, which live in the main window.
+    fn window_keys(&mut self, ctx: &egui::Context, index: usize, click: &mut Option<TabClick>) {
+        let captured = self.windows[index].grab.as_ref().is_some_and(KeyboardGrab::is_active);
+        if captured || self.dialog_open() {
+            return;
+        }
+        let keys = shortcuts::current(ctx);
+        let (detach, search, settings) = ctx.input_mut(|input| {
+            (
+                keys.pressed(input, shortcuts::Action::Detach),
+                keys.pressed(input, shortcuts::Action::Search),
+                keys.pressed(input, shortcuts::Action::Settings),
+            )
+        });
+        if detach && self.windows[index].tabs.len() > 1 {
+            *click = Some(TabClick::Detach(self.windows[index].active));
+        }
+        if search || settings {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if search {
+            self.sessions.show_catalog();
+            self.wall_shown = false;
+            self.catalog_view.find_next = true;
+        }
+        if settings {
+            self.settings = Some(SettingsView::new(&self.prefs));
+        }
+    }
+
+    /// Closing a session window: its sessions close, or come back to the
+    /// main window, or the window stays.
+    fn window_close_ui(&mut self, ctx: &egui::Context, index: usize, click: &mut Option<TabClick>) {
+        let window = &self.windows[index];
+        let key = window.key;
+        let busy: Vec<String> = window
+            .tabs
+            .iter()
+            .filter_map(|id| match self.sessions.get(*id) {
+                Some(Tab { state: TabState::Open(session), .. }) => {
+                    session.sftp.as_ref().map(sftp::SftpColumn::busy)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let count = window.tabs.len();
+        let theme = theme::current(ctx);
+        let mut answer = None;
+        let title = t!("window-close-title", count = count);
+        let modal = components::dialog(ctx, egui::Id::unique(("window-close", key)), style::DIALOG_M, |ui| {
+            if components::dialog_header_colored(
+                ui,
+                Icon::Alert,
+                Some(theme.warn.color32()),
+                &title,
+                None,
+                true,
+            ) {
+                answer = Some(None);
+            }
+            components::dialog_body(ui, |ui| {
+                ui.label(t!("window-close-body", count = count));
+                if !busy.is_empty() {
+                    ui.label(t!("close-stops"));
+                    for item in &busy {
+                        ui.label(egui::RichText::new(format!("• {item}")).color(theme.text_strong.color32()));
+                    }
+                }
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    if ui.add(components::button(t!("app-cancel"))).clicked() {
+                        answer = Some(None);
+                    }
+                    let back = ui.add(components::button(t!("tab-menu-back")));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        back.request_focus();
+                    }
+                    if back.clicked() {
+                        answer = Some(Some(TabClick::AttachWindow(key)));
+                    }
+                    if ui.add(components::danger(t!("window-close-all", count = count))).clicked() {
+                        answer = Some(Some(TabClick::CloseWindow(key)));
+                    }
+                },
+            );
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+        let Some(chosen) = answer else { return };
+        self.windows[index].asking = false;
+        if chosen.is_some() {
+            *click = chosen;
+        }
+    }
+
+    /// The keys of a closing session window, each brought back or closed.
+    fn end_window(&mut self, ctx: &egui::Context, key: u64, close: bool) {
+        let Some(window) = self.windows.iter().find(|window| window.key == key) else { return };
+        for id in window.tabs.clone() {
+            if close {
+                if let Some(index) = self.window_of(id) {
+                    self.leave_window(index, id);
+                }
+                self.close_tab(id);
+            } else {
+                self.attach(ctx, id);
+            }
+        }
+    }
+
+    /// Closing the main window with session windows open asks before it
+    /// takes them along.
+    fn quit_ui(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.windows.is_empty()
+            && !self.quit_confirmed
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_asking = true;
+        }
+        if !self.quit_asking {
+            return;
+        }
+        let count: usize = self.windows.iter().map(|window| window.tabs.len()).sum();
+        let theme = theme::current(ctx);
+        let mut answer = None;
+        let title = t!("quit-windows-title");
+        let modal = components::dialog(ctx, egui::Id::unique("quit-windows"), style::DIALOG_S, |ui| {
+            if components::dialog_header_colored(
+                ui,
+                Icon::Alert,
+                Some(theme.warn.color32()),
+                &title,
+                None,
+                true,
+            ) {
+                answer = Some(false);
+            }
+            components::dialog_body(ui, |ui| {
+                ui.label(t!("quit-windows-body", windows = self.windows.len(), count = count));
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    let stay = ui.add(components::button(t!("close-stay")));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        stay.request_focus();
+                    }
+                    if stay.clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.add(components::danger(t!("quit-windows-close"))).clicked() {
+                        answer = Some(true);
+                    }
+                },
+            );
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(quit) = answer else { return };
+        self.quit_asking = false;
+        if quit {
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
     }
 }
@@ -3730,6 +4191,14 @@ impl eframe::App for Trinect {
         for id in self.undo.pending_deletes() {
             if let Err(error) = vault::delete_all(&id) {
                 eprintln!("{error}");
+            }
+        }
+        for window in &self.windows {
+            for id in &window.tabs {
+                let connection = self.sessions.get(*id).and_then(|tab| tab.connection.clone());
+                if let (Some(now), Some(connection)) = (window.now, connection) {
+                    self.prefs.window_places.insert(connection, now);
+                }
             }
         }
         // Quitting closes the sessions too.
@@ -3764,6 +4233,7 @@ impl eframe::App for Trinect {
         self.key_changed_ui(&ctx);
         self.login_ui(&ctx);
         self.close_prompt_ui(&ctx);
+        self.quit_ui(&ctx);
 
         self.status_bar(ui);
         let mut click = None;
@@ -3773,6 +4243,7 @@ impl eframe::App for Trinect {
             Some(id) => self.session_tab_ui(ui, id, &mut click, numbers, false),
         }
         self.session_windows_ui(&ctx, &mut click);
+        self.wall_window_ui(&ctx, &mut click);
         // After the windows too: a tab moved out keeps its SFTP column.
         self.save_sftp_pin();
         self.dialogs_ui(&ctx);
@@ -3823,39 +4294,68 @@ fn tab_state(tab: &Tab) -> &'static str {
     }
 }
 
-fn tab_bar_panel(
-    ui: &mut egui::Ui,
-    sessions: &Tabs<Tab>,
-    away: &[TabId],
+/// What a tab bar holds: the main window's, with Catalog, the wall and
+/// "+", or a session window's, with its own tabs only.
+struct BarView {
+    bar: tab_drag::Bar,
+    shown: Vec<TabId>,
+    active: Option<TabId>,
     wall: Option<WallTab>,
     numbers: bool,
     side: Option<bool>,
-    click: &mut Option<TabClick>,
-) {
-    egui::Panel::top("tab-bar")
+    /// The tabs in session windows, listed by the main bar.
+    away: Vec<TabId>,
+}
+
+impl BarView {
+    fn main(
+        sessions: &Tabs<Tab>,
+        away: &[TabId],
+        wall: Option<WallTab>,
+        numbers: bool,
+        side: Option<bool>,
+    ) -> Self {
+        Self {
+            bar: tab_drag::Bar::Main,
+            shown: sessions.iter().map(|(id, _)| id).filter(|id| !away.contains(id)).collect(),
+            active: sessions.active(),
+            wall,
+            numbers,
+            side,
+            away: away.to_vec(),
+        }
+    }
+
+    fn window(window: &SessionWindow) -> Self {
+        Self {
+            bar: tab_drag::Bar::Window(window.key),
+            shown: window.tabs.clone(),
+            active: Some(window.active),
+            wall: None,
+            numbers: false,
+            side: None,
+            away: Vec::new(),
+        }
+    }
+
+    fn in_window(&self) -> bool {
+        self.bar != tab_drag::Bar::Main
+    }
+}
+
+fn tab_bar_panel(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView, click: &mut Option<TabClick>) {
+    let id = match view.bar {
+        tab_drag::Bar::Main => egui::Id::unique("tab-bar"),
+        tab_drag::Bar::Window(key) => egui::Id::unique(("window-bar", key)),
+    };
+    egui::Panel::top(id)
         .exact_size(style::TAB_BAR_HEIGHT)
         .resizable(false)
         .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
-        .show(ui, |ui| *click = tab_bar(ui, sessions, away, wall.as_ref(), numbers, side));
-}
-
-/// The bar of a session window: its way back to the main window.
-fn window_bar_panel(ui: &mut egui::Ui, id: TabId, click: &mut Option<TabClick>) {
-    egui::Panel::top(egui::Id::unique(("window-bar", id)))
-        .exact_size(style::TAB_BAR_HEIGHT)
-        .resizable(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::current(ui.ctx()).panel.color32())
-                .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
-        )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                let back = components::button(t!("tab-menu-back")).icon(Icon::Home);
-                if ui.add(back).on_hover_text(t!("tab-menu-back-hint")).clicked() {
-                    *click = Some(TabClick::Attach(id));
-                }
-            });
+            if let Some(clicked) = tab_bar(ui, sessions, view) {
+                *click = Some(clicked);
+            }
         });
 }
 
@@ -3869,21 +4369,20 @@ struct WallTab {
 /// The button of the groups sidebar while `side` tells whether it is open,
 /// always in the first cell so it does not move when the sidebar does. Then
 /// the tabs: Catalog, fixed, the wall while it is open, and one per session
-/// in the order they opened.
-fn tab_bar(
-    ui: &mut egui::Ui,
-    sessions: &Tabs<Tab>,
-    away: &[TabId],
-    wall: Option<&WallTab>,
-    numbers: bool,
-    side: Option<bool>,
-) -> Option<TabClick> {
+/// in the order they opened. A session tab can be held and dragged to
+/// another place, to another window's bar, or out into a window of its
+/// own; Esc during the drag puts it back.
+fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<TabClick> {
     let theme = theme::current(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let bar_rect = ui.max_rect();
     let mut click = None;
+    let mut placed = Vec::new();
+    let mut stopped = None;
     egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.horizontal(|ui| {
-            if let Some(open) = side {
+            if let Some(open) = view.side {
                 let height = ui.available_height().max(style::TAB_BAR_HEIGHT);
                 let size = egui::vec2(style::TAB_BAR_HEIGHT, height);
                 let (cell, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -3899,21 +4398,24 @@ fn tab_bar(
                     click = Some(TabClick::Sidebar);
                 }
             }
-            let catalog = t!("tabs-catalog");
-            let home = components::bar_tab(
-                ui,
-                components::BarTab {
-                    title: &catalog,
-                    active: sessions.active().is_none() && !wall.is_some_and(|wall| wall.active),
-                    mark: components::TabMark::Icon(Icon::Catalog),
-                    number: None,
-                    close: None,
-                },
-            );
-            if home.response.clicked() {
-                click = Some(TabClick::Catalog);
+            if !view.in_window() {
+                let catalog = t!("tabs-catalog");
+                let home = components::bar_tab(
+                    ui,
+                    components::BarTab {
+                        title: &catalog,
+                        active: view.active.is_none() && !view.wall.as_ref().is_some_and(|wall| wall.active),
+                        mark: components::TabMark::Icon(Icon::Catalog),
+                        number: None,
+                        close: None,
+                        drag: false,
+                    },
+                );
+                if home.response.clicked() {
+                    click = Some(TabClick::Catalog);
+                }
             }
-            if let Some(wall) = wall {
+            if let Some(wall) = &view.wall {
                 let shown = components::bar_tab(
                     ui,
                     components::BarTab {
@@ -3922,20 +4424,64 @@ fn tab_bar(
                         mark: components::TabMark::Icon(Icon::Wall),
                         number: None,
                         close: Some(&wall.close),
+                        drag: true,
                     },
                 );
                 let response = shown.response.on_hover_text(&wall.hint);
+                response.context_menu(|ui| {
+                    menu::head(ui, None, &wall.title);
+                    if menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked() {
+                        click = Some(TabClick::DetachWall(None));
+                    }
+                });
+                // Dragged out of the bar, as a session tab. The pointer is
+                // kept while it moves: past the window's edge egui loses it.
+                let reach = egui::vec2(0.0, tab_drag::REORDER_REACH);
+                let held = egui::Id::unique("wall-drag-pointer");
+                if response.dragged()
+                    && let Some(pointer) = ui.ctx().pointer_latest_pos()
+                {
+                    ui.ctx().data_mut(|data| data.insert_temp(held, pointer));
+                }
+                let pointer = ui.ctx().data(|data| data.get_temp::<egui::Pos2>(held));
+                let out = pointer.is_some_and(|pointer| !bar_rect.expand2(reach).contains(pointer));
+                if response.dragged()
+                    && out
+                    && let Some(pointer) = pointer
+                {
+                    egui::Area::new(egui::Id::unique("wall-drag-preview"))
+                        .order(egui::Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(pointer + egui::vec2(12.0, 12.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.label(egui::RichText::new(&wall.title).strong());
+                                ui.label(
+                                    egui::RichText::new(t!("tab-drag-new-window"))
+                                        .size(style::TEXT_CAPTION)
+                                        .color(theme.text_weak.color32()),
+                                );
+                            });
+                        });
+                }
+                if response.drag_stopped() {
+                    ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(held));
+                }
                 if shown.close {
                     click = Some(TabClick::CloseWall);
+                } else if response.drag_stopped() && out {
+                    let origin = ui.ctx().input(|input| input.viewport().inner_rect.map(|rect| rect.min));
+                    let at = origin.zip(pointer).map(|(origin, pointer)| origin + pointer.to_vec2());
+                    click = Some(TabClick::DetachWall(at));
                 } else if response.clicked() {
                     click = Some(TabClick::Wall);
                 }
             }
             let close = t!("tabs-close");
-            for (index, (id, tab)) in sessions.iter().enumerate() {
-                if away.contains(&id) {
-                    continue;
-                }
+            for &id in &view.shown {
+                let Some(tab) = sessions.get(id) else { continue };
+                // Ctrl+number counts the tabs in other windows too.
+                let index = sessions.iter().position(|(other, _)| other == id).unwrap_or(usize::MAX);
                 let state = tab_state(tab);
                 let mark = match state {
                     "connected" => components::TabMark::Dot(theme.ok.color32()),
@@ -3947,39 +4493,167 @@ fn tab_bar(
                     ui,
                     components::BarTab {
                         title: &tab.name,
-                        active: sessions.active() == Some(id),
+                        active: view.active == Some(id),
                         mark,
-                        number: (numbers && index < 9).then_some(index + 1),
+                        number: (view.numbers && index < 9).then_some(index + 1),
                         close: Some(&close),
+                        drag: true,
                     },
                 );
                 let mut hint =
                     t!("tab-hint", name = tab.name.as_str(), host = tab.host.as_str(), state = state);
-                if index < 9 {
+                if index < 9 && !view.in_window() {
                     hint = format!("{hint} \u{b7} Ctrl+{}", index + 1);
                 }
                 let response = shown.response.on_hover_text(hint);
+                placed.push((id, response.rect));
+                let alone = view.shown.len() == 1;
                 response.context_menu(|ui| {
-                    click = tab_menu(ui, id, tab).or(click.take());
+                    click = tab_menu(ui, id, tab, view.in_window(), alone).or(click.take());
                 });
+                if response.drag_started()
+                    && let Some(pointer) = response.interact_pointer_pos()
+                {
+                    let target = tab_drag::Target::Bar { bar: view.bar, before: None };
+                    tab_drag::set(&ctx, Some(tab_drag::Drag { tab: id, from: view.bar, target, pointer }));
+                }
+                if response.drag_stopped() {
+                    stopped = Some(id);
+                }
                 if shown.close {
                     click = Some(TabClick::Close(id));
+                } else if view.in_window() && response.double_clicked() {
+                    click = Some(TabClick::Attach(id));
                 } else if response.clicked() {
                     click = Some(TabClick::Activate(id));
                 }
             }
-            ui.add_space(style::SPACE_1);
-            let hint = t!("tabs-open", key = shortcuts::current(ui.ctx()).text(shortcuts::Action::Open));
-            if components::icon_button(ui, Icon::Plus, hint).clicked() {
-                click = Some(TabClick::Open);
+            if !view.in_window() {
+                ui.add_space(style::SPACE_1);
+                let hint = t!("tabs-open", key = shortcuts::current(ui.ctx()).text(shortcuts::Action::Open));
+                if components::icon_button(ui, Icon::Plus, hint).clicked() {
+                    click = Some(TabClick::Open);
+                }
+                if let Some(raised) = away_menu(ui, sessions, &view.away) {
+                    click = Some(TabClick::Activate(raised));
+                }
             }
         });
     });
+    let origin = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.min));
+    let place = tab_drag::BarPlace { rect: bar_rect, origin, tabs: placed, viewport: ctx.viewport_id() };
+    if let Some(dropped) = follow_drag(&ctx, sessions, view, &place, stopped) {
+        click = Some(dropped);
+    }
+    // The insertion line, whichever bar the tab comes from.
+    if let Some(drag) = tab_drag::current(&ctx)
+        && let tab_drag::Target::Bar { bar, before } = drag.target
+        && bar == view.bar
+        && tab_drag::moves(drag.tab, drag.from, drag.target, &view.shown)
+    {
+        let x = tab_drag::marker_x(&place, before);
+        let line = egui::Stroke::new(style::STROKE_FOCUS, theme.accent.color32());
+        ui.painter().with_clip_rect(bar_rect).vline(x, bar_rect.y_range(), line);
+    }
+    tab_drag::record(&ctx, view.bar, place);
     click
 }
 
+/// The drag of a tab of this bar: where it would land, its preview under
+/// the pointer, and the drop when the button is let go.
+fn follow_drag(
+    ctx: &egui::Context,
+    sessions: &Tabs<Tab>,
+    view: &BarView,
+    place: &tab_drag::BarPlace,
+    stopped: Option<TabId>,
+) -> Option<TabClick> {
+    let mut drag = tab_drag::current(ctx).filter(|drag| drag.from == view.bar)?;
+    let (escape, down, pointer) = ctx.input(|input| {
+        (input.key_pressed(egui::Key::Escape), input.pointer.any_down(), input.pointer.latest_pos())
+    });
+    // Let go where no tab heard it (the tab closed meanwhile) ends it too.
+    if escape || (!down && stopped != Some(drag.tab)) {
+        tab_drag::set(ctx, None);
+        return None;
+    }
+    let mut bars = tab_drag::bars(ctx);
+    bars.insert(view.bar, place.clone());
+    if let Some(pointer) = pointer {
+        drag.pointer = pointer;
+        drag.target = tab_drag::target(drag.tab, drag.from, pointer, &bars);
+    }
+    // The other windows draw the insertion line or take it away.
+    for other in bars.values().filter(|other| other.viewport != place.viewport) {
+        ctx.request_repaint_of(other.viewport);
+    }
+    if stopped == Some(drag.tab) {
+        tab_drag::set(ctx, None);
+        return tab_drag::moves(drag.tab, drag.from, drag.target, &view.shown)
+            .then_some(TabClick::Drop(drag));
+    }
+    tab_drag::set(ctx, Some(drag));
+    if let Some(tab) = sessions.get(drag.tab) {
+        drag_preview(ctx, tab, &drag);
+    }
+    None
+}
+
+/// The tab under the pointer while it is dragged: its name, the remote
+/// screen when it has one, and what letting go does out of the bars.
+fn drag_preview(ctx: &egui::Context, tab: &Tab, drag: &tab_drag::Drag) {
+    let theme = theme::current(ctx);
+    let screen = match &tab.state {
+        TabState::Open(session) => session.vnc.as_ref().and_then(|(_, view)| view.texture()),
+        _ => None,
+    };
+    egui::Area::new(egui::Id::unique("tab-drag-preview"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(drag.pointer + egui::vec2(12.0, 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new(&tab.name).strong());
+                if let Some(texture) = screen {
+                    let size = texture.size_vec2();
+                    let scale = (160.0 / size.x.max(1.0)).min(1.0);
+                    ui.image((texture.id(), size * scale));
+                }
+                if matches!(drag.target, tab_drag::Target::Out(_)) {
+                    ui.label(
+                        egui::RichText::new(t!("tab-drag-new-window"))
+                            .size(style::TEXT_CAPTION)
+                            .color(theme.text_weak.color32()),
+                    );
+                }
+            });
+        });
+}
+
+/// "In other windows": the sessions in windows of their own, each
+/// bringing its window forward.
+fn away_menu(ui: &mut egui::Ui, sessions: &Tabs<Tab>, away: &[TabId]) -> Option<TabId> {
+    if away.is_empty() {
+        return None;
+    }
+    let mut raised = None;
+    let button = components::icon_button(ui, Icon::External, t!("tabs-away", count = away.len()));
+    egui::Popup::menu(&button).show(|ui| {
+        menu::head(ui, None, &t!("tabs-away-title"));
+        for &id in away {
+            let Some(tab) = sessions.get(id) else { continue };
+            if menu::item(ui, &tab.name, menu::Item::new(Icon::External)).clicked() {
+                raised = Some(id);
+            }
+        }
+    });
+    raised
+}
+
 /// `tabMenu` of the mockup: the name, then what to do with the session.
-fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
+/// In a session window, "Back to the main window" takes the place of "Move
+/// to a new window", which stays while the window has other tabs.
+fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab, in_window: bool, alone: bool) -> Option<TabClick> {
     let mut click = None;
     menu::head(ui, None, &tab.name);
     let quick = tab.connection.is_none();
@@ -3994,14 +4668,21 @@ fn tab_menu(ui: &mut egui::Ui, id: TabId, tab: &Tab) -> Option<TabClick> {
     if quick && open && menu::item(ui, &t!("tab-menu-save"), menu::Item::new(Icon::Star)).clicked() {
         click = Some(TabClick::SaveQuick(id));
     }
-    if menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked() {
+    if !(in_window && alone)
+        && menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked()
+    {
         click = Some(TabClick::Detach(id));
+    }
+    if in_window && menu::item(ui, &t!("tab-menu-back"), menu::Item::new(Icon::Home)).clicked() {
+        click = Some(TabClick::Attach(id));
     }
     menu::separator(ui);
     if menu::item(ui, &t!("tabs-close"), menu::Item::new(Icon::X)).clicked() {
         click = Some(TabClick::Close(id));
     }
-    if menu::item(ui, &t!("tab-menu-close-others"), menu::Item::default().enabled(true)).clicked() {
+    if !in_window
+        && menu::item(ui, &t!("tab-menu-close-others"), menu::Item::default().enabled(true)).clicked()
+    {
         click = Some(TabClick::CloseOthers(id));
     }
     click
@@ -6476,6 +7157,96 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| app.session_windows_ui(ui.ctx(), &mut click));
         frame.textures_delta.clear();
         assert!(app.away().is_empty());
+    }
+
+    #[test]
+    fn dragged_tabs_join_windows_and_come_back_where_let_go() {
+        let mut app = Trinect::new(Runtime::new().unwrap(), None);
+        let ctx = egui::Context::default();
+        let (a, b, c) = (
+            open_session_tab(&mut app, false, true),
+            open_session_tab(&mut app, false, true),
+            open_session_tab(&mut app, false, true),
+        );
+        let drop = |app: &mut Trinect, tab, from, target| {
+            let drag = tab_drag::Drag { tab, from, target, pointer: egui::Pos2::ZERO };
+            app.tab_click(&ctx, TabClick::Drop(drag));
+        };
+        let main = tab_drag::Bar::Main;
+        // Reordering in the main bar.
+        drop(&mut app, c, main, tab_drag::Target::Bar { bar: main, before: Some(a) });
+        assert_eq!(app.sessions.iter().map(|(id, _)| id).collect::<Vec<_>>(), [c, a, b]);
+
+        // Out of the bar: a window where it was let go.
+        drop(&mut app, a, main, tab_drag::Target::Out(Some(egui::pos2(900.0, 300.0))));
+        assert_eq!(app.windows.len(), 1);
+        let first = app.windows[0].key;
+        assert_eq!((app.windows[0].place.x, app.windows[0].place.y), (Some(840.0), Some(282.0)));
+        // Into that window's bar: one window with two tabs.
+        drop(&mut app, b, main, tab_drag::Target::Bar { bar: tab_drag::Bar::Window(first), before: Some(a) });
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.windows[0].tabs, [b, a]);
+        assert_eq!(app.windows[0].active, b);
+        assert_eq!(app.away(), [b, a]);
+
+        // A tab out of a window with others opens a second window; its only
+        // tab dragged out stays put.
+        drop(&mut app, a, tab_drag::Bar::Window(first), tab_drag::Target::Out(None));
+        assert_eq!(app.windows.len(), 2);
+        let second = app.windows[1].key;
+        app.tab_click(&ctx, TabClick::Detach(a));
+        assert_eq!(app.windows.len(), 2);
+        // Joining the two windows closes the emptied one.
+        drop(
+            &mut app,
+            a,
+            tab_drag::Bar::Window(second),
+            tab_drag::Target::Bar { bar: tab_drag::Bar::Window(first), before: None },
+        );
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.windows[0].tabs, [b, a]);
+
+        // Back to the main bar where it is let go, shown there.
+        drop(&mut app, a, tab_drag::Bar::Window(first), tab_drag::Target::Bar { bar: main, before: Some(c) });
+        assert_eq!(app.sessions.iter().map(|(id, _)| id).collect::<Vec<_>>(), [a, c, b]);
+        assert_eq!(app.sessions.active(), Some(a));
+        assert_eq!(app.away(), [b]);
+
+        // Closing the window: its sessions come back, or close.
+        app.tab_click(&ctx, TabClick::AttachWindow(first));
+        assert!(app.windows.is_empty());
+        assert_eq!(app.sessions.len(), 3, "nothing disconnected");
+        app.tab_click(&ctx, TabClick::Detach(b));
+        let key = app.windows[0].key;
+        app.windows[0].now =
+            Some(prefs::WindowPlace { x: Some(10.0), y: Some(20.0), width: 800.0, height: 600.0 });
+        app.tab_click(&ctx, TabClick::CloseWindow(key));
+        assert!(app.windows.is_empty());
+        assert_eq!(app.sessions.len(), 2);
+        assert!(app.sessions.get(b).is_none());
+    }
+
+    #[test]
+    fn a_window_opens_where_its_connection_left_it_if_a_monitor_shows_it() {
+        let kept = prefs::WindowPlace { x: Some(2000.0), y: Some(100.0), width: 900.0, height: 650.0 };
+        let on = |_| Some(true);
+        let gone = |_| Some(false);
+        let unknown = |_| None;
+        assert_eq!(window_place(Some(kept), None, 1.0, on), kept);
+        // The monitor it was on is gone: the size stays, the place is the
+        // system's.
+        let moved = window_place(Some(kept), None, 1.0, gone);
+        assert_eq!((moved.x, moved.y, moved.width, moved.height), (None, None, 900.0, 650.0));
+        assert_eq!(window_place(Some(kept), None, 1.0, unknown), kept);
+        // A tab let go somewhere opens there, in the kept size.
+        let dropped = window_place(Some(kept), Some(egui::pos2(500.0, 400.0)), 1.0, gone);
+        assert_eq!((dropped.x, dropped.y, dropped.width), (Some(440.0), Some(382.0), 900.0));
+        let fresh = window_place(None, None, 1.0, on);
+        assert_eq!([fresh.width, fresh.height], SESSION_WINDOW_SIZE);
+        assert_eq!(fresh.x, None);
+        // The monitor check runs in physical pixels.
+        let scaled = |area: screens::Area| Some(area.x == 4000 && area.width == 1800);
+        assert_eq!(window_place(Some(kept), None, 2.0, scaled), kept);
     }
 
     #[test]
