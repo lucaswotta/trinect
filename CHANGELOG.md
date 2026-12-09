@@ -14,6 +14,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 - Mural numa janela própria, pelo menu da aba do mural ou arrastando-a para fora.
 - Atualização automática: Configurações > Atualizações procura versões novas no GitHub (ao abrir, uma vez por dia, desligável; canal estável ou pré-lançamento) e mostra as novidades. A AppImage é trocada e o instalador do Windows roda; o `.deb` é baixado e conferido, com o comando do `apt`. Cada pacote só é usado com a assinatura Ed25519 de `SHA256SUMS.txt` conferida pela chave embutida no app e o SHA-256 listado.
 - Catálogo de equipe lido de uma lista CSV ou JSON num endereço HTTPS ou da saída de um comando ou script, além da planilha CSV; atualizar uma dessas fontes mostra antes o que entra, muda e sai do catálogo.
+- Guia "Como usar" em português (`docs/como-usar.md`) e inglês (`docs/how-to-use.md`), aberto também pela folha de atalhos (F1); README em inglês (`README.en.md`) e, no README, como atualizar, desinstalar e resolver os problemas comuns.
 - SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
 
 ### Corrigido

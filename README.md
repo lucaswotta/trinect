@@ -22,7 +22,9 @@
   <a href="#recursos">Recursos</a> ·
   <a href="#instalação">Instalação</a> ·
   <a href="#uso">Uso</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="docs/como-usar.md">Como usar</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
@@ -88,10 +90,31 @@ Cada versão publicada em [Releases](https://github.com/lucaswotta/trinect/relea
 | `trinect-<versão>-windows-x86_64-setup.exe` | Instalador para Windows, sem pedir administrador |
 | `trinect-<versão>-windows-x86_64.zip` | Windows portátil |
 | `SHA256SUMS.txt` | Hash de cada arquivo: `sha256sum -c SHA256SUMS.txt --ignore-missing` |
+| `SHA256SUMS.txt.sig` | Assinatura Ed25519 dos hashes, conferida pela atualização do app |
 
 Os pacotes Linux pedem glibc 2.35 ou mais nova (Ubuntu 22.04, Debian 12). Para guardar senhas no Linux, a sessão precisa de um serviço Secret Service (GNOME Keyring ou KWallet).
 
 O instalador e o executável do Windows não são assinados: o SmartScreen avisa na primeira execução ("Mais informações", depois "Executar assim mesmo").
+
+### Atualizar
+
+Configurações > Atualizações procura versões novas no GitHub (ao abrir, uma vez por dia, desligável). A AppImage é trocada e o instalador do Windows roda; o `.deb` é baixado e conferido, e o comando do `apt` o instala. À mão: o `.deb` novo por cima com `sudo apt install ./trinect_<versão>_amd64.deb`, a AppImage trocando o arquivo, o instalador do Windows por cima do anterior, e o `.tar.gz` ou o `.zip` substituindo a pasta. Catálogo, senhas e preferências ficam.
+
+### Desinstalar
+
+- `.deb`: `sudo apt remove trinect`.
+- AppImage, `.tar.gz` e `.zip`: apagar o arquivo ou a pasta.
+- Windows: "Trinect" em Configurações > Aplicativos > Aplicativos instalados.
+
+Os dados do usuário ficam para uma reinstalação: a pasta de configuração, o cache e os segredos no cofre do sistema, sob o serviço `trinect` (ver [Onde ficam os dados](#onde-ficam-os-dados)). Para apagar tudo, remova as pastas e os segredos do serviço `trinect` no Seahorse, no KWalletManager ou no Gerenciador de Credenciais do Windows.
+
+### Problemas comuns
+
+- **Senhas não são guardadas no Linux**: a sessão não tem Secret Service. Instale e inicie o GNOME Keyring (`gnome-keyring`) ou o KWallet.
+- **AppImage não abre** ("FUSE"): a distribuição não tem `libfuse2`. Instale-a ou rode `./trinect-<versão>-x86_64.AppImage --appimage-extract-and-run`.
+- **Alt+Tab e Super não chegam à tela remota no GNOME Wayland**: aceite a permissão que o GNOME pede na primeira captura do teclado.
+- **SmartScreen bloqueia no Windows**: "Mais informações", depois "Executar assim mesmo"; o executável não é assinado.
+- **Janela preta ou sem aceleração**: o app desenha com Vulkan ou OpenGL; instale os drivers Mesa (`mesa-vulkan-drivers`, `libgl1-mesa-dri`).
 
 ### Compilar
 
@@ -105,7 +128,7 @@ O binário fica em `target/release/trinect`.
 
 ## Uso
 
-Sem argumento, o app abre o catálogo de conexões: grupos à esquerda, conexões à direita e busca no topo, que exige cada palavra digitada no nome, host, grupo ou tag ("norte 02" acha a estacao-02 do grupo Filial Norte). Duplo clique ou Enter abre a conexão; o botão direito edita, duplica, move ou exclui. O botão direito num grupo abre todas as conexões, o mural, a execução em várias máquinas e as credenciais padrão do grupo.
+O passo a passo, da primeira conexão ao catálogo de equipe, está em [docs/como-usar.md](docs/como-usar.md). Sem argumento, o app abre o catálogo de conexões: grupos à esquerda, conexões à direita e busca no topo, que exige cada palavra digitada no nome, host, grupo ou tag ("norte 02" acha a estacao-02 do grupo Filial Norte). Duplo clique ou Enter abre a conexão; o botão direito edita, duplica, move ou exclui. O botão direito num grupo abre todas as conexões, o mural, a execução em várias máquinas e as credenciais padrão do grupo.
 
 <p align="center">
   <img src="docs/media/menu-grupo.png" alt="Menu de contexto de um grupo" width="420">
@@ -131,8 +154,9 @@ Na coluna SFTP, o botão direito num item baixa, renomeia, muda permissões e do
 | `catalog.toml` | Conexões e grupos, sem senhas |
 | `preferences.toml` | Idioma, temas, atalhos, qualidade do VNC e do mural, reconexão, caminhos do SSH |
 | `known_hosts` | Chaves de host aceitas, separadas das do `ssh` do sistema |
+| `teams/<id>/` | Cópia local e base de sincronização de cada catálogo de equipe |
 
-Em `~/.config/trinect` no Linux e em `%APPDATA%\trinect` no Windows. "Exportar catálogo…", no menu "…" do catálogo, grava o catálogo sem senhas em outro arquivo. Quem usava o ShellView, nome anterior do app, tem conexões, senhas e temas copiados na primeira abertura.
+Em `~/.config/trinect` no Linux e em `%APPDATA%\trinect` no Windows. A última imagem de cada tela, mostrada na grade, fica no cache: `~/.cache/trinect/screens` no Linux e `%LOCALAPPDATA%\trinect\screens` no Windows. "Exportar catálogo…", no menu "…" do catálogo, grava o catálogo sem senhas em outro arquivo. Quem usava o ShellView, nome anterior do app, tem conexões, senhas e temas copiados na primeira abertura.
 
 O log fica em `~/.cache/trinect/logs` no Linux e em `%LOCALAPPDATA%\trinect\logs` no Windows: `trinect.log` é a execução atual e `trinect.1.log` a `trinect.5.log` são as cinco anteriores. Um travamento grava ali a mensagem e o backtrace. O nível padrão registra avisos; a opção "Log detalhado das conexões", em Configurações > Sobre > Diagnóstico, ou `RUST_LOG=debug trinect` registra cada passo das conexões. A opção vale a partir da próxima abertura, e `RUST_LOG` prevalece sobre ela. Configurações > Sobre > Diagnóstico abre a pasta.
 
@@ -160,8 +184,9 @@ cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 SENHA
 - VeNCrypt sem certificado (TLSNone, TLSVnc, TLSPlain) não é suportado.
 - RSA-AES em duas etapas do RealVNC (tipos 13 e 133) não é suportado.
 - No GNOME Wayland, capturar Alt+Tab e Super pede permissão na primeira vez.
-- O mural guarda cada tela inteira em memória antes de reduzi-la: 9 telas de 1024x768 somam cerca de 27 MB.
+- O mural guarda cada tela inteira em memória (9 telas de 1920x1080 somam cerca de 75 MB): o VNC manda só os pedaços que mudam, e montar o quadro seguinte pede a tela anterior completa.
 - A atualização automática troca a AppImage e roda o instalador do Windows; o `.deb` é baixado e conferido, e o comando do `apt` instala. O `.tar.gz` e o `.zip` portátil se atualizam pela página da versão.
+- No X11 com o IBus (`XMODIFIERS=@im=ibus`), digitar muito rápido pode trocar a ordem de letras ou perder um acento: o XIM entrega as teclas fora de ordem. Quem não usa IME de idioma asiático pode abrir o app com `XMODIFIERS=` vazio; numa sessão Wayland o problema não existe.
 
 O escopo completo está em [docs/VISAO.md](docs/VISAO.md) e as fases em [docs/ROADMAP.md](docs/ROADMAP.md).
 
