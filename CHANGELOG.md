@@ -93,7 +93,7 @@ Primeira versão pública. Pacotes: `.deb`, AppImage e `.tar.gz` para Linux x86_
 
 ### Limitações conhecidas
 
-Listadas em [README.md](README.md#limitações).
+Listadas no [README.md da 0.0.1-beta](https://github.com/lucaswotta/trinect/blob/v0.0.1-beta/README.md#limitações).
 
 [Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/lucaswotta/trinect/compare/v0.0.1-beta...v1.0.0

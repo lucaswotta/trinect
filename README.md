@@ -174,22 +174,6 @@ Para testar um servidor VNC sem abrir a janela:
 cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 SENHA
 ```
 
-## Limitações
-
-- Arrastar da árvore SFTP para o gerenciador de arquivos não existe: o `winit` não inicia arrasto para fora da janela. "Baixar" grava na pasta de downloads, "Baixar para…" pergunta a pasta, e "Abrir pasta" na fila mostra o arquivo baixado.
-- Soltar arquivos do gerenciador na coluna SFTP funciona no X11 e não numa sessão Wayland; no Wayland, use "Enviar arquivos para esta pasta…" ou rode com `WAYLAND_DISPLAY` vazio para abrir pelo XWayland. A fila vazia explica o mesmo numa sessão Wayland. No Windows, soltar arquivos não foi verificado.
-- `chown` usa números de usuário e grupo: o SFTP versão 3 não leva nomes.
-- Um arquivo aberto no editor local deixa de ser reenviado quando a sessão fecha; o que foi salvo e não enviado é copiado para a pasta de downloads.
-- Sem Secret Service na sessão, as senhas só são guardadas no cofre local com senha mestra (Configurações > Conexão > Cofre local de senhas); sem ele, a conexão é tentada sem elas.
-- VeNCrypt sem certificado (TLSNone, TLSVnc, TLSPlain) não é suportado.
-- RSA-AES em duas etapas do RealVNC (tipos 13 e 133) não é suportado.
-- No GNOME Wayland, capturar Alt+Tab e Super pede permissão na primeira vez.
-- O mural guarda cada tela inteira em memória (9 telas de 1920x1080 somam cerca de 75 MB): o VNC manda só os pedaços que mudam, e montar o quadro seguinte pede a tela anterior completa.
-- A atualização automática troca a AppImage e roda o instalador do Windows; o `.deb` é baixado e conferido, e o comando do `apt` instala. O `.tar.gz` e o `.zip` portátil se atualizam pela página da versão.
-- No X11 com o IBus (`XMODIFIERS=@im=ibus`), digitar muito rápido pode trocar a ordem de letras ou perder um acento: o XIM entrega as teclas fora de ordem. Quem não usa IME de idioma asiático pode abrir o app com `XMODIFIERS=` vazio; numa sessão Wayland o problema não existe.
-
-O escopo completo está em [docs/VISAO.md](docs/VISAO.md) e as fases em [docs/ROADMAP.md](docs/ROADMAP.md).
-
 ## Licença
 
 MIT ou Apache-2.0, à escolha de quem usa.

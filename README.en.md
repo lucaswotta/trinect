@@ -143,22 +143,6 @@ To test a VNC server without opening the window:
 cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 PASSWORD
 ```
 
-## Limitations
-
-- Dragging from the SFTP tree to the file manager does not exist: `winit` does not start a drag out of the window. "Download" saves to the downloads folder, "Download to…" asks for the folder, and "Open folder" in the queue shows the downloaded file.
-- Dropping files from the file manager on the SFTP column works on X11 and not in a Wayland session; on Wayland, use "Upload files to this folder…" or run with an empty `WAYLAND_DISPLAY` to open through XWayland.
-- `chown` takes user and group numbers: SFTP version 3 carries no names.
-- A file open in the local editor is no longer uploaded once the session closes; what was saved and not sent is copied to the downloads folder.
-- Without a Secret Service in the session, passwords are kept only in the local vault with a master password (Settings > Connection > Local password vault); without it, the connection is tried without them.
-- VeNCrypt without a certificate (TLSNone, TLSVnc, TLSPlain) is not supported.
-- RealVNC's two-step RSA-AES (types 13 and 133) is not supported.
-- On GNOME Wayland, capturing Alt+Tab and Super asks for permission the first time.
-- The wall keeps each whole screen in memory (9 screens of 1920x1080 add up to about 75 MB): VNC sends only the parts that change, and building the next frame needs the whole previous screen.
-- Automatic updates replace the AppImage and run the Windows installer; the `.deb` is downloaded and checked, and the `apt` command installs it. The `.tar.gz` and the portable `.zip` are updated from the release page.
-- On X11 with IBus (`XMODIFIERS=@im=ibus`), typing very fast may swap letters or lose an accent: XIM hands the keys over out of order. Whoever uses no Asian-language IME can start the app with an empty `XMODIFIERS=`; a Wayland session does not have the problem.
-
-The full scope is in [docs/VISAO.md](docs/VISAO.md) and the phases in [docs/ROADMAP.md](docs/ROADMAP.md), both in Portuguese.
-
 ## License
 
 MIT or Apache-2.0, at your option.
