@@ -12,6 +12,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 - Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
 - Sessões em janelas próprias, sem reconectar: segurar e arrastar a aba para fora da barra abre a janela onde ela foi solta (no Wayland, onde o compositor decidir); também pelo menu da aba e por `Ctrl+Shift+N`. Arrastar reordena as abas, junta janelas e devolve a aba à barra principal na posição solta, com marcador de inserção; `Esc` cancela. Duplo clique na aba de uma janela separada a devolve. Cada conexão lembra a posição e o tamanho da janela, e volta à tela principal se o monitor saiu. Fechar uma janela separada pergunta se as sessões voltam ou desconectam, e fechar a principal com janelas abertas pede confirmação.
 - Mural numa janela própria, pelo menu da aba do mural ou arrastando-a para fora.
+- Atualização automática: Configurações > Atualizações procura versões novas no GitHub (ao abrir, uma vez por dia, desligável; canal estável ou pré-lançamento) e mostra as novidades. A AppImage é trocada e o instalador do Windows roda; o `.deb` é baixado e conferido, com o comando do `apt`. Cada pacote só é usado com a assinatura Ed25519 de `SHA256SUMS.txt` conferida pela chave embutida no app e o SHA-256 listado.
 - Catálogo de equipe lido de uma lista CSV ou JSON num endereço HTTPS ou da saída de um comando ou script, além da planilha CSV; atualizar uma dessas fontes mostra antes o que entra, muda e sai do catálogo.
 - SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
 
@@ -23,10 +24,6 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 - SFTP: o menu de um arquivo mostra o nome com a grafia original, sem maiúsculas.
 - SFTP: numa sessão Wayland, a fila vazia deixa de sugerir arrastar arquivos, que não chegam à janela, e explica como enviar.
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
-
-### Planejado
-
-- 0.0.2: atualização automática com pacotes assinados.
 
 ## [0.0.1-beta] - 2026-12-03
 

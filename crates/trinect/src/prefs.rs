@@ -71,6 +71,12 @@ pub struct Preferences {
     /// connection id; the next window of it opens there.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub window_places: BTreeMap<String, WindowPlace>,
+    /// Ask GitHub for a newer release when the app opens, once a day.
+    pub update_check: bool,
+    pub update_channel: crate::update::Channel,
+    /// Unix seconds of the last check at opening.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_checked: Option<u64>,
 }
 
 /// A session window in interface points: its size, and its place on the
@@ -171,6 +177,9 @@ impl Default for Preferences {
             pinned_layouts: BTreeMap::new(),
             column_layouts: BTreeMap::new(),
             window_places: BTreeMap::new(),
+            update_check: true,
+            update_channel: crate::update::Channel::Stable,
+            update_checked: None,
         }
     }
 }
@@ -515,6 +524,9 @@ mod tests {
                 "db117".into(),
                 WindowPlace { x: Some(1940.0), y: None, width: 1100.0, height: 720.0 },
             )]),
+            update_check: false,
+            update_channel: crate::update::Channel::Pre,
+            update_checked: Some(1_765_000_000),
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
         assert_eq!(toml::from_str::<Preferences>(&text).unwrap(), prefs);

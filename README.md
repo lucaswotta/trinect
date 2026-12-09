@@ -161,7 +161,7 @@ cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 SENHA
 - RSA-AES em duas etapas do RealVNC (tipos 13 e 133) não é suportado.
 - No GNOME Wayland, capturar Alt+Tab e Super pede permissão na primeira vez.
 - O mural guarda cada tela inteira em memória antes de reduzi-la: 9 telas de 1024x768 somam cerca de 27 MB.
-- Sem atualização automática nesta versão; está planejada para a 0.0.2 com pacotes assinados.
+- A atualização automática troca a AppImage e roda o instalador do Windows; o `.deb` é baixado e conferido, e o comando do `apt` instala. O `.tar.gz` e o `.zip` portátil se atualizam pela página da versão.
 
 O escopo completo está em [docs/VISAO.md](docs/VISAO.md) e as fases em [docs/ROADMAP.md](docs/ROADMAP.md).
 

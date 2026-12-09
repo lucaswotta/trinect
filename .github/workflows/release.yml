@@ -245,6 +245,22 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # The app installs an update only when this signature verifies with
+      # the public key built into it (crates/trinect/src/update.rs).
+      - name: Sign the checksums
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::the UPDATE_SIGNING_KEY secret is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update-signing.pem"
+          (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/SHA256SUMS.txt -out dist/SHA256SUMS.txt.sig
+          rm -f "$key"
+          openssl pkeyutl -verify -pubin -inkey packaging/update-signing.pub.pem -rawin \
+            -in dist/SHA256SUMS.txt -sigfile dist/SHA256SUMS.txt.sig
       - name: Notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"

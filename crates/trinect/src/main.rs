@@ -52,6 +52,7 @@ mod team;
 mod terminal;
 mod theme;
 mod theme_editor;
+mod update;
 mod vault;
 mod vnc_view;
 mod wall;
@@ -414,6 +415,8 @@ enum NoticeAction {
     /// Puts back the preferences replaced by "Restore default settings".
     RestorePrefs(Box<Preferences>),
     RestoreLayout(prefs::Layout),
+    /// Opens the settings at "Atualizações".
+    OpenUpdates,
     /// Copies a path the notice named.
     Copy(String),
     /// "Parar" of "Abrir todas": the connections still waiting stay closed.
@@ -529,6 +532,8 @@ struct Trinect {
     windows: Vec<SessionWindow>,
     /// The key of the next session window.
     next_window: u64,
+    /// The release the status bar already told about.
+    update_told: Option<String>,
     /// Where the wall's window opened, while the wall is in one.
     wall_window: Option<prefs::WindowPlace>,
     /// Closing the main window with session windows open asks first.
@@ -682,6 +687,7 @@ impl Trinect {
             windows: Vec::new(),
             next_window: 0,
             wall_window: None,
+            update_told: None,
             quit_asking: false,
             quit_confirmed: false,
             shown: None,
@@ -3813,6 +3819,11 @@ impl Trinect {
                 }
             }
             Some(NoticeAction::RestoreLayout(old)) => self.prefs.layout = old,
+            Some(NoticeAction::OpenUpdates) => {
+                let mut settings = SettingsView::new(&self.prefs);
+                settings.pane = settings_view::Pane::Updates;
+                self.settings = Some(settings);
+            }
             Some(NoticeAction::Copy(text)) => ui.ctx().copy_text(text),
             Some(NoticeAction::StopOpening) => self.open_queue.stop(),
             None => {}
@@ -4208,6 +4219,29 @@ impl Trinect {
         }
     }
 
+    /// The check at opening, once a day when it is on, and the notice of a
+    /// newer release, once per release.
+    fn update_tick(&mut self, ctx: &egui::Context) {
+        let now = port_check::unix_now();
+        let due = self.prefs.update_checked.is_none_or(|last| now.saturating_sub(last) >= 24 * 60 * 60);
+        if self.prefs.update_check && due {
+            self.prefs.update_checked = Some(now);
+            update::Updater::global().check(ctx, self.prefs.update_channel);
+        }
+        if let update::State::Available(release) = update::Updater::global().state()
+            && self.update_told.as_deref() != Some(release.version.as_str())
+        {
+            let action = notices::Action { label: t!("update-see"), run: NoticeAction::OpenUpdates };
+            self.notices.push(
+                NoticeKind::Info,
+                t!("update-available", version = release.version.as_str()),
+                Some(action),
+                Instant::now(),
+            );
+            self.update_told = Some(release.version);
+        }
+    }
+
     /// Closing the main window with session windows open asks before it
     /// takes them along.
     fn quit_ui(&mut self, ctx: &egui::Context) {
@@ -4334,6 +4368,7 @@ impl eframe::App for Trinect {
         self.login_ui(&ctx);
         self.close_prompt_ui(&ctx);
         self.quit_ui(&ctx);
+        self.update_tick(&ctx);
 
         self.status_bar(ui);
         let mut click = None;

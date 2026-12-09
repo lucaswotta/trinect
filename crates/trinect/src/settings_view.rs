@@ -58,7 +58,7 @@ pub struct SettingsView {
     layout_text: [Option<String>; 4],
     /// Result of the last theme export or import: `true` when it worked.
     theme_message: Option<(bool, String)>,
-    pane: Pane,
+    pub pane: Pane,
     /// The theme editor, drawn in place of the settings while open.
     editor: Option<ThemeEditor>,
     /// "Restore default settings" asks in its own window.
@@ -362,7 +362,132 @@ impl SettingsView {
                 self.data_ui(ui);
                 self.team_ui(ui, catalog);
             }
+            Pane::Updates => updates_ui(ui, prefs),
             Pane::About => self.about_ui(ui, prefs),
+        }
+    }
+}
+
+/// "Atualizações": the check, its channel, and what a newer release
+/// brings, installed as this copy of the app allows.
+fn updates_ui(ui: &mut egui::Ui, prefs: &mut Preferences) {
+    use crate::update::{Channel, Done, Format, State, Updater};
+    let theme = theme::current(ui.ctx());
+    static FORMAT: std::sync::LazyLock<Format> = std::sync::LazyLock::new(Format::detect);
+    let format = &*FORMAT;
+    let updater = Updater::global();
+    components::section_title(ui, &t!("settings-pane-updates"));
+    components::note(ui, &t!("update-note", version = VERSION, format = format.label()));
+    ui.add_space(style::SPACE_3);
+    components::checkbox(ui, &mut prefs.update_check, t!("update-check-at-start"));
+    ui.add_space(style::SPACE_2);
+    ui.horizontal(|ui| {
+        ui.label(t!("update-channel"));
+        let label = |channel: Channel| match channel {
+            Channel::Stable => t!("update-channel-stable"),
+            Channel::Pre => t!("update-channel-pre"),
+        };
+        egui::ComboBox::from_id_salt("update-channel").selected_text(label(prefs.update_channel)).show_ui(
+            ui,
+            |ui| {
+                for channel in [Channel::Stable, Channel::Pre] {
+                    ui.selectable_value(&mut prefs.update_channel, channel, label(channel));
+                }
+            },
+        );
+    });
+    ui.add_space(style::SPACE_3);
+    let state = updater.state();
+    let busy = matches!(state, State::Checking | State::Downloading(_));
+    let check = components::button(t!("update-check-now")).icon(Icon::Refresh);
+    if ui.add_enabled(!busy, check).clicked() {
+        updater.check(ui.ctx(), prefs.update_channel);
+    }
+    ui.add_space(style::SPACE_3);
+    let notes = |ui: &mut egui::Ui, release: &crate::update::Release| {
+        if release.notes.is_empty() {
+            return;
+        }
+        ui.add_space(style::SPACE_2);
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&release.notes).size(style::TEXT_CAPTION)).wrap());
+        });
+    };
+    match &state {
+        State::Idle => {}
+        State::Checking => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t!("update-checking"));
+            });
+        }
+        State::UpToDate => {
+            ui.label(
+                egui::RichText::new(t!("update-up-to-date", version = VERSION)).color(theme.ok.color32()),
+            );
+        }
+        State::Failed(error) => components::field_error(ui, &t!("update-failed", error = error.as_str())),
+        State::Available(release) => {
+            ui.label(
+                egui::RichText::new(t!("update-available", version = release.version.as_str()))
+                    .strong()
+                    .color(theme.text_strong.color32()),
+            );
+            notes(ui, release);
+            ui.add_space(style::SPACE_2);
+            ui.horizontal_wrapped(|ui| {
+                if *format != Format::Manual {
+                    let label = match format {
+                        Format::Deb => t!("update-download-deb"),
+                        _ => t!("update-download-install"),
+                    };
+                    if ui.add(components::primary(label).icon(Icon::Download)).clicked() {
+                        updater.download(ui.ctx(), release.clone(), format.clone());
+                    }
+                }
+                if ui.add(components::button(t!("update-open-page")).icon(Icon::External)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&release.page));
+                }
+            });
+            if *format == Format::Manual {
+                components::note(ui, &t!("update-manual"));
+            }
+        }
+        State::Downloading(release) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t!("update-downloading", version = release.version.as_str()));
+            });
+        }
+        State::Ready(release, done) => {
+            ui.label(
+                egui::RichText::new(t!("update-verified", version = release.version.as_str()))
+                    .color(theme.ok.color32()),
+            );
+            ui.add_space(style::SPACE_2);
+            match done {
+                Done::Command(command) => {
+                    components::note(ui, &t!("update-deb-command"));
+                    components::fingerprint_box(ui, command);
+                    if ui.add(components::button(t!("update-copy-command")).icon(Icon::Copy)).clicked() {
+                        ui.ctx().copy_text(command.clone());
+                    }
+                }
+                Done::Restart(_) | Done::Installer(_) => {
+                    let label = match done {
+                        Done::Restart(_) => t!("update-restart"),
+                        _ => t!("update-run-installer"),
+                    };
+                    if ui.add(components::primary(label).icon(Icon::Refresh)).clicked() {
+                        match crate::update::launch(done) {
+                            Ok(()) => ui
+                                .ctx()
+                                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
+                            Err(error) => components::field_error(ui, &error),
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2406,11 +2531,12 @@ pub enum Pane {
     Commands,
     Connection,
     Catalog,
+    Updates,
     About,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 8] = [
+    pub const ALL: [Pane; 9] = [
         Pane::Appearance,
         Pane::Session,
         Pane::Terminal,
@@ -2418,6 +2544,7 @@ impl Pane {
         Pane::Commands,
         Pane::Connection,
         Pane::Catalog,
+        Pane::Updates,
         Pane::About,
     ];
 
@@ -2430,6 +2557,7 @@ impl Pane {
             Pane::Commands => t!("settings-pane-commands"),
             Pane::Connection => t!("settings-pane-connection"),
             Pane::Catalog => t!("settings-pane-catalog"),
+            Pane::Updates => t!("settings-pane-updates"),
             Pane::About => t!("settings-pane-about"),
         }
     }
