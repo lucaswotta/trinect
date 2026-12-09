@@ -1,6 +1,6 @@
 [package]
 name = "trinect"
-description = "VNC, SSH and SFTP for the same host in one window"
+description = "Your remote access that brings VNC, SSH and SFTP together in one window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

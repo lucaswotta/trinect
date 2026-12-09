@@ -63,8 +63,6 @@ pub struct SettingsView {
     editor: Option<ThemeEditor>,
     /// "Restore default settings" asks in its own window.
     confirm_restore: bool,
-    /// "Copiar informações" was clicked while the pane is open.
-    about_copied: bool,
     /// Why the log folder did not open, under its button.
     logs_error: Option<String>,
     /// The preferences before a restore, for the app to offer Undo.
@@ -203,7 +201,6 @@ impl SettingsView {
                 let chosen = Pane::ALL.iter().position(|pane| *pane == self.pane).unwrap_or(0);
                 if let Some(index) = components::side_nav(ui, nav, &labels, chosen) {
                     self.pane = Pane::ALL[index];
-                    self.about_copied = false;
                     self.recording = None;
                     self.shortcut_check = None;
                 }
@@ -1341,7 +1338,7 @@ impl SettingsView {
             .unwrap_or_else(|| t!("settings-no-config-dir"));
         let rows = [
             (t!("settings-about-version"), VERSION.to_string(), true),
-            (t!("settings-about-system"), system.clone(), true),
+            (t!("settings-about-system"), system, true),
             (t!("settings-about-license"), LICENSE.to_string(), false),
             (t!("settings-about-repository"), REPOSITORY.to_string(), true),
             (t!("settings-about-files"), folder, true),
@@ -1386,17 +1383,6 @@ impl SettingsView {
                 && ui.add(components::button(t!("settings-about-third-party")).icon(Icon::External)).clicked()
             {
                 self.logs_error = open_folder(notices).err();
-            }
-            if ui.add(components::button(t!("settings-about-copy")).icon(Icon::Copy)).clicked() {
-                ui.ctx().copy_text(format!("{APP_NAME} {VERSION} ({system})"));
-                self.about_copied = true;
-            }
-            if self.about_copied {
-                ui.label(
-                    egui::RichText::new(t!("settings-about-copied"))
-                        .size(style::TEXT_CAPTION)
-                        .color(theme.ok.color32()),
-                );
             }
         });
         privacy_box(ui);

@@ -17,7 +17,7 @@ Use o relato privado do GitHub: aba [Security](https://github.com/lucaswotta/tri
 
 Inclua:
 
-- a versão e o sistema, pelo botão "Copiar versão e sistema" em Configurações > Sobre;
+- a versão e o sistema, que aparecem em Configurações > Sobre;
 - o que um atacante consegue fazer e em que posição ele precisa estar (na rede, no servidor remoto, na mesma máquina);
 - os passos para reproduzir e, se houver, o trecho do log (`trinect.log`, na pasta indicada em Configurações > Sobre) sem senhas nem nomes de host internos.
 

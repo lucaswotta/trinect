@@ -129,7 +129,7 @@ settings-privacy-note = On its own, the app does not reach the network: it does 
 settings-diagnostics-note = Each run writes its log to trinect.log in this folder; the five before it stay as trinect.1.log to trinect.5.log, and a crash leaves its message and backtrace there. The detailed log, or RUST_LOG=debug, shows every step of the connections; RUST_LOG takes precedence over the option.
 settings-diagnostics-verbose = Detailed connection log (applies from the next start)
 settings-diagnostics-open = Open the logs folder
-settings-about-description = Remote access client that brings VNC, SSH and SFTP to the same host in one window.
+settings-about-description = Your remote access that brings VNC, SSH and SFTP together in one window.
 settings-about-version = Version
 settings-about-license = License
 settings-about-repository = Repository
@@ -362,6 +362,4 @@ settings-team-title = Team catalogs
 settings-about-files = Settings
 settings-about-releases = Releases on GitHub
 settings-about-third-party = Third-party licenses
-settings-about-copy = Copy version and system
-settings-about-copied = Copied
 settings-diagnostics-title = Diagnostics

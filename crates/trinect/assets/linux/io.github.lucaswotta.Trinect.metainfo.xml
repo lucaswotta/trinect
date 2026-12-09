@@ -7,8 +7,8 @@
   <project_license>MIT OR Apache-2.0</project_license>
 
   <name>Trinect</name>
-  <summary>VNC, SSH and SFTP for the same host in one window</summary>
-  <summary xml:lang="pt-BR">VNC, SSH e SFTP para o mesmo host numa janela</summary>
+  <summary>VNC, SSH and SFTP together in one window</summary>
+  <summary xml:lang="pt-BR">VNC, SSH e SFTP numa mesma janela</summary>
 
   <!-- <developer_name> is for appstream 0.15 (Ubuntu 22.04, the release
        runner), which does not know <developer>; 1.x reads <developer>. The

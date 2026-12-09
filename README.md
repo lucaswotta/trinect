@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  Cliente de acesso remoto que abre VNC, SSH e SFTP do mesmo host numa única janela.<br>
+  Seu acesso remoto que junta VNC, SSH e SFTP numa mesma janela.<br>
   Escrito em Rust, para Linux e Windows.
 </p>
 
