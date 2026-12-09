@@ -352,6 +352,7 @@ settings-shortcut-back-to = Voltar a { $key }
 settings-release-only = Para liberar o teclado, use uma tecla sozinha entre { $keys }.
 settings-required = Preencha este campo.
 shortcut-settings = Configurações
+shortcut-detach = Mover a aba para uma janela própria
 settings-pixels = px
 # The terminal preview, cut at | into the parts painted in their colors.
 settings-terminal-preview = admin@srv01|:|~|$ tail app.log  |WARN| |ERROR| |192.0.2.10

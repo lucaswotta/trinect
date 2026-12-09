@@ -350,7 +350,33 @@ tab-menu-save = Salvar no catálogo…
 tab-menu-close-others = Fechar as outras
 tab-menu-window = Mover para nova janela
 tab-menu-back = Voltar para a janela principal
-tab-menu-back-hint = A sessão volta para uma aba da janela principal, sem reconectar; fechar esta janela faz o mesmo
+tab-drag-new-window = Solte para abrir numa janela própria
+tabs-away = { $count ->
+    [one] 1 sessão em outra janela
+   *[other] { $count } sessões em outras janelas
+}
+tabs-away-title = Em outras janelas
+window-close-title = { $count ->
+    [one] Fechar a janela da sessão?
+   *[other] Fechar a janela das { $count } sessões?
+}
+window-close-body = { $count ->
+    [one] A sessão pode voltar para a janela principal, sem reconectar, ou ser desconectada.
+   *[other] As sessões podem voltar para a janela principal, sem reconectar, ou ser desconectadas.
+}
+window-close-all = { $count ->
+    [one] Desconectar
+   *[other] Desconectar as { $count }
+}
+quit-windows-title = Fechar o trinect?
+quit-windows-body = { $windows ->
+    [one] Uma janela de sessão está aberta, com { $count ->
+        [one] 1 sessão
+       *[other] { $count } sessões
+    }. Fechar o trinect desconecta todas as sessões.
+   *[other] { $windows } janelas de sessão estão abertas, com { $count } sessões. Fechar o trinect desconecta todas as sessões.
+}
+quit-windows-close = Fechar tudo
 session-window-title = { $name }: trinect
 app-catalog-file = Arquivo
 quick-title = Conexão rápida a { $host }

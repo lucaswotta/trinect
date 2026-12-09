@@ -124,6 +124,11 @@ impl VncView {
     }
 
     /// Remote monitors, when the server reports more than one.
+    /// The remote screen as last drawn, for the preview of a dragged tab.
+    pub fn texture(&self) -> Option<&TextureHandle> {
+        self.texture.as_ref()
+    }
+
     pub fn screens(&self) -> &[Screen] {
         if self.screens.len() > 1 { &self.screens } else { &[] }
     }

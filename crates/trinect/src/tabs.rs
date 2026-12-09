@@ -102,6 +102,18 @@ impl<T> Tabs<T> {
         self.open.len()
     }
 
+    /// Puts the tab just before `before`, or last when `before` is `None`
+    /// or not open; the shown tab stays the same.
+    pub fn move_before(&mut self, id: TabId, before: Option<TabId>) {
+        if before == Some(id) {
+            return;
+        }
+        let Some(from) = self.position(id) else { return };
+        let moved = self.open.remove(from);
+        let to = before.and_then(|before| self.position(before)).unwrap_or(self.open.len());
+        self.open.insert(to, moved);
+    }
+
     fn position(&self, id: TabId) -> Option<usize> {
         self.open.iter().position(|(open, _)| *open == id)
     }
@@ -206,6 +218,22 @@ mod tests {
         assert_eq!(names(&tabs), ["b"]);
         // A message for the closed session finds nothing.
         assert!(tabs.get_mut(first).is_none());
+    }
+
+    #[test]
+    fn a_tab_moves_before_another_or_last() {
+        let mut tabs = Tabs::default();
+        let (a, b, c) = (tabs.open("a"), tabs.open("b"), tabs.open("c"));
+        let order = |tabs: &Tabs<&'static str>| tabs.iter().map(|(_, name)| *name).collect::<Vec<&str>>();
+        tabs.move_before(c, Some(a));
+        assert_eq!(order(&tabs), ["c", "a", "b"]);
+        tabs.move_before(c, None);
+        assert_eq!(order(&tabs), ["a", "b", "c"]);
+        tabs.move_before(a, Some(c));
+        assert_eq!(order(&tabs), ["b", "a", "c"]);
+        tabs.move_before(b, Some(b));
+        assert_eq!(order(&tabs), ["b", "a", "c"]);
+        assert_eq!(tabs.active(), Some(c), "moving shows no other tab");
     }
 
     #[test]

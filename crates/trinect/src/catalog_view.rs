@@ -217,6 +217,9 @@ pub struct CatalogView {
     pub home: Home,
     /// The port check of this frame, set by the app before `show`.
     pub checks: CheckView,
+    /// The search shortcut was pressed in a session window: the search
+    /// takes the focus once the catalog shows.
+    pub find_next: bool,
     /// Opening more connections at once asks first, from the preferences;
     /// 0 never asks.
     pub open_many_ask_above: usize,
@@ -2457,6 +2460,11 @@ impl CatalogView {
         // Another text field (rename, new group) has the keys.
         if self.renaming.is_some() || self.new_folder.is_some() {
             return None;
+        }
+        if std::mem::take(&mut self.find_next)
+            && let Some(id) = search_id
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
         }
         // Ctrl+N edits no text, so it works from any focused widget.
         let keys = shortcuts::current(ctx);

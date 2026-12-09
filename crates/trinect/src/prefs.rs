@@ -67,6 +67,20 @@ pub struct Preferences {
     /// session of it opens with them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub column_layouts: BTreeMap<String, Layout>,
+    /// Where the session window of each connection was when it closed, by
+    /// connection id; the next window of it opens there.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_places: BTreeMap<String, WindowPlace>,
+}
+
+/// A session window in interface points: its size, and its place on the
+/// desktop when the platform tells (not on Wayland).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub width: f32,
+    pub height: f32,
 }
 
 /// The columns a connection opens with when its layout is pinned.
@@ -156,6 +170,7 @@ impl Default for Preferences {
             ui_scale: 100,
             pinned_layouts: BTreeMap::new(),
             column_layouts: BTreeMap::new(),
+            window_places: BTreeMap::new(),
         }
     }
 }
@@ -495,6 +510,10 @@ mod tests {
             column_layouts: BTreeMap::from([(
                 "db117".into(),
                 Layout { ssh_width: 900.0, ..Layout::default() },
+            )]),
+            window_places: BTreeMap::from([(
+                "db117".into(),
+                WindowPlace { x: Some(1940.0), y: None, width: 1100.0, height: 720.0 },
             )]),
         };
         let text = toml::to_string_pretty(&prefs).unwrap();

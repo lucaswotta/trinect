@@ -566,6 +566,9 @@ pub struct BarTab<'a> {
     pub mark: TabMark,
     pub number: Option<usize>,
     pub close: Option<&'a str>,
+    /// The tab can be held and dragged: to another place in the bar or
+    /// out into a window of its own.
+    pub drag: bool,
 }
 
 pub struct BarTabResponse {
@@ -604,7 +607,8 @@ pub fn bar_tab(ui: &mut Ui, tab: BarTab<'_>) -> BarTabResponse {
     );
     let height = ui.available_height().max(style::TAB_BAR_HEIGHT);
     let size = vec2(fixed + galley.size().x, height);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if tab.drag { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     response.widget_info(|| WidgetInfo::selected(Role::Tab, ui.is_enabled(), tab.active, tab.title));
     let close_rect = Rect::from_center_size(
         Pos2::new(rect.right() - style::SPACE_1 - style::TAB_CLOSE / 2.0, rect.center().y),
