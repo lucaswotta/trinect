@@ -144,6 +144,14 @@ jobs:
           test "$(trinect --version)" = "trinect $VERSION"
           test "$(APPIMAGE_EXTRACT_AND_RUN=1 "dist/trinect-$VERSION-x86_64.AppImage" --version)" = "trinect $VERSION"
           tar -tzvf "dist/trinect-$VERSION-linux-x86_64.tar.gz"
+      - name: Open the window after a clean install
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for image in debian:12 ubuntu:22.04; do
+            docker run --rm -v "$PWD:/work" -w /work "$image" \
+              sh packaging/linux/clean-install-test.sh "./dist/trinect_${VERSION}_amd64.deb"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x86_64

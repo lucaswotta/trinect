@@ -77,8 +77,9 @@ winresource = "0.1"
 maintainer = "Lucas Motta <lucaswotta@users.noreply.github.com>"
 section = "net"
 priority = "optional"
-depends = "$auto, libxkbcommon0, libwayland-client0, libwayland-egl1, libegl1, libgl1, libx11-6, libxcursor1, libxi6, libxrandr2"
-recommends = "xdg-utils"
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libgl1, libx11-6, libxcursor1, libxi6, libxrandr2"
+# A Secret Service keeps the passwords; Vulkan is what wgpu tries first.
+recommends = "xdg-utils, gnome-keyring | kwalletmanager, mesa-vulkan-drivers"
 extended-description = "Opens VNC, SSH and SFTP for the same host in one window, with a catalog of connections, a wall of live screens and commands run on several machines."
 assets = [
     ["target/release/trinect", "usr/bin/", "755"],
