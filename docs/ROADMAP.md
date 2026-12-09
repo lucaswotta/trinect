@@ -1,6 +1,6 @@
-# Roadmap da v0.1
+# Roadmap até a 1.0.0
 
-Todo o escopo de [VISAO.md](VISAO.md) entra na v0.1. As fases abaixo são marcos internos; cada uma termina com teste automatizado e verificação manual registrada.
+Todo o escopo de [VISAO.md](VISAO.md) entrou na 1.0.0, publicada em 09/12/2026. As fases abaixo são marcos internos; cada uma termina com teste automatizado e verificação manual registrada.
 
 | Fase | Entrega | Verificação |
 |------|---------|-------------|

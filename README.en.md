@@ -65,7 +65,7 @@ Each version published in [Releases](https://github.com/lucaswotta/trinect/relea
 | `SHA256SUMS.txt` | Hash of each file: `sha256sum -c SHA256SUMS.txt --ignore-missing` |
 | `SHA256SUMS.txt.sig` | Ed25519 signature of the sums, checked by the app's updater |
 
-The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). To keep passwords on Linux, the session needs a Secret Service (GNOME Keyring or KWallet).
+The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). To keep passwords on Linux, the session needs a Secret Service (GNOME Keyring or KWallet) or the app's local vault, encrypted with a master password.
 
 The Windows installer and executable are not signed: SmartScreen warns at the first run ("More info", then "Run anyway").
 
@@ -83,7 +83,7 @@ The user's data stays for a reinstall: the settings folder, the cache and the se
 
 ### Common problems
 
-- **Passwords are not kept on Linux**: the session has no Secret Service. Install and start GNOME Keyring (`gnome-keyring`) or KWallet.
+- **Passwords are not kept on Linux**: the session has no Secret Service. Install and start GNOME Keyring (`gnome-keyring`) or KWallet, or create the local vault in Settings > Connection > Local password vault.
 - **The AppImage does not open** ("FUSE"): the distribution lacks `libfuse2`. Install it or run `./trinect-<version>-x86_64.AppImage --appimage-extract-and-run`.
 - **Alt+Tab and Super do not reach the remote screen on GNOME Wayland**: accept the permission GNOME asks for at the first keyboard capture.
 - **SmartScreen blocks it on Windows**: "More info", then "Run anyway"; the executable is not signed.
@@ -142,22 +142,6 @@ To test a VNC server without opening the window:
 ```bash
 cargo run -p trinect-rfb --example probe -- 192.0.2.5:5901 PASSWORD
 ```
-
-## Limitations
-
-- Dragging from the SFTP tree to the file manager does not exist: `winit` does not start a drag out of the window. "Download" saves to the downloads folder, "Download to…" asks for the folder, and "Open folder" in the queue shows the downloaded file.
-- Dropping files from the file manager on the SFTP column works on X11 and not in a Wayland session; on Wayland, use "Upload files to this folder…" or run with an empty `WAYLAND_DISPLAY` to open through XWayland.
-- `chown` takes user and group numbers: SFTP version 3 carries no names.
-- A file open in the local editor is no longer uploaded once the session closes; what was saved and not sent is copied to the downloads folder.
-- Without a Secret Service in the session, passwords are not kept and the connection is tried without them.
-- VeNCrypt without a certificate (TLSNone, TLSVnc, TLSPlain) is not supported.
-- RealVNC's two-step RSA-AES (types 13 and 133) is not supported.
-- On GNOME Wayland, capturing Alt+Tab and Super asks for permission the first time.
-- The wall keeps each whole screen in memory (9 screens of 1920x1080 add up to about 75 MB): VNC sends only the parts that change, and building the next frame needs the whole previous screen.
-- Automatic updates replace the AppImage and run the Windows installer; the `.deb` is downloaded and checked, and the `apt` command installs it. The `.tar.gz` and the portable `.zip` are updated from the release page.
-- On X11 with IBus (`XMODIFIERS=@im=ibus`), typing very fast may swap letters or lose an accent: XIM hands the keys over out of order. Whoever uses no Asian-language IME can start the app with an empty `XMODIFIERS=`; a Wayland session does not have the problem.
-
-The full scope is in [docs/VISAO.md](docs/VISAO.md) and the phases in [docs/ROADMAP.md](docs/ROADMAP.md), both in Portuguese.
 
 ## License
 

@@ -4,29 +4,65 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+## [1.0.0] - 2026-12-09
+
+Primeira versão estável. Pacotes: os mesmos da 0.0.1-beta, mais `SHA256SUMS.txt.sig`, a assinatura Ed25519 dos hashes que a atualização automática confere.
+
 ### Adicionado
 
-- VNC: autenticação Apple Remote Desktop (tipo 30), com que o Compartilhamento de Tela do macOS recebe usuário e senha da conta.
-- SFTP: a árvore segue o `cd` de um shell sem OSC 7 (o bash do Debian e do Ubuntu) pela pasta do shell em `/proc` do servidor.
-- SFTP: datas no fuso local, com a hora UTC na dica da linha.
-- Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
 - Sessões em janelas próprias, sem reconectar: segurar e arrastar a aba para fora da barra abre a janela onde ela foi solta (no Wayland, onde o compositor decidir); também pelo menu da aba e por `Ctrl+Shift+N`. Arrastar reordena as abas, junta janelas e devolve a aba à barra principal na posição solta, com marcador de inserção; `Esc` cancela. Duplo clique na aba de uma janela separada a devolve. Cada conexão lembra a posição e o tamanho da janela, e volta à tela principal se o monitor saiu. Fechar uma janela separada pergunta se as sessões voltam ou desconectam, e fechar a principal com janelas abertas pede confirmação.
 - Mural numa janela própria, pelo menu da aba do mural ou arrastando-a para fora.
 - Atualização automática: Configurações > Atualizações procura versões novas no GitHub (ao abrir, uma vez por dia, desligável; canal estável ou pré-lançamento) e mostra as novidades. A AppImage é trocada e o instalador do Windows roda; o `.deb` é baixado e conferido, com o comando do `apt`. Cada pacote só é usado com a assinatura Ed25519 de `SHA256SUMS.txt` conferida pela chave embutida no app e o SHA-256 listado.
-- Catálogo de equipe lido de uma lista CSV ou JSON num endereço HTTPS ou da saída de um comando ou script, além da planilha CSV; atualizar uma dessas fontes mostra antes o que entra, muda e sai do catálogo.
-- Guia "Como usar" em português (`docs/como-usar.md`) e inglês (`docs/how-to-use.md`), aberto também pela folha de atalhos (F1); README em inglês (`README.en.md`) e, no README, como atualizar, desinstalar e resolver os problemas comuns.
+- Catálogo de equipe lido de uma lista CSV ou JSON num endereço HTTPS, da saída de um comando ou script, ou de uma planilha CSV; atualizar uma dessas fontes mostra antes o que entra, muda e sai do catálogo.
+- VNC: autenticação Apple Remote Desktop (tipo 30), com que o Compartilhamento de Tela do macOS recebe usuário e senha da conta, e login MS-Logon II do UltraVNC (tipo 113).
+- VNC: o app lembra que um servidor usa RSA-AES e recusa uma conexão seguinte com segurança mais fraca.
+- Sessão: resumo da máquina ao conectar (nome, tempo ligada, disco); "Só ver" como padrão de um grupo; largura das colunas lembrada por conexão.
+- Terminal: variáveis nos comandos salvos; cliques do mouse repassados a programas remotos (htop, mc, vim).
+- SFTP: a árvore segue o `cd` de um shell sem OSC 7 (o bash do Debian e do Ubuntu) pela pasta do shell em `/proc` do servidor.
+- SFTP: filtro de arquivos na pasta aberta; nome do dono e do grupo no lugar de uid e gid; datas no fuso local, com a hora UTC na dica da linha; "Ver" e "Acompanhar log" no menu de um arquivo.
 - SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
+- Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
+- Catálogo: busca no catálogo inteiro, com aviso dos resultados em outros grupos; "Verificar estado do grupo" inclui os subgrupos e "Verificar agora" guarda a imagem da tela no card; "Abrir todas" confirma a contagem e abre em lotes; encaminhamentos de porta definidos no grupo.
+- Mural: marcar e desmarcar todas as telas, faixa com Shift+clique e filtro na janela de abrir.
+- SSH: chave de host já presente no `~/.ssh/known_hosts` do sistema é reconhecida.
+- Senhas guardadas sem Secret Service, num cofre local cifrado com senha mestra, quando a sessão não tem um.
+- Guia "Como usar" em português (`docs/como-usar.md`) e inglês (`docs/how-to-use.md`), aberto também pela folha de atalhos (F1); README em inglês (`README.en.md`) e, no README, como atualizar, desinstalar e resolver os problemas comuns.
+- Pacotes: avisos de licença das dependências e das fontes, metainfo AppStream e nome do app no `.desktop`.
+
+### Alterado
+
+- A verificação periódica do estado das máquinas saiu: o estado é testado quando se pede ("Verificar tudo" ou por grupo), com confirmação.
+- Conexões de um grupo ordenadas por nome e endereço de forma natural (192.0.2.9 antes de 192.0.2.10).
+- `rust-version` 1.95, a que o `egui` 0.37 exige.
+- Log em arquivo com rotação (`trinect.log` e as cinco execuções anteriores) e `RUST_LOG` respeitado.
 
 ### Corrigido
 
 - VNC: um clique rápido, com o botão apertado e solto no mesmo quadro (um toque de touchpad, ou a interface desenhando devagar), não chegava ao servidor. Cada botão vai agora na ordem dos eventos.
-- `.deb`: depende de `libxkbcommon-x11-0`, que o app carrega no X11; numa instalação mínima de Debian 12 ou Ubuntu 22.04 ele fechava ao abrir com "Library libxkbcommon-x11.so could not be loaded". Recomenda também o cofre de senhas (`gnome-keyring` ou `kwalletmanager`) e o `mesa-vulkan-drivers`.
-- SFTP: tirar da lista uma transferência que falhou ou foi cancelada apaga o `.part` que ela deixou, local ou no servidor; fechar a sessão avisa dos que ficam.
-- SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado.
-- SFTP: ampliar a coluna mantém a rolagem da árvore.
-- SFTP: o menu de um arquivo mostra o nome com a grafia original, sem maiúsculas.
-- SFTP: numa sessão Wayland, a fila vazia deixa de sugerir arrastar arquivos, que não chegam à janela, e explica como enviar.
+- VNC: servidor com dados malformados não derruba mais o app (retângulo de largura zero, tela ou cursor gigantes, área acima de 8192 px, zlib sem teto, texto copiado acima de 1 MB); o handshake passa por fuzzing semanal.
+- VNC: reconexão com prazo que cresce em link lento e que volta depois do reinício da máquina; mensagens de erro traduzidas e sem bytes crus.
 - VNC: o cursor não some mais sobre telas que escondem o próprio (self-checkouts e quiosques de toque mandam um cursor vazio ou transparente); nesse caso fica o cursor local.
+- Sessão: abas VNC em segundo plano e colunas minimizadas não repintam a janela; o mural reduz as telas fora da thread da interface.
+- Catálogo: catálogo ou preferências ilegíveis são guardados à parte em vez de apagados; duas janelas do app não gravam uma por cima da outra; gravação com `fsync` antes do `rename`; `Ctrl+Z` não desfaz edições feitas depois; importar um TOML pergunta antes de substituir e pode ser desfeito.
+- Catálogo: CSV do Excel mantém os acentos e campos entre aspas com quebra de linha; exportar não sobrescreve um arquivo existente e entende `~`; a Grade decodifica as imagens fora da thread da interface.
+- Equipe: `local.toml` ilegível, pasta compartilhada fora do ar e duas pessoas sincronizando ao mesmo tempo não apagam conexões; uma edição feita durante a sincronização é mantida.
+- SSH: chaves do agente não esgotam as tentativas antes da senha; arquivo de chave ausente não impede o login por senha; encaminhamentos de porta voltam quando a conexão é refeita.
+- SFTP: tirar da lista uma transferência que falhou ou foi cancelada apaga o `.part` que ela deixou, local ou no servidor; fechar a sessão avisa dos que ficam.
+- SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado; o reenvio do editor grava num arquivo temporário e troca no fim, sem truncar o remoto.
+- SFTP: dois downloads com o mesmo nome não se sobrescrevem; ampliar a coluna mantém a rolagem; o menu de um arquivo mostra o nome com a grafia original.
+- SFTP: numa sessão Wayland, a fila vazia deixa de sugerir arrastar arquivos, que não chegam à janela, e explica como enviar.
+- Terminal: fundos ANSI legíveis no tema escuro; o log da sessão avisa quando para de gravar; comandos salvos vazios saem da lista.
+- Executar em várias: fechar a janela durante a execução pede confirmação; o tempo limite não corre enquanto a chave de host é perguntada; a saída tem limite e a parcial fica quando a máquina estoura o tempo.
+- Interface: letras não se perdem nem vão para o campo anterior ao digitar rápido e clicar em outro campo.
+- `.deb`: depende de `libxkbcommon-x11-0`, que o app carrega no X11; numa instalação mínima de Debian 12 ou Ubuntu 22.04 ele fechava ao abrir. Recomenda também o cofre de senhas (`gnome-keyring` ou `kwalletmanager`) e o `mesa-vulkan-drivers`.
+
+### Segurança
+
+- VNC: VeNCrypt TLS sem certificado verificado não aparece mais como cifrado nem recebe a senha; VeNCrypt X509 pede a CA; sem CA, o RSA-AES é escolhido antes da segurança None; a chave RSA do servidor é conferida no `known_hosts`.
+- SFTP: nome de arquivo remoto não escapa da pasta de download; a retomada só aproveita um `.part` escrito pelo próprio download; "Abrir no editor local" abre scripts e programas (`.bat`, `.exe`, `.desktop` e outros) no editor de texto em vez de executá-los; as cópias do editor ficam numa pasta só do usuário (0700), não num caminho previsível do `/tmp`.
+- Terminal: nome de arquivo com caractere de controle não executa comando ao ser arrastado; link OSC 8 só abre endereços web (`http`, `https`, `ftp`).
+- Executar em várias: a senha do `sudo` só responde ao prompt marcado pelo próprio app (`SUDO_PROMPT`), uma vez; o aviso de comando perigoso reconhece caminho absoluto e crase.
+- Conexão: senha guardada no pedido de login passa à frente da senha SSH do grupo.
 
 ## [0.0.1-beta] - 2026-12-03
 
@@ -57,7 +93,8 @@ Primeira versão pública. Pacotes: `.deb`, AppImage e `.tar.gz` para Linux x86_
 
 ### Limitações conhecidas
 
-Listadas em [README.md](README.md#limitações).
+Listadas no [README.md da 0.0.1-beta](https://github.com/lucaswotta/trinect/blob/v0.0.1-beta/README.md#limitações).
 
-[Não lançado]: https://github.com/lucaswotta/trinect/compare/v0.0.1-beta...HEAD
+[Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/lucaswotta/trinect/compare/v0.0.1-beta...v1.0.0
 [0.0.1-beta]: https://github.com/lucaswotta/trinect/releases/tag/v0.0.1-beta
