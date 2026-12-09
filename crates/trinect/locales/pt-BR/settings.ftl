@@ -129,7 +129,7 @@ settings-privacy-note = Sozinho, o app não acessa a rede: não procura atualiza
 settings-diagnostics-note = Cada execução grava o log em trinect.log, nesta pasta; as cinco anteriores ficam em trinect.1.log a trinect.5.log, e um travamento deixa ali a mensagem e o backtrace. O log detalhado, ou RUST_LOG=debug, mostra cada passo das conexões; RUST_LOG prevalece sobre a opção.
 settings-diagnostics-verbose = Log detalhado das conexões (vale a partir da próxima abertura)
 settings-diagnostics-open = Abrir pasta de logs
-settings-about-description = Cliente de acesso remoto que junta VNC, SSH e SFTP para o mesmo host numa janela.
+settings-about-description = Seu acesso remoto que junta VNC, SSH e SFTP numa mesma janela.
 settings-about-version = Versão
 settings-about-license = Licença
 settings-about-repository = Repositório
