@@ -108,14 +108,6 @@ Configurações > Atualizações procura versões novas no GitHub (ao abrir, uma
 
 Os dados do usuário ficam para uma reinstalação: a pasta de configuração, o cache e os segredos no cofre do sistema, sob o serviço `trinect` (ver [Onde ficam os dados](#onde-ficam-os-dados)). Para apagar tudo, remova as pastas e os segredos do serviço `trinect` no Seahorse, no KWalletManager ou no Gerenciador de Credenciais do Windows.
 
-### Problemas comuns
-
-- **Senhas não são guardadas no Linux**: a sessão não tem Secret Service. Instale e inicie o GNOME Keyring (`gnome-keyring`) ou o KWallet, ou crie o cofre local em Configurações > Conexão > Cofre local de senhas.
-- **AppImage não abre** ("FUSE"): a distribuição não tem `libfuse2`. Instale-a ou rode `./trinect-<versão>-x86_64.AppImage --appimage-extract-and-run`.
-- **Alt+Tab e Super não chegam à tela remota no GNOME Wayland**: aceite a permissão que o GNOME pede na primeira captura do teclado.
-- **SmartScreen bloqueia no Windows**: "Mais informações", depois "Executar assim mesmo"; o executável não é assinado.
-- **Janela preta ou sem aceleração**: o app desenha com Vulkan ou OpenGL; instale os drivers Mesa (`mesa-vulkan-drivers`, `libgl1-mesa-dri`).
-
 ### Compilar
 
 Requer Rust 1.95 ou mais novo e, no Linux, as bibliotecas de desenvolvimento de Wayland, X11 e OpenGL (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` no Debian).

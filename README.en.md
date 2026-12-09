@@ -81,14 +81,6 @@ Settings > Updates looks for new versions on GitHub (at opening, once a day, can
 
 The user's data stays for a reinstall: the settings folder, the cache and the secrets in the system vault under the `trinect` service (see [Where the data is](#where-the-data-is)). To erase everything, remove the folders and the secrets of the `trinect` service in Seahorse, KWalletManager or the Windows Credential Manager.
 
-### Common problems
-
-- **Passwords are not kept on Linux**: the session has no Secret Service. Install and start GNOME Keyring (`gnome-keyring`) or KWallet, or create the local vault in Settings > Connection > Local password vault.
-- **The AppImage does not open** ("FUSE"): the distribution lacks `libfuse2`. Install it or run `./trinect-<version>-x86_64.AppImage --appimage-extract-and-run`.
-- **Alt+Tab and Super do not reach the remote screen on GNOME Wayland**: accept the permission GNOME asks for at the first keyboard capture.
-- **SmartScreen blocks it on Windows**: "More info", then "Run anyway"; the executable is not signed.
-- **Black window or no acceleration**: the app draws with Vulkan or OpenGL; install the Mesa drivers (`mesa-vulkan-drivers`, `libgl1-mesa-dri`).
-
 ### Building
 
 Needs Rust 1.95 or newer and, on Linux, the Wayland, X11 and OpenGL development libraries (`libwayland-dev`, `libxkbcommon-dev`, `libgl-dev` on Debian).
