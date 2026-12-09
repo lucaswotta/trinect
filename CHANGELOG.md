@@ -12,6 +12,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 - Várias máquinas: "Baixar arquivo" traz o mesmo caminho de cada máquina, expandido pelo shell do servidor (o log do dia com `$(date +%F)`), para `<pasta>/<grupo>/<nome>/`, com o andamento por máquina, as falhas listadas e o SHA-256 de cada arquivo.
 - Sessões em janelas próprias, sem reconectar: segurar e arrastar a aba para fora da barra abre a janela onde ela foi solta (no Wayland, onde o compositor decidir); também pelo menu da aba e por `Ctrl+Shift+N`. Arrastar reordena as abas, junta janelas e devolve a aba à barra principal na posição solta, com marcador de inserção; `Esc` cancela. Duplo clique na aba de uma janela separada a devolve. Cada conexão lembra a posição e o tamanho da janela, e volta à tela principal se o monitor saiu. Fechar uma janela separada pergunta se as sessões voltam ou desconectam, e fechar a principal com janelas abertas pede confirmação.
 - Mural numa janela própria, pelo menu da aba do mural ou arrastando-a para fora.
+- Catálogo de equipe lido de uma lista CSV ou JSON num endereço HTTPS ou da saída de um comando ou script, além da planilha CSV; atualizar uma dessas fontes mostra antes o que entra, muda e sai do catálogo.
 - SFTP: "Abrir esta pasta ao conectar", no menu de uma pasta, guarda na conexão ou no grupo a pasta onde a árvore abre e a ordem em que está; as sessões com pasta guardada não seguem o terminal ao abrir.
 
 ### Corrigido

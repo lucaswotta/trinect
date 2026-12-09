@@ -1048,6 +1048,8 @@ impl CatalogView {
             crate::team::Kind::Git => t!("team-kind-git"),
             crate::team::Kind::Folder => t!("team-kind-folder"),
             crate::team::Kind::Csv => t!("team-kind-csv"),
+            crate::team::Kind::Url => t!("team-kind-url"),
+            crate::team::Kind::Command => t!("team-kind-command"),
         };
         let head = ui.horizontal(|ui| {
             ui.set_height(style::ROW_HEIGHT);

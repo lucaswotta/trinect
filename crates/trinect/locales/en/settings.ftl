@@ -240,6 +240,29 @@ team-kind-folder = Shared folder
 team-kind-git-long = Git repository
 team-kind-csv = CSV spreadsheet
 team-kind-csv-long = Inventory CSV spreadsheet (read-only)
+team-kind-url = Web address
+team-kind-url-long = CSV or JSON list at an HTTPS address (read-only)
+team-kind-command = Command
+team-kind-command-long = CSV or JSON list printed by a command or script (read-only)
+team-json-no-list = the JSON holds no list of machines (a list, or "connections", "hosts" or "machines")
+team-command-timeout = the command ran past { $seconds } s and was stopped
+team-command-failed = the command ended with code { $code }: { $error }
+team-command-not-utf8 = the command's output is not UTF-8 text
+team-preview-title = Update { $team }?
+team-preview-added = { $count ->
+    [one] 1 new connection
+   *[other] { $count } new connections
+}
+team-preview-changed = { $count ->
+    [one] 1 changed connection
+   *[other] { $count } changed connections
+}
+team-preview-removed = { $count ->
+    [one] 1 connection leaves the catalog
+   *[other] { $count } connections leave the catalog
+}
+team-preview-apply = Apply
+team-preview-skipped = Team update not applied; the catalog stayed as it was.
 team-csv-no-host = no column of the sheet looks like the address (host, IP)
 team-kind-folder-long = TOML file in a shared folder
 team-mode-ro = Read-only

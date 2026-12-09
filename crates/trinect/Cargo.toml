@@ -38,6 +38,9 @@ sys-locale = "0.3"
 # to a file and carry a chrono timestamp.
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json", "gzip"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 # Paused time in the port_check tests.

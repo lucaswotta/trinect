@@ -34,6 +34,19 @@ pub enum Kind {
     /// A CSV kept by an inventory or a spreadsheet, read as the import
     /// reads it. Always read-only: the app never writes the sheet.
     Csv,
+    /// A CSV or JSON list served at an HTTPS address, read-only as a sheet.
+    Url,
+    /// The CSV or JSON printed by a command or script of this machine,
+    /// read-only as a sheet.
+    Command,
+}
+
+impl Kind {
+    /// A list kept elsewhere (an inventory, a spreadsheet, a script): read
+    /// only, with a preview of the changes before they apply.
+    pub fn is_sheet(self) -> bool {
+        matches!(self, Self::Csv | Self::Url | Self::Command)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +92,7 @@ impl Source {
     /// Nothing of it changes here but the favorites: a read-only team, or
     /// one whose `local.toml` did not load.
     pub fn read_only(&self) -> bool {
-        self.mode == Mode::Ro || self.kind == Kind::Csv || self.unloaded
+        self.mode == Mode::Ro || self.kind.is_sheet() || self.unloaded
     }
 
     /// `@id`, the root of its groups in the app catalog.
@@ -341,6 +354,42 @@ fn sync_with(
     Err(format!("{}: {}", source.source, t!("team-file-busy")))
 }
 
+/// What a sync of a list kept elsewhere would change here, by connection
+/// name, for the preview before it applies. Favorites and last use are of
+/// each person and never count.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
+pub fn changes(before: &Catalog, after: &Catalog) -> Changes {
+    let label = |connection: &Connection| {
+        if connection.name.is_empty() { connection.host.clone() } else { connection.name.clone() }
+    };
+    let mut found = Changes::default();
+    for connection in &after.connections {
+        match before.get(&connection.id) {
+            None => found.added.push(label(connection)),
+            Some(old) if shared(old) != shared(connection) => found.changed.push(label(connection)),
+            Some(_) => {}
+        }
+    }
+    for connection in &before.connections {
+        if after.get(&connection.id).is_none() {
+            found.removed.push(label(connection));
+        }
+    }
+    found
+}
+
 /// After a conflict, the team version becomes the base for these ids, so
 /// the next merge keeps whatever the user chose for each.
 pub fn settle(team_dir: &Path, conflicts: &[Conflict]) -> Result<(), String> {
@@ -392,9 +441,128 @@ fn fetch(source: &Source, team_dir: &Path, base: &Catalog) -> Result<(Catalog, O
             let table = crate::import::read_csv(&file)?;
             (sheet_catalog(&table).map_err(|error| format!("{}: {error}", file.display()))?, None)
         }
+        Kind::Url => {
+            let text = crate::http::get_text(&source.source)?;
+            (sheet_text(&text).map_err(|error| format!("{}: {error}", source.source))?, None)
+        }
+        Kind::Command => {
+            let text = run_command(&source.source)?;
+            (sheet_text(&text).map_err(|error| format!("{}: {error}", source.source))?, None)
+        }
     };
     remote.teams.clear();
     Ok((remote, seen))
+}
+
+/// A list as text: JSON when it starts as JSON, CSV otherwise.
+fn sheet_text(text: &str) -> Result<Catalog, String> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        sheet_catalog(&json_table(trimmed)?)
+    } else {
+        sheet_catalog(&crate::import::parse_csv(text))
+    }
+}
+
+/// A JSON list of machines as a sheet: an array of objects, or an object
+/// whose `connections`, `hosts` or `machines` holds one. Each key is a
+/// column, guessed as a CSV head is; numbers and booleans become text.
+fn json_table(text: &str) -> Result<crate::import::CsvTable, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let list = match &value {
+        serde_json::Value::Array(list) => list,
+        serde_json::Value::Object(object) => ["connections", "hosts", "machines"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_array))
+            .ok_or_else(|| t!("team-json-no-list"))?,
+        _ => return Err(t!("team-json-no-list")),
+    };
+    let mut head: Vec<String> = Vec::new();
+    for row in list.iter().filter_map(serde_json::Value::as_object) {
+        for key in row.keys() {
+            if !head.contains(key) {
+                head.push(key.clone());
+            }
+        }
+    }
+    let cell = |value: Option<&serde_json::Value>| match value {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Null) | None => String::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(other) => other.to_string(),
+    };
+    let rows = list
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .map(|row| head.iter().map(|key| cell(row.get(key))).collect())
+        .collect();
+    Ok(crate::import::CsvTable { separator: ',', head, rows })
+}
+
+/// How long a list command may run before it is stopped.
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs the command line through the system shell and returns what it
+/// printed; a command that fails or runs past `COMMAND_TIMEOUT` is an
+/// error with what it wrote to stderr.
+fn run_command(line: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("cmd");
+        command.args(["/C", line]);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        command.args(["-c", line]);
+        command
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{line}: {error}"))?;
+    // Read while it runs: a full pipe would stop the command.
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let out = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        stdout.read_to_end(&mut text).map(|_| text)
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| format!("{line}: {error}"))? {
+            break status;
+        }
+        if started.elapsed() > COMMAND_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{line}: {}",
+                t!("team-command-timeout", seconds = COMMAND_TIMEOUT.as_secs())
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let output =
+        out.join().map_err(|_| format!("{line}: stdout"))?.map_err(|error| format!("{line}: {error}"))?;
+    let errors = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().to_owned();
+    if !status.success() {
+        let code = status.code().map_or_else(|| "?".into(), |code| code.to_string());
+        return Err(format!("{line}: {}", t!("team-command-failed", code = code, error = errors.as_str())));
+    }
+    String::from_utf8(output).map_err(|_| format!("{line}: {}", t!("team-command-not-utf8")))
 }
 
 /// The connections of a sheet, its columns guessed from the head row as
@@ -460,7 +628,7 @@ fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog, seen: Option<&s
             git(Some(&repo), &["push", "--quiet"]).map(|_| true)
         }
         // `sync` never publishes a read-only team.
-        Kind::Csv => Ok(false),
+        Kind::Csv | Kind::Url | Kind::Command => Ok(false),
     }
 }
 
@@ -835,6 +1003,96 @@ mod tests {
         let error = sync_here(&source, &team_dir, &local).unwrap_err();
         assert!(error.contains(&t!("team-csv-no-host")), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_json_list_reads_as_a_sheet_of_its_keys() {
+        let text = r#"{"machines": [
+            {"name": "PDV 1", "host": "192.0.2.10", "group": "Loja 1", "port": 2222, "tags": ["pdv", "loja"]},
+            {"host": "192.0.2.11", "group": "Loja 1", "obs": null}
+        ]}"#;
+        let table = json_table(text).unwrap();
+        // The keys of each object in name order, then the new ones of the
+        // next objects.
+        assert_eq!(table.head, ["group", "host", "name", "port", "tags", "obs"]);
+        assert_eq!(table.rows[0][3], "2222");
+        assert_eq!(table.rows[0][4], "pdv loja");
+        assert_eq!(table.rows[1][2], "", "a missing key is an empty cell");
+        let sheet = sheet_text(text).unwrap();
+        assert_eq!(sheet.connections.len(), 2);
+        assert_eq!(sheet.connections[0].folder, "Loja 1");
+        // A bare list too, and CSV when the text is not JSON.
+        assert_eq!(sheet_text(r#"[{"ip": "192.0.2.5"}]"#).unwrap().connections[0].host, "192.0.2.5");
+        assert_eq!(sheet_text("host;nome\n192.0.2.6;x\n").unwrap().connections[0].host, "192.0.2.6");
+        assert_eq!(json_table(r#"{"other": 1}"#).unwrap_err(), t!("team-json-no-list"));
+        assert!(json_table("[1, 2").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_team_reads_what_the_command_prints() {
+        let dir = temp("command");
+        let team_dir = dir.join("state");
+        let list = dir.join("list.json");
+        std::fs::write(&list, r#"[{"name": "web", "host": "192.0.2.20"}]"#).unwrap();
+        let source = Source {
+            kind: Kind::Command,
+            source: format!("cat '{}'", list.display()),
+            ..folder_team(&dir.join("unused.toml"))
+        };
+        assert!(source.read_only());
+        let synced = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
+        assert_eq!(synced.merge.merged.connections[0].host, "192.0.2.20");
+        assert!(!synced.published);
+
+        let failing = Source { source: "echo nada >&2; exit 3".into(), ..source.clone() };
+        let error = sync_here(&failing, &team_dir, &Catalog::default()).unwrap_err();
+        assert!(error.contains('3') && error.contains("nada"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_url_team_reads_the_list_served_there() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = "Nome,Host\nweb,192.0.2.30\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let dir = temp("url");
+        let source = Source {
+            kind: Kind::Url,
+            source: format!("http://{address}/maquinas.csv"),
+            ..folder_team(&dir.join("unused.toml"))
+        };
+        let synced = sync_here(&source, &dir.join("state"), &Catalog::default()).unwrap();
+        server.join().unwrap();
+        assert_eq!(synced.merge.merged.connections[0].host, "192.0.2.30");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_preview_names_what_enters_changes_and_leaves() {
+        let before = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22), conn("c", "Rede", 22)]);
+        let mut after = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 2222), conn("d", "Rede", 22)]);
+        // A favorite is of each person: no change.
+        after.connections[0].favorite = true;
+        let found = changes(&before, &after);
+        let names = |ids: &[&str]| -> Vec<String> {
+            ids.iter().map(|id| before.get(id).or(after.get(id)).unwrap().name.clone()).collect()
+        };
+        assert_eq!(found.added, names(&["d"]));
+        assert_eq!(found.changed, names(&["b"]));
+        assert_eq!(found.removed, names(&["c"]));
+        assert!(changes(&before, &before).is_empty());
     }
 
     fn sh(dir: &Path, args: &[&str]) {
