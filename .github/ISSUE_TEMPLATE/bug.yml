@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: Versão e sistema
-      description: Em Configurações > Sobre, botão "Copiar versão e sistema".
+      description: Em Configurações > Sobre, a versão e o sistema.
       placeholder: trinect 1.0.0 (linux x86_64)
     validations:
       required: true
