@@ -19,6 +19,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Corrigido
 
+- VNC: um clique rápido, com o botão apertado e solto no mesmo quadro (um toque de touchpad, ou a interface desenhando devagar), não chegava ao servidor. Cada botão vai agora na ordem dos eventos.
 - SFTP: tirar da lista uma transferência que falhou ou foi cancelada apaga o `.part` que ela deixou, local ou no servidor; fechar a sessão avisa dos que ficam.
 - SFTP: fechar a sessão avisa dos arquivos abertos no editor local e copia para a pasta de downloads o que foi salvo e não enviado.
 - SFTP: ampliar a coluna mantém a rolagem da árvore.

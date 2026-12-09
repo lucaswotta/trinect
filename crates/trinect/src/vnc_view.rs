@@ -74,6 +74,9 @@ pub struct VncView {
     /// The clipboard is exchanged with the server in both directions.
     pub clipboard_sync: bool,
     last_pointer: Option<(u16, u16, u8)>,
+    /// The buttons pressed on the screen and not yet released, as the RFB
+    /// mask (1 left, 2 middle, 4 right).
+    buttons: u8,
     last_modifiers: Modifiers,
     /// Keysyms pressed and not yet released, released when focus leaves.
     held_keys: BTreeSet<u32>,
@@ -111,6 +114,7 @@ impl VncView {
             view_only: false,
             clipboard_sync: true,
             last_pointer: None,
+            buttons: 0,
             last_modifiers: Modifiers::NONE,
             held_keys: BTreeSet::new(),
             remote_cursor_changed: false,
@@ -275,24 +279,37 @@ impl VncView {
             ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
         }
 
-        let (events, modifiers, pointer_pos, buttons) = ui.input(|input| {
-            let mut buttons = 0u8;
-            for (bit, button) in [PointerButton::Primary, PointerButton::Middle, PointerButton::Secondary]
-                .into_iter()
-                .enumerate()
-            {
-                if input.pointer.button_down(button) {
-                    buttons |= 1 << bit;
-                }
-            }
-            (input.events.clone(), input.modifiers, input.pointer.latest_pos(), buttons)
-        });
+        let (events, modifiers, pointer_pos) =
+            ui.input(|input| (input.events.clone(), input.modifiers, input.pointer.latest_pos()));
 
-        if response.hovered() || response.dragged() {
+        if response.hovered() || response.dragged() || self.buttons != 0 {
             if let Some(pos) = pointer_pos.filter(|pos| rect.contains(*pos)) {
                 self.draw_cursor(ui, pos, rect.width() / area.width());
             }
+            // Buttons follow the event order: a quick click or a touchpad
+            // tap presses and releases within one frame, which the frame's
+            // final state misses.
+            for event in &events {
+                let egui::Event::PointerButton { pos, button, pressed, .. } = event else { continue };
+                let Some(bit) = button_bit(*button) else { continue };
+                let at = to_remote(*pos, rect, area);
+                if *pressed && at.is_some() {
+                    self.buttons |= bit;
+                } else if !*pressed && self.buttons & bit != 0 {
+                    self.buttons &= !bit;
+                } else {
+                    continue;
+                }
+                // A release past the edge lands on the nearest remote pixel.
+                let (x, y) = at.unwrap_or_else(|| {
+                    to_remote(pos.clamp(rect.min, rect.max - Vec2::splat(0.5)), rect, area)
+                        .unwrap_or_default()
+                });
+                session.send(Input::Pointer { x, y, buttons: self.buttons });
+                self.last_pointer = Some((x, y, self.buttons));
+            }
             if let Some(pos) = pointer_pos.and_then(|pos| to_remote(pos, rect, area)) {
+                let buttons = self.buttons;
                 let state = (pos.0, pos.1, buttons);
                 if self.last_pointer != Some(state) {
                     session.send(Input::Pointer { x: pos.0, y: pos.1, buttons });
@@ -528,6 +545,16 @@ fn visible_area(screens: &[Screen], monitor: Option<u32>, desktop: Vec2) -> Rect
     if area.width() >= 1.0 && area.height() >= 1.0 { area } else { whole }
 }
 
+/// The RFB mask bit of a mouse button: 1 left, 2 middle, 4 right.
+fn button_bit(button: PointerButton) -> Option<u8> {
+    match button {
+        PointerButton::Primary => Some(1),
+        PointerButton::Middle => Some(2),
+        PointerButton::Secondary => Some(4),
+        _ => None,
+    }
+}
+
 /// Where `pos`, inside `rect` on this screen, falls on the remote desktop
 /// when `rect` shows `area` of it.
 fn to_remote(pos: Pos2, rect: Rect, area: Rect) -> Option<(u16, u16)> {
@@ -556,7 +583,7 @@ mod tests {
     enum Sent {
         Key(u32, bool),
         CutText(String),
-        Pointer,
+        Pointer(u8),
     }
 
     struct Frame {
@@ -583,7 +610,7 @@ mod tests {
     /// Focuses the view with a click, plays `frames` and returns the key and
     /// clipboard messages the client sent.
     fn play_from_focus(frames: Vec<Frame>) -> Vec<Sent> {
-        play_view(false, frames).into_iter().filter(|sent| *sent != Sent::Pointer).collect()
+        play_view(false, frames).into_iter().filter(|sent| !matches!(sent, Sent::Pointer(_))).collect()
     }
 
     /// Clicks the view, plays `frames` and returns every input message the
@@ -665,7 +692,7 @@ mod tests {
                     8
                 }
                 5 => {
-                    sent.push(Sent::Pointer);
+                    sent.push(Sent::Pointer(bytes[at + 1]));
                     6
                 }
                 6 => {
@@ -702,7 +729,35 @@ mod tests {
             false,
             vec![frame(Modifiers::NONE, vec![Event::PointerMoved(Pos2::new(420.0, 310.0))])],
         );
-        assert!(sent.contains(&Sent::Pointer));
+        assert!(sent.iter().any(|sent| matches!(sent, Sent::Pointer(_))));
+    }
+
+    #[test]
+    fn a_click_within_one_frame_reaches_the_server() {
+        let at = Pos2::new(420.0, 310.0);
+        let button =
+            |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        let sent = play_view(
+            false,
+            vec![
+                frame(Modifiers::NONE, vec![Event::PointerMoved(at)]),
+                frame(
+                    Modifiers::NONE,
+                    vec![button(PointerButton::Primary, true), button(PointerButton::Primary, false)],
+                ),
+                frame(
+                    Modifiers::NONE,
+                    vec![button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)],
+                ),
+            ],
+        );
+        let masks: Vec<u8> = sent
+            .iter()
+            .filter_map(|sent| if let Sent::Pointer(mask) = sent { Some(*mask) } else { None })
+            .collect();
+        // After the focusing click of `play_view`: left down and up, then
+        // right down and up, each in its own message.
+        assert!(masks.ends_with(&[1, 0, 4, 0]), "{masks:?}");
     }
 
     #[test]
