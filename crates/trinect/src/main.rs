@@ -16,6 +16,7 @@ mod fonts;
 mod form;
 mod grab;
 mod host_key;
+mod http;
 mod i18n;
 mod icons;
 mod import;
@@ -316,6 +317,15 @@ enum Message {
     TeamSynced(String, Box<Catalog>, Result<Box<team::Synced>, String>),
 }
 
+/// A sync of a list kept elsewhere, waiting for the user to look at what
+/// it changes before it applies.
+struct TeamPreview {
+    team: String,
+    before: Catalog,
+    synced: Box<team::Synced>,
+    changes: team::Changes,
+}
+
 /// Conflicts of a team sync, answered one at a time.
 struct TeamConflicts {
     team: String,
@@ -561,6 +571,7 @@ struct Trinect {
     /// `unloaded` and is not written.
     team_files: HashMap<String, catalog::Store<Catalog>>,
     team_conflicts: Option<TeamConflicts>,
+    team_preview: Option<TeamPreview>,
     file_dialog: Option<FileDialog>,
     import: Option<import_view::ImportWizard>,
     bulk: Option<import_view::BulkForm>,
@@ -706,6 +717,7 @@ impl Trinect {
             team_syncing: None,
             team_files,
             team_conflicts: None,
+            team_preview: None,
             file_dialog: None,
             import: None,
             bulk: None,
@@ -2123,6 +2135,92 @@ impl Trinect {
                 return;
             }
         };
+        if self.catalog.teams[index].kind.is_sheet() {
+            let changes = team::changes(&team::part(&self.catalog, &id), &synced.merge.merged);
+            if !changes.is_empty() {
+                self.team_preview = Some(TeamPreview { team: id, before, synced: Box::new(synced), changes });
+                return;
+            }
+        }
+        self.apply_team_sync(ctx, id, before, synced);
+    }
+
+    /// The preview of a sync from a list kept elsewhere: what enters,
+    /// changes and leaves, applied only on "Apply".
+    fn team_preview_ui(&mut self, ctx: &egui::Context) {
+        let Some(preview) = &self.team_preview else { return };
+        let Some(source) = self.catalog.teams.iter().find(|source| source.id == preview.team) else {
+            self.team_preview = None;
+            return;
+        };
+        let theme = theme::current(ctx);
+        let title = t!("team-preview-title", team = source.name.as_str());
+        let changes = &preview.changes;
+        let mut answer = None;
+        let modal = components::dialog(ctx, egui::Id::unique("team-preview"), style::DIALOG_M, |ui| {
+            if components::dialog_header(ui, Icon::Refresh, &title, None, true) {
+                answer = Some(false);
+            }
+            components::dialog_body(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    let sections = [
+                        (t!("team-preview-added", count = changes.added.len()), &changes.added, theme.ok),
+                        (
+                            t!("team-preview-changed", count = changes.changed.len()),
+                            &changes.changed,
+                            theme.warn,
+                        ),
+                        (
+                            t!("team-preview-removed", count = changes.removed.len()),
+                            &changes.removed,
+                            theme.danger,
+                        ),
+                    ];
+                    for (head, names, color) in sections {
+                        if names.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(head).strong().color(color.color32()));
+                        for name in names {
+                            ui.label(format!("• {name}"));
+                        }
+                        ui.add_space(style::SPACE_2);
+                    }
+                });
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    if ui.add(components::button(t!("app-cancel"))).clicked() {
+                        answer = Some(false);
+                    }
+                    let apply = ui.add(components::primary(t!("team-preview-apply")));
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        apply.request_focus();
+                    }
+                    if apply.clicked() {
+                        answer = Some(true);
+                    }
+                },
+            );
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(apply) = answer else { return };
+        let preview = self.team_preview.take().expect("shown");
+        if apply {
+            self.apply_team_sync(ctx, preview.team, preview.before, *preview.synced);
+        } else {
+            self.notices.push(NoticeKind::Info, t!("team-preview-skipped"), None, Instant::now());
+        }
+    }
+
+    fn apply_team_sync(&mut self, ctx: &egui::Context, id: String, before: Catalog, synced: team::Synced) {
+        let now = Instant::now();
+        let Some(index) = self.catalog.teams.iter().position(|source| source.id == id) else { return };
+        let name = self.catalog.teams[index].name.clone();
         // An edit made here while the sync ran joins its result; the sync
         // itself wrote neither `local.toml` nor `base.toml`.
         let current = team::part(&self.catalog, &id);
@@ -2351,6 +2449,7 @@ impl Trinect {
         self.multi_ui(ctx);
         self.confirm_command_ui(ctx);
         self.team_conflict_ui(ctx);
+        self.team_preview_ui(ctx);
         if let Some(settings) = &mut self.settings {
             settings.team_syncing = self.team_syncing.clone();
             let commands = self.catalog.commands.clone();
@@ -3012,6 +3111,7 @@ impl Trinect {
             || self.login_prompt.is_some()
             || self.wall_ask.is_some()
             || self.team_conflicts.is_some()
+            || self.team_preview.is_some()
     }
 
     /// Gives the focus back to the widget that had it when the first dialog

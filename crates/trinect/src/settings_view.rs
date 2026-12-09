@@ -728,6 +728,8 @@ impl SettingsView {
                                         Kind::Git => t!("team-kind-git"),
                                         Kind::Folder => t!("team-kind-folder"),
                                         Kind::Csv => t!("team-kind-csv"),
+                                        Kind::Url => t!("team-kind-url"),
+                                        Kind::Command => t!("team-kind-command"),
                                     };
                                     let mode = if source.mode == Mode::Ro {
                                         t!("team-mode-ro")
@@ -858,12 +860,14 @@ impl SettingsView {
                         Kind::Folder => t!("team-kind-folder-long"),
                         Kind::Git => t!("team-kind-git-long"),
                         Kind::Csv => t!("team-kind-csv-long"),
+                        Kind::Url => t!("team-kind-url-long"),
+                        Kind::Command => t!("team-kind-command-long"),
                     };
                     egui::ComboBox::from_id_salt("team-kind")
                         .width(TEAM_FIELD)
                         .selected_text(kind_label(form.kind))
                         .show_ui(ui, |ui| {
-                            for kind in [Kind::Folder, Kind::Git, Kind::Csv] {
+                            for kind in [Kind::Folder, Kind::Git, Kind::Csv, Kind::Url, Kind::Command] {
                                 ui.selectable_value(&mut form.kind, kind, kind_label(kind));
                             }
                         });
@@ -873,6 +877,8 @@ impl SettingsView {
                         Kind::Git => "https://git.example.org/equipe/catalogo.git",
                         Kind::Folder => "/mnt/rede/equipe/catalogo.toml",
                         Kind::Csv => "/mnt/rede/inventario/maquinas.csv",
+                        Kind::Url => "https://inventario.example.org/maquinas.json",
+                        Kind::Command => "~/bin/listar-maquinas.sh",
                     };
                     let source_missing = form.tried && form.source.trim().is_empty();
                     let path = egui::TextEdit::singleline(&mut form.source)
@@ -888,9 +894,9 @@ impl SettingsView {
                     }
                     components::form_label(ui, &t!("team-permission"));
                     // The sheet belongs to whoever keeps the inventory.
-                    let editable = form.editable && form.kind != Kind::Csv;
+                    let editable = form.editable && !form.kind.is_sheet();
                     let mode = if editable { t!("team-mode-rw") } else { t!("team-mode-ro") };
-                    ui.add_enabled_ui(form.kind != Kind::Csv, |ui| {
+                    ui.add_enabled_ui(!form.kind.is_sheet(), |ui| {
                         egui::ComboBox::from_id_salt("team-mode")
                             .width(TEAM_FIELD)
                             .selected_text(mode)
@@ -916,7 +922,7 @@ impl SettingsView {
                                     name: form.name.trim().to_string(),
                                     kind: form.kind,
                                     source: form.source.trim().to_string(),
-                                    mode: if form.editable && form.kind != Kind::Csv {
+                                    mode: if form.editable && !form.kind.is_sheet() {
                                         Mode::Rw
                                     } else {
                                         Mode::Ro

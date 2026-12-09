@@ -241,6 +241,29 @@ team-kind-git-long = Repositório git
 team-kind-folder-long = Arquivo TOML numa pasta compartilhada
 team-kind-csv = Planilha CSV
 team-kind-csv-long = Planilha CSV de inventário (somente leitura)
+team-kind-url = Endereço web
+team-kind-url-long = Lista CSV ou JSON num endereço HTTPS (somente leitura)
+team-kind-command = Comando
+team-kind-command-long = Lista CSV ou JSON impressa por um comando ou script (somente leitura)
+team-json-no-list = o JSON não traz uma lista de máquinas (uma lista, ou "connections", "hosts" ou "machines")
+team-command-timeout = o comando passou de { $seconds } s e foi interrompido
+team-command-failed = o comando terminou com o código { $code }: { $error }
+team-command-not-utf8 = a saída do comando não é texto UTF-8
+team-preview-title = Atualizar { $team }?
+team-preview-added = { $count ->
+    [one] 1 conexão nova
+   *[other] { $count } conexões novas
+}
+team-preview-changed = { $count ->
+    [one] 1 conexão alterada
+   *[other] { $count } conexões alteradas
+}
+team-preview-removed = { $count ->
+    [one] 1 conexão sai do catálogo
+   *[other] { $count } conexões saem do catálogo
+}
+team-preview-apply = Aplicar
+team-preview-skipped = Atualização da equipe não aplicada; o catálogo ficou como estava.
 team-csv-no-host = nenhuma coluna da planilha parece ser o endereço (host, IP)
 team-mode-ro = Somente leitura
 team-mode-rw = Pode editar
