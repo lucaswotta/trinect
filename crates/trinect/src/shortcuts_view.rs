@@ -76,7 +76,13 @@ pub fn show(ctx: &egui::Context, keys: &Shortcuts, release_key: &str) -> Option<
         let mut about = false;
         components::dialog_footer(
             ui,
-            |ui| about = ui.add(btn(t!("sheet-about")).icon(Icon::Info)).clicked(),
+            |ui| {
+                about = ui.add(btn(t!("sheet-about")).icon(Icon::Info)).clicked();
+                // The guide in the interface's language, on GitHub.
+                if ui.add(btn(t!("sheet-guide")).icon(Icon::External)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(t!("sheet-guide-url")));
+                }
+            },
             |ui| {
                 if ui.add(btn(t!("sheet-change")).icon(Icon::Keyboard)).clicked() {
                     request = Some(Request::Keyboard);
