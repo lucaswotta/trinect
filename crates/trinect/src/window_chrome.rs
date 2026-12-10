@@ -30,7 +30,7 @@ pub fn title_bar<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R)
     let rest = bar.with_max_x(bar.right() - BUTTON_WIDTH * BUTTONS);
     // Registered before `content`, so its widgets lie above and keep their
     // clicks and drags.
-    let empty = ui.interact(rest, ui.id().with("window-move"), Sense::click_and_drag());
+    let empty = ui.interact(rest, ui.scope_id().with("window-move"), Sense::click_and_drag());
     if empty.double_clicked() {
         toggle_maximized(ui.ctx());
     } else if empty.drag_started_by(egui::PointerButton::Primary) {
@@ -68,7 +68,7 @@ fn buttons(ui: &mut egui::Ui, bar: Rect) {
     for (index, (icon, hint, command)) in buttons.into_iter().enumerate() {
         let left = bar.right() - BUTTON_WIDTH * (BUTTONS - index as f32);
         let cell = Rect::from_min_size(Pos2::new(left, bar.top()), Vec2::new(BUTTON_WIDTH, bar.height()));
-        let response = ui.interact(cell, ui.id().with(("window-button", index)), Sense::click());
+        let response = ui.interact(cell, ui.scope_id().with(("window-button", index)), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &hint));
         let (fill, color) = match (response.hovered(), index == last) {
             (true, true) => (theme.danger.color32(), Color32::WHITE),
@@ -100,7 +100,7 @@ pub fn resize_edges(ctx: &egui::Context) {
         .show(ctx, |ui| {
             for (index, (rect, direction)) in bands(window).into_iter().enumerate() {
                 let response = ui
-                    .interact(rect, ui.id().with(("window-edge", index)), Sense::drag())
+                    .interact(rect, ui.scope_id().with(("window-edge", index)), Sense::drag())
                     .on_hover_cursor(cursor(direction));
                 if response.hovered() && ui.input(|input| input.pointer.primary_pressed()) {
                     ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
