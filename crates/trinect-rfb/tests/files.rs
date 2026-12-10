@@ -604,6 +604,43 @@ async fn ultravnc_cancel_before_the_answer_frees_the_queue() {
     started.task.abort();
 }
 
+/// A file made under the download's name after the app chose it is kept;
+/// the download takes the next number.
+#[tokio::test]
+async fn ultravnc_download_keeps_a_file_made_meanwhile() {
+    let dir = temp_dir("ultra-keep");
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                ultra_ready(&mut fake).await;
+                fake.ultra().await;
+                let mut header = ultra(4, 0, 3, b"C:\\x.bin,12/10/2026 14:07");
+                header.extend_from_slice(&0u32.to_be_bytes());
+                fake.send(&header).await;
+                fake.ultra().await;
+                fake.send(&ultra(5, 0, 0, b"new")).await;
+                fake.send(&ultra(6, 0, 0, &[])).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    let target = dir.join("x.bin");
+    std::fs::write(&target, b"old").unwrap();
+    let id = started.session.download_file(path(&["C:", "x.bin"]), target.clone());
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    let FileEvent::Started { name, .. } = started.next().await else { panic!("no start") };
+    assert_eq!(name, "x (2).bin");
+    assert!(matches!(started.settled().await, FileEvent::Finished { id: done } if done == id));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert_eq!(std::fs::read(dir.join("x (2).bin")).unwrap(), b"new");
+    started.task.abort();
+}
+
 /// An abort in answer to an offer fails the upload and lets the next
 /// transfer run.
 #[tokio::test]

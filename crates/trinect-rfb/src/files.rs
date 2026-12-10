@@ -12,7 +12,7 @@
 //! between the packets of a transfer.
 
 use std::collections::{HashSet, VecDeque};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -142,8 +142,9 @@ pub(crate) enum Command {
         local: PathBuf,
         dir: Vec<String>,
     },
-    /// `local` is the final path; the data goes to `local` plus ".part"
-    /// until the last byte.
+    /// `local` is the final path, or "name (2)" and up when a file takes
+    /// it before the download starts or ends; the data goes to that path
+    /// plus ".part" until the last byte.
     Download {
         id: TransferId,
         remote: Vec<String>,
@@ -605,6 +606,54 @@ fn part_path(local: &Path) -> PathBuf {
     PathBuf::from(part)
 }
 
+/// `local` for 1, "name (2).ext" and up after it, as the app numbers a
+/// download.
+fn numbered(local: &Path, number: u32) -> PathBuf {
+    if number < 2 {
+        return local.to_path_buf();
+    }
+    let name = file_name(local);
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name.as_str(), String::new()),
+    };
+    local.with_file_name(format!("{stem} ({number}){extension}"))
+}
+
+/// Opens the partial file of a download to `local`, or to the first free
+/// "name (n)" when a file or a partial file took the name after the app
+/// chose it; returns that `n`, 1 for `local` itself.
+fn create_part(local: &Path) -> std::io::Result<(u32, File)> {
+    for number in 1.. {
+        let candidate = numbered(local, number);
+        if candidate.exists() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(part_path(&candidate)) {
+            Ok(file) => return Ok((number, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Gives a finished download, partial under the name numbered `number`,
+/// that name, or the next free one when a file took it during the
+/// transfer. The standard library has no rename that refuses to
+/// replace, so only a file made between the check and the rename would
+/// be replaced.
+fn save_part(local: &Path, number: u32) -> std::io::Result<()> {
+    let part = part_path(&numbered(local, number));
+    for number in number.. {
+        let candidate = numbered(local, number);
+        if !candidate.exists() {
+            return std::fs::rename(&part, &candidate);
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 fn file_name(local: &Path) -> String {
     local.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -969,8 +1018,10 @@ enum UltraActive {
         answer: u8,
         until: Instant,
     },
+    /// Into the partial file of `local` numbered `number`.
     Receiving {
         local: PathBuf,
+        number: u32,
         file: File,
         progress: Progress,
     },
@@ -1290,9 +1341,8 @@ impl Ultra {
             files.release();
             return Ok(());
         }
-        let part = part_path(&local);
-        let file = match File::create(&part) {
-            Ok(file) => file,
+        let (number, file) = match create_part(&local) {
+            Ok(created) => created,
             Err(error) => {
                 out.send(refuse).await.map_err(closed)?;
                 files.release();
@@ -1300,11 +1350,13 @@ impl Ultra {
                 return Ok(());
             }
         };
-        files.running = Some((id, Some(part)));
+        let free = numbered(&local, number);
+        files.running = Some((id, Some(part_path(&free))));
         let total = (u64::from(message.size_high) << 32) | u64::from(message.size);
-        emit(FileEvent::Started { id, name: file_name(&local), total });
+        emit(FileEvent::Started { id, name: file_name(&free), total });
         out.send(ultra_message(U_FILE_HEADER, 0, 0, &[])).await.map_err(closed)?;
-        self.active = Some(UltraActive::Receiving { local, file, progress: Progress::new(id, total) });
+        let progress = Progress::new(id, total);
+        self.active = Some(UltraActive::Receiving { local, number, file, progress });
         Ok(())
     }
 
@@ -1343,14 +1395,14 @@ impl Ultra {
     /// The server ended a download (`completed`) or aborted it.
     fn end(&mut self, files: &mut Files, emit: &Emit<'_>, completed: bool) {
         match self.active.take() {
-            Some(UltraActive::Receiving { local, file, progress }) => {
+            Some(UltraActive::Receiving { local, number, file, progress }) => {
                 let id = progress.id;
                 // Closed before the rename or the delete.
                 drop(file);
                 if !completed {
                     files.drop_part();
                     emit(FileEvent::Failed { id, error: FileError::Rejected });
-                } else if let Err(error) = std::fs::rename(part_path(&local), &local) {
+                } else if let Err(error) = save_part(&local, number) {
                     files.drop_part();
                     emit(FileEvent::Failed { id, error: error.into() });
                 } else {
@@ -1427,9 +1479,19 @@ enum Expect {
 }
 
 enum TightActive {
-    Listing { local: PathBuf, dir: Vec<String> },
+    Listing {
+        local: PathBuf,
+        dir: Vec<String>,
+    },
     Sending(TightUpload),
-    Downloading { local: PathBuf, file: Option<File>, progress: Progress, cancelled: bool },
+    /// Into the partial file of `local` numbered `number`.
+    Downloading {
+        local: PathBuf,
+        number: u32,
+        file: Option<File>,
+        progress: Progress,
+        cancelled: bool,
+    },
 }
 
 struct TightUpload {
@@ -1492,8 +1554,13 @@ impl Tight {
                 out.send(message).await.map_err(closed)?;
                 self.expect.push_back(Expect::DownloadStart(id));
                 let progress = Progress::new(id, 0);
-                self.active =
-                    Some(TightActive::Downloading { local, file: None, progress, cancelled: false });
+                self.active = Some(TightActive::Downloading {
+                    local,
+                    number: 1,
+                    file: None,
+                    progress,
+                    cancelled: false,
+                });
             }
         }
         Ok(())
@@ -1695,7 +1762,8 @@ impl Tight {
         out: &mpsc::Sender<Vec<u8>>,
         emit: &Emit<'_>,
     ) -> Result<(), Error> {
-        let Some(TightActive::Downloading { local, file, progress, cancelled }) = &mut self.active else {
+        let Some(TightActive::Downloading { local, number, file, progress, cancelled }) = &mut self.active
+        else {
             return Ok(());
         };
         if *cancelled {
@@ -1713,9 +1781,8 @@ impl Tight {
         }
         match reply {
             Some(TightReply::DownloadStart) => {
-                let part = part_path(local);
-                match File::create(&part) {
-                    Ok(created) => *file = Some(created),
+                match create_part(local) {
+                    Ok((free, created)) => (*number, *file) = (free, Some(created)),
                     Err(error) => {
                         self.active = None;
                         files.release();
@@ -1723,8 +1790,9 @@ impl Tight {
                         return Ok(());
                     }
                 }
-                files.running = Some((id, Some(part)));
-                emit(FileEvent::Started { id, name: file_name(local), total: progress.total });
+                let free = numbered(local, *number);
+                files.running = Some((id, Some(part_path(&free))));
+                emit(FileEvent::Started { id, name: file_name(&free), total: progress.total });
             }
             Some(TightReply::DownloadData(data)) => {
                 let written = file.as_mut().map_or(Ok(()), |file| file.write_all(&data));
@@ -1739,11 +1807,10 @@ impl Tight {
                 progress.add(data.len(), emit);
             }
             Some(TightReply::DownloadEnd) => {
-                let local = local.clone();
                 let saved = match file.take() {
                     Some(file) => {
                         drop(file);
-                        std::fs::rename(part_path(&local), &local)
+                        save_part(local, *number)
                     }
                     None => Ok(()),
                 };
@@ -1825,6 +1892,43 @@ mod tests {
     #[test]
     fn free_name_ignores_case_beyond_ascii() {
         assert_eq!(free_name(&[entry("ÁREA.txt")], "área.txt"), "área (2).txt");
+    }
+
+    fn temp_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trinect-files-unit-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn numbered_names_follow_the_app() {
+        let dir = Path::new("downloads");
+        assert_eq!(numbered(&dir.join("nota.txt"), 1), dir.join("nota.txt"));
+        assert_eq!(numbered(&dir.join("nota.txt"), 2), dir.join("nota (2).txt"));
+        assert_eq!(numbered(&dir.join("arquivo.tar.gz"), 3), dir.join("arquivo.tar (3).gz"));
+        assert_eq!(numbered(&dir.join(".bashrc"), 2), dir.join(".bashrc (2)"));
+    }
+
+    #[test]
+    fn a_download_never_replaces_a_file() {
+        let dir = temp_dir("no-replace");
+        let local = dir.join("nota.txt");
+        // Taken after the app chose the name: the file and a partial file.
+        std::fs::write(&local, b"antigo").unwrap();
+        std::fs::write(dir.join("nota (2).txt.part"), b"outro").unwrap();
+        let (number, mut file) = create_part(&local).unwrap();
+        assert_eq!(number, 3);
+        file.write_all(b"novo").unwrap();
+        drop(file);
+        // Taken during the transfer.
+        let free = dir.join("nota (3).txt");
+        std::fs::write(&free, b"durante").unwrap();
+        save_part(&local, number).unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"antigo");
+        assert_eq!(std::fs::read(&free).unwrap(), b"durante");
+        assert_eq!(std::fs::read(dir.join("nota (4).txt")).unwrap(), b"novo");
+        assert!(!part_path(&free).exists());
     }
 
     #[test]
