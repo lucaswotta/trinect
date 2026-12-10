@@ -35,6 +35,7 @@ mod opener;
 mod port_check;
 mod ports;
 mod prefs;
+mod publish_view;
 mod renderer;
 mod screens;
 mod service_help;
@@ -50,6 +51,8 @@ mod tab_drag;
 mod tabs;
 mod target;
 mod team;
+mod team_publish;
+mod team_seal;
 mod terminal;
 mod theme;
 mod theme_editor;
@@ -90,7 +93,7 @@ use crate::prefs::{Language, Preferences};
 use crate::settings_view::SettingsView;
 use crate::sftp::{SftpColumn, StartPin};
 use crate::tabs::{CtrlHold, TabId, Tabs};
-use crate::target::{Secrets, Target};
+use crate::target::{Jump, Secrets, Target};
 use crate::terminal::{TerminalColumn, TerminalSettings};
 use crate::vault::{Change, Secret};
 use crate::vnc_view::VncView;
@@ -379,6 +382,36 @@ enum Message {
     /// A team sync ended: the team id, its part of the catalog when the
     /// sync started, and what came of it.
     TeamSynced(String, bool, Box<Catalog>, Result<Box<team::Synced>, String>),
+    /// The team password typed for a team opened its sealed passwords, or
+    /// not.
+    TeamUnlocked(String, team_seal::Unlock),
+    /// A group was published for a team: how many connections went.
+    TeamPublished(String, Result<usize, String>),
+}
+
+/// The personal connections with the host of one of a team just joined,
+/// offered to leave in its favor.
+struct TeamMigrate {
+    team: String,
+    /// Each personal connection with the team connection it gives way to.
+    pairs: Vec<(String, String)>,
+}
+
+/// The team password asked for a team file with sealed group passwords.
+struct TeamPasswordAsk {
+    /// Empty for a file imported as a copy, which names `import`.
+    team: String,
+    /// The file imported: its passwords go to the vault, the team
+    /// password is not kept.
+    import: Option<String>,
+    locked: team_seal::Locked,
+    /// The password kept in the vault no longer opens the file.
+    changed: bool,
+    typed: String,
+    error: Option<String>,
+    /// Opening it runs in the background: PBKDF2 takes a moment.
+    opening: bool,
+    focus: bool,
 }
 
 fn team_copy_notes(notes: &str, team: &str) -> String {
@@ -598,6 +631,11 @@ struct Trinect {
     gallery: snapshot::Gallery,
     editor: Option<ConnectionForm>,
     group_credential: Option<connection_form::GroupCredentialForm>,
+    /// The team passwords asked, one dialog at a time.
+    team_password: VecDeque<TeamPasswordAsk>,
+    publish: Option<publish_view::PublishForm>,
+    /// The offers to take out personal copies, one dialog at a time.
+    team_migrate: VecDeque<TeamMigrate>,
     /// Open while the quick connection dialog is shown.
     quick: Option<ConnectForm>,
     /// "Open a connection", the "+" of the tab bar.
@@ -769,6 +807,9 @@ impl Trinect {
             gallery: snapshot::Gallery::new(snapshot::default_dir()),
             editor: None,
             group_credential: None,
+            team_password: VecDeque::new(),
+            publish: None,
+            team_migrate: VecDeque::new(),
             quick: None,
             opener: None,
             service_help: None,
@@ -1551,6 +1592,8 @@ impl Trinect {
                 Message::TeamSynced(id, asked, before, result) => {
                     self.team_synced(ctx, id, asked, *before, result.map(|synced| *synced))
                 }
+                Message::TeamUnlocked(id, unlock) => self.team_unlocked(id, unlock),
+                Message::TeamPublished(group, result) => self.team_published(group, result),
                 Message::Connected(id, session) => {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
@@ -1902,7 +1945,10 @@ impl Trinect {
                 if let Some(connection) = self.catalog.get(&id) {
                     let mut form = ConnectionForm::new(connection.clone(), false, &self.catalog.connections);
                     if let Some(team) = self.catalog.team_of(&connection.folder) {
-                        form = form.with_team(team.name.clone());
+                        let local = team::part(&self.catalog, &team.id);
+                        let adjusted =
+                            self.team_base(&team.id).is_ok_and(|base| team::adjusted(&base, &local, &id));
+                        form = form.with_team(team.name.clone(), adjusted);
                     }
                     self.editor = Some(form);
                 }
@@ -2121,6 +2167,10 @@ impl Trinect {
             }
             CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path(), None)),
             CatalogAction::Settings => self.settings = Some(SettingsView::new(&self.prefs)),
+            CatalogAction::Publish(group) => {
+                self.publish =
+                    Some(publish_view::PublishForm::new(&self.catalog, &group, self.runtime.handle()));
+            }
             CatalogAction::GroupCredential(group) => {
                 self.group_credential =
                     Some(connection_form::GroupCredentialForm::new(&self.catalog, &group));
@@ -2193,7 +2243,10 @@ impl Trinect {
         self.team_syncing = Some(id.to_string());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
-            let result = team::sync(&source, &team_dir, &local);
+            let result = team::sync(&source, &team_dir, &local).map(|mut synced| {
+                synced.unlock = team_seal::unlock(&source.id, synced.locked.as_ref(), None);
+                synced
+            });
             let _ = tx.send(Message::TeamSynced(source.id, asked, Box::new(local), result.map(Box::new)));
             ctx.request_repaint();
         });
@@ -2209,10 +2262,23 @@ impl Trinect {
     ) {
         self.team_syncing = None;
         let Some(source) = self.catalog.teams.iter().find(|source| source.id == id) else { return };
+        let name = source.name.clone();
+        // A file with a seal comes in only once the team password opened
+        // it: that is what tells it was not changed on the way.
+        let result = result.and_then(|synced| match (synced.unlock.clone(), synced.locked.clone()) {
+            (None | Some(team_seal::Unlock::Stored), _) => Ok(Some(synced)),
+            (Some(team_seal::Unlock::Failed(error)), _) => Err(error),
+            (Some(unlock), Some(locked)) => {
+                self.ask_team_password(id.clone(), locked, unlock == team_seal::Unlock::WrongPassword);
+                Ok(None)
+            }
+            (Some(_), None) => Ok(None),
+        });
         match result {
-            Ok(synced) => self.apply_team_sync(ctx, id, asked, before, synced),
+            Ok(Some(synced)) => self.apply_team_sync(ctx, id, asked, before, synced),
+            Ok(None) => {}
             Err(error) => {
-                let text = t!("team-sync-failed", team = source.name.as_str(), error = error.as_str());
+                let text = t!("team-sync-failed", team = name.as_str(), error = error.as_str());
                 if let Some(settings) = &mut self.settings {
                     settings.team_failed(&id, &error);
                 }
@@ -2220,6 +2286,27 @@ impl Trinect {
             }
         }
         self.next_team_sync(ctx);
+    }
+
+    /// Asks the team password of `team`, after the dialog already open for
+    /// another team; a second ask for the same team takes its place.
+    fn ask_team_password(&mut self, team: String, locked: team_seal::Locked, changed: bool) {
+        if let Some(ask) = self.team_password.iter_mut().find(|ask| ask.team == team) {
+            if !ask.opening {
+                (ask.locked, ask.changed) = (locked, changed);
+            }
+            return;
+        }
+        self.team_password.push_back(TeamPasswordAsk {
+            team,
+            import: None,
+            locked,
+            changed,
+            typed: String::new(),
+            error: None,
+            opening: false,
+            focus: true,
+        });
     }
 
     fn apply_team_sync(
@@ -2260,6 +2347,7 @@ impl Trinect {
             self.purge(ctx, pending);
             self.undo = UndoStack::default();
         }
+        let joined = self.catalog.teams[index].synced.is_none();
         self.catalog.teams[index].synced = Some(port_check::unix_now());
         let unsaved = self.save_catalog();
         // Only after `local.toml` holds the result: see `team::save_base`.
@@ -2272,6 +2360,13 @@ impl Trinect {
         {
             self.notices.error(t!("team-sync-failed", team = name, error = error), now);
             return;
+        }
+        if joined {
+            let pairs = team::duplicates(&self.catalog, &id);
+            if !pairs.is_empty() {
+                self.team_migrate.retain(|offer| offer.team != id);
+                self.team_migrate.push_back(TeamMigrate { team: id.clone(), pairs });
+            }
         }
         let at = chrono::Local::now().format("%H:%M").to_string();
         let text = if changes.is_empty() {
@@ -2299,8 +2394,301 @@ impl Trinect {
         self.sync_team(ctx, &id);
     }
 
+    /// "Senha da equipe": asked once, when a team file brings sealed group
+    /// passwords; kept in the vault and asked again only when it changes.
+    fn team_password_ui(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.team_password.front_mut() else { return };
+        let title = match &ask.import {
+            Some(path) => t!("import-password-title", path = path.as_str()),
+            None => match self.catalog.teams.iter().find(|source| source.id == ask.team) {
+                Some(source) => t!("team-password-title", team = source.name.as_str()),
+                None => {
+                    self.team_password.pop_front();
+                    return;
+                }
+            },
+        };
+        let (mut submit, mut later) = (false, false);
+        let modal = components::dialog(ctx, egui::Id::unique("team-password"), style::DIALOG_S, |ui| {
+            later = components::dialog_header(ui, Icon::Key, &title, None, true);
+            components::dialog_body(ui, |ui| {
+                let text = if ask.import.is_some() {
+                    t!("import-password-text")
+                } else if ask.changed {
+                    t!("team-password-changed")
+                } else {
+                    t!("team-password-text")
+                };
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(style::SPACE_2);
+                let edit = egui::TextEdit::singleline(&mut ask.typed)
+                    .password(true)
+                    .hint_text(t!("team-password-hint"))
+                    .desired_width(f32::INFINITY);
+                let field =
+                    ui.add_enabled_ui(!ask.opening, |ui| components::field(ui, edit, ask.error.as_deref()));
+                if std::mem::take(&mut ask.focus) {
+                    field.inner.request_focus();
+                }
+                submit = field.inner.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    later |= ui.add(components::button(t!("team-password-later"))).clicked();
+                    let open = components::primary(if ask.opening {
+                        t!("team-password-opening")
+                    } else {
+                        t!("team-password-open")
+                    });
+                    submit |= ui.add_enabled(!ask.opening, open).clicked();
+                },
+            );
+        });
+        // While the password opens, the answer still has to find its ask.
+        if (later || (modal.should_close() && !submit)) && !ask.opening {
+            self.team_password.pop_front();
+            return;
+        }
+        if !submit || ask.opening || ask.typed.is_empty() {
+            return;
+        }
+        ask.opening = true;
+        ask.error = None;
+        let (team, locked, typed) = (ask.team.clone(), ask.locked.clone(), ask.typed.clone());
+        let import = ask.import.is_some();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.runtime.spawn_blocking(move || {
+            let unlock = if import {
+                team_seal::store_copy(&locked, &typed)
+            } else {
+                team_seal::unlock(&team, Some(&locked), Some(&typed)).unwrap_or(team_seal::Unlock::Stored)
+            };
+            let _ = tx.send(Message::TeamUnlocked(team, unlock));
+            ctx.request_repaint();
+        });
+    }
+
+    fn team_unlocked(&mut self, id: String, unlock: team_seal::Unlock) {
+        let Some(index) = self.team_password.iter().position(|ask| ask.team == id) else { return };
+        let ask = &mut self.team_password[index];
+        ask.opening = false;
+        ask.focus = true;
+        match unlock {
+            team_seal::Unlock::Stored if ask.import.is_some() => {
+                self.team_password.remove(index);
+                self.notices.push(NoticeKind::Ok, t!("import-password-stored"), None, Instant::now());
+            }
+            team_seal::Unlock::Stored => {
+                self.team_password.remove(index);
+                // The file comes in now that the password checked it.
+                self.team_queue.push_back((id.clone(), false));
+                let name = self
+                    .catalog
+                    .teams
+                    .iter()
+                    .find(|source| source.id == id)
+                    .map(|source| source.name.clone());
+                let text = t!("team-password-stored", team = name.unwrap_or_default());
+                self.notices.push(NoticeKind::Ok, text, None, Instant::now());
+            }
+            team_seal::Unlock::NoPassword | team_seal::Unlock::WrongPassword => {
+                ask.typed.clear();
+                ask.error = Some(t!("team-password-wrong"));
+            }
+            team_seal::Unlock::Failed(error) => ask.error = Some(error),
+        }
+    }
+
+    fn publish_ui(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.publish else { return };
+        match form.show(ctx, self.runtime.handle(), &self.catalog) {
+            publish_view::PublishResult::Open => return,
+            publish_view::PublishResult::Cancel => {
+                self.publish = None;
+                return;
+            }
+            publish_view::PublishResult::Publish => {}
+        }
+        let (group, publish, typed) = (form.group().to_string(), form.publish(), form.typed().to_string());
+        let machine = self.catalog.get(&publish.connection).cloned().map(|connection| {
+            let jump = Jump::resolve(&connection.ssh.jump, &self.catalog.connections);
+            (connection, jump)
+        });
+        if !publish.connection.is_empty() && machine.is_none() {
+            form.failed(t!("publish-needs-target"));
+            return;
+        }
+        let part = team_publish::team_catalog(&self.catalog, &group, &publish.commands);
+        self.catalog.publish.insert(group.clone(), publish.clone());
+        self.save_catalog();
+        let job = team_publish::Job { publish, part, machine, prefs: self.prefs.clone(), typed };
+        let prompt = self.host_key_prompt(ctx);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.runtime.spawn(async move {
+            let result = team_publish::run(job, prompt).await;
+            let _ = tx.send(Message::TeamPublished(group, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn team_published(&mut self, group: String, result: Result<usize, String>) {
+        let Some(form) = self.publish.as_mut().filter(|form| form.group() == group) else { return };
+        match result {
+            Ok(count) => {
+                let path = form.publish().path;
+                self.publish = None;
+                let text =
+                    t!("publish-done", count = count, group = self.catalog.folder_label(&group), path = path);
+                self.notices.push(NoticeKind::Ok, text, None, Instant::now());
+            }
+            Err(error) => form.failed(error),
+        }
+    }
+
+    /// The first sync of a team found personal connections with the host
+    /// of one of it: removing them is offered once, as one step to undo.
+    fn team_migrate_ui(&mut self, ctx: &egui::Context) {
+        const SHOWN: usize = 8;
+        let Some(migrate) = self.team_migrate.front() else { return };
+        let Some(source) = self.catalog.teams.iter().find(|source| source.id == migrate.team) else {
+            self.team_migrate.pop_front();
+            return;
+        };
+        let pairs: Vec<(String, String)> = migrate
+            .pairs
+            .iter()
+            .filter(|(mine, theirs)| self.catalog.get(mine).is_some() && self.catalog.get(theirs).is_some())
+            .cloned()
+            .collect();
+        if pairs.is_empty() {
+            self.team_migrate.pop_front();
+            return;
+        }
+        let rows: Vec<String> = pairs
+            .iter()
+            .take(SHOWN)
+            .filter_map(|(mine, theirs)| {
+                let (mine, theirs) = (self.catalog.get(mine)?, self.catalog.get(theirs)?);
+                let group = if mine.folder.is_empty() {
+                    t!("editor-no-group")
+                } else {
+                    self.catalog.folder_label(&mine.folder)
+                };
+                Some(t!(
+                    "team-migrate-row",
+                    mine = mine.name.as_str(),
+                    group = group,
+                    theirs = theirs.name.as_str()
+                ))
+            })
+            .collect();
+        let title = t!("team-migrate-title", team = source.name.as_str());
+        let team_name = source.name.clone();
+        let mut answer = None;
+        let modal = components::dialog(ctx, egui::Id::unique("team-migrate"), style::DIALOG_M, |ui| {
+            if components::dialog_header(ui, Icon::Users, &title, None, true) {
+                answer = Some(false);
+            }
+            components::dialog_body(ui, |ui| {
+                ui.add(egui::Label::new(t!("team-migrate-text", count = pairs.len())).wrap());
+                let mut list = rows.join("\n");
+                if pairs.len() > SHOWN {
+                    list = format!("{list}\n{}", t!("team-migrate-more", count = pairs.len() - SHOWN));
+                }
+                components::fingerprint_box(ui, &list);
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    if ui.add(components::button(t!("team-migrate-keep"))).clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.add(components::primary(t!("team-migrate-remove"))).clicked() {
+                        answer = Some(true);
+                    }
+                },
+            );
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(remove) = answer else { return };
+        self.team_migrate.pop_front();
+        if remove {
+            self.migrate_to_team(ctx, &pairs, &team_name);
+        }
+    }
+
+    /// Takes out the personal connections of `pairs`; the favorite, the
+    /// picture and the layouts go to the team connection. Those of the
+    /// personal one stay until the step leaves the undo stack, as for a
+    /// deleted connection, so Ctrl+Z brings it back whole.
+    fn migrate_to_team(&mut self, ctx: &egui::Context, pairs: &[(String, String)], team: &str) {
+        self.remember(ctx, pairs.iter().map(|(mine, _)| mine.clone()).collect());
+        for (mine, theirs) in pairs {
+            let prefs = &mut self.prefs;
+            if let Some(layout) = prefs.pinned_layouts.get(mine).cloned() {
+                prefs.pinned_layouts.entry(theirs.clone()).or_insert(layout);
+            }
+            if let Some(layout) = prefs.column_layouts.get(mine).cloned() {
+                prefs.column_layouts.entry(theirs.clone()).or_insert(layout);
+            }
+            if let Some(place) = prefs.window_places.get(mine).cloned() {
+                prefs.window_places.entry(theirs.clone()).or_insert(place);
+            }
+            if let Err(error) = self.gallery.copy(mine, theirs) {
+                let text = t!("app-snapshot-error", name = mine.clone(), error = error.to_string());
+                self.notices.push(NoticeKind::Error, text, None, Instant::now());
+            }
+        }
+        // The passwords kept for the personal connection itself; the team
+        // file seals only those of group credentials.
+        let copies = pairs.to_vec();
+        self.vault_task(ctx, move || {
+            copies.iter().try_for_each(|(mine, theirs)| vault::copy_missing(mine, theirs))
+        });
+        let removed = team::migrate(&mut self.catalog, pairs);
+        self.save_catalog();
+        self.notify_undo(t!("team-migrated", count = removed.len(), team = team));
+    }
+
+    /// The team file of team `id` as of the last sync.
+    fn team_base(&self, id: &str) -> Result<Catalog, String> {
+        let dir = self.config_dir.as_ref().ok_or_else(|| t!("app-no-config-dir"))?;
+        team::load_base(&team::dir(dir, id))
+    }
+
+    /// "Voltar ao da equipe": connection `id` takes the team file's version
+    /// again, as one step to undo.
+    fn revert_to_team(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(current) = self.catalog.get(id).cloned() else { return };
+        let Some(team) = team::team_id(&current.folder).map(str::to_string) else { return };
+        // The base is rewritten at the end of a sync: a revert now would
+        // take the values of the one before.
+        if self.team_syncing.as_deref() == Some(team.as_str()) {
+            return self.notices.error(t!("team-revert-syncing"), Instant::now());
+        }
+        let base = match self.team_base(&team) {
+            Ok(base) => base,
+            Err(error) => return self.notices.error(error, Instant::now()),
+        };
+        let Some(reverted) = team::reverted(&base, &current) else { return };
+        self.remember(ctx, Vec::new());
+        let text = t!("team-reverted", name = reverted.name.as_str());
+        self.catalog.upsert(reverted);
+        self.save_catalog();
+        self.notify_undo(text);
+    }
+
     /// The team connections leave the app; nothing changes at the source.
-    fn remove_team(&mut self, id: &str) {
+    fn remove_team(&mut self, ctx: &egui::Context, id: &str) {
+        let team = id.to_string();
+        let vault_ids = team::vault_ids(&self.catalog, id);
+        self.team_password.retain(|ask| ask.team != id);
+        self.vault_task(ctx, move || team_seal::forget(&team, &vault_ids));
         self.team_files.remove(id);
         self.team_queue.retain(|(queued, _)| queued != id);
         team::detach(&mut self.catalog, id);
@@ -2381,6 +2769,9 @@ impl Trinect {
         self.multi_ui(ctx);
         self.confirm_command_ui(ctx);
         self.next_team_sync(ctx);
+        self.team_password_ui(ctx);
+        self.team_migrate_ui(ctx);
+        self.publish_ui(ctx);
         if let Some(settings) = &mut self.settings {
             settings.team_syncing = self.team_syncing.clone();
             let commands = self.catalog.commands.clone();
@@ -2425,7 +2816,7 @@ impl Trinect {
             match team_request {
                 Some(settings_view::TeamRequest::Add(source)) => self.add_team(ctx, source),
                 Some(settings_view::TeamRequest::Sync(id)) => self.sync_team(ctx, &id),
-                Some(settings_view::TeamRequest::Remove(id)) => self.remove_team(&id),
+                Some(settings_view::TeamRequest::Remove(id)) => self.remove_team(ctx, &id),
                 None => {}
             }
         }
@@ -2442,10 +2833,24 @@ impl Trinect {
             match editor.show(ctx, self.runtime.handle(), &folders, &self.catalog.folder_credentials) {
                 FormResult::Open => {}
                 FormResult::Cancel => self.editor = None,
+                FormResult::Revert => {
+                    let id = editor.id().to_string();
+                    self.editor = None;
+                    self.revert_to_team(ctx, &id);
+                }
                 FormResult::Save { connection, changes, connect } => {
+                    let initial = editor.initial().clone();
                     self.editor = None;
                     let id = connection.id.clone();
-                    self.save_connection(ctx, *connection, changes);
+                    let mut connection = *connection;
+                    // A sync that ran while the editor was open changed the
+                    // team connection: only what was typed here goes over
+                    // it, or the old values would stay as changes made here.
+                    if let Some(current) = self.catalog.get(&id).filter(|c| self.catalog.read_only(&c.folder))
+                    {
+                        connection = catalog::merge_connection(&initial, &connection, current);
+                    }
+                    self.save_connection(ctx, connection, changes);
                     // A session of it opens again in its tab, with what changed.
                     let open = self.sessions.iter().find(|(_, tab)| tab.connection.as_deref() == Some(&id));
                     match open.map(|(tab, _)| tab) {
@@ -2467,31 +2872,68 @@ impl Trinect {
                     let group = form.group().to_string();
                     self.group_credential = None;
                     let removed = credential.is_none();
-                    let before = self.catalog.folder_credentials.get(&group).map(GroupCredential::vault_id);
+                    let saved = self.catalog.folder_credentials.get(&group);
+                    let mut before = saved.map(GroupCredential::vault_id);
+                    let mut credential = credential;
+                    let team = team::team_id(&group).map(str::to_string);
+                    // The team's passwords a credential of one's own starts
+                    // with, those not typed in the form.
+                    let mut copy_from = None;
+                    if team.is_some() {
+                        // The credential of the team file and its passwords
+                        // are the team's: one set here is this person's own,
+                        // under a vault id of its own.
+                        let own = saved.is_some_and(team::is_own_credential);
+                        if !own {
+                            copy_from = before.take().filter(|_| credential.is_some());
+                        }
+                        if let Some(credential) = &mut credential {
+                            credential.id = match saved {
+                                Some(saved) if own => saved.id.clone(),
+                                _ => team::own_credential_id(),
+                            };
+                            self.catalog.folder_credentials.remove(&group);
+                        }
+                    }
                     let ids = self.catalog.set_group_credential(&group, credential);
                     self.save_catalog();
+                    // Without one of its own, the group takes the team's
+                    // again at the sync.
+                    if let Some(team) = team.filter(|_| removed) {
+                        self.team_queue.push_back((team, false));
+                    }
                     let text = if removed {
                         t!("group-credential-removed")
                     } else {
                         t!("group-credential-saved", count = ids.len())
                     };
-                    let changes: Vec<(Secret, Change)> = if removed {
-                        vec![(Secret::SshPassword, Change::Delete), (Secret::VncPassword, Change::Delete)]
+                    let changes: Vec<(Secret, Option<Change>)> = if removed {
+                        vec![
+                            (Secret::SshPassword, Some(Change::Delete)),
+                            (Secret::VncPassword, Some(Change::Delete)),
+                        ]
                     } else {
                         [(Secret::SshPassword, ssh_password), (Secret::VncPassword, vnc_password)]
                             .into_iter()
-                            .filter_map(|(secret, typed)| {
-                                typed.map(|password| (secret, Change::Set(password)))
-                            })
+                            .map(|(secret, typed)| (secret, typed.map(Change::Set)))
+                            .filter(|(_, change)| change.is_some() || copy_from.is_some())
                             .collect()
                     };
                     let vault_id =
                         self.catalog.folder_credentials.get(&group).map(GroupCredential::vault_id).or(before);
                     if let Some(vault_id) = vault_id.filter(|_| !changes.is_empty()) {
                         self.vault_task(ctx, move || {
-                            changes
-                                .iter()
-                                .try_for_each(|(secret, change)| vault::apply(&vault_id, *secret, change))
+                            changes.into_iter().try_for_each(|(secret, change)| {
+                                let change = match (change, &copy_from) {
+                                    (Some(change), _) => change,
+                                    (None, Some(from)) => match vault::get(from, secret)? {
+                                        Some(password) => Change::Set(password),
+                                        None => return Ok(()),
+                                    },
+                                    (None, None) => return Ok(()),
+                                };
+                                vault::apply(&vault_id, secret, &change)
+                            })
                         });
                     }
                     self.notices.push(NoticeKind::Info, text, None, Instant::now());
@@ -2643,8 +3085,13 @@ impl Trinect {
         changes: Vec<(Secret, Change)>,
     ) {
         let id = connection.id.clone();
+        // A team connection takes changes here, in its own group: the
+        // fields stay on this computer (`team::merge`); its group, as
+        // which connections a team has, is the team's.
         let fixed = |folder: &str| self.catalog.read_only(folder);
-        if fixed(&connection.folder) || self.catalog.get(&id).is_some_and(|old| fixed(&old.folder)) {
+        let old_folder = self.catalog.get(&id).map(|old| old.folder.as_str());
+        let moved = old_folder != Some(connection.folder.as_str());
+        if moved && (fixed(&connection.folder) || old_folder.is_some_and(fixed)) {
             self.notices.error(t!("team-ro-connection"), Instant::now());
             return;
         }
@@ -2728,7 +3175,7 @@ impl Trinect {
             return;
         }
         let (kind, text) = match dialog {
-            FileDialog::Export(path, _) => match self.catalog.personal().save(&catalog::expand_home(&path)) {
+            FileDialog::Export(path, _) => match self.catalog.exported().save(&catalog::expand_home(&path)) {
                 Ok(()) => (
                     NoticeKind::Ok,
                     t!("app-exported", count = self.catalog.personal().connections.len(), path = path.trim()),
@@ -2751,9 +3198,43 @@ impl Trinect {
     fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
         let path = path.trim();
         let text = std::fs::read_to_string(catalog::expand_home(path)).map_err(|error| error.to_string())?;
-        let imported = Catalog::from_toml(&text)?;
+        let text = text.trim_start_matches('\u{feff}');
+        let imported = Catalog::from_toml(text)?;
+        // Only sealed passwords ask: a signature alone has nothing to keep.
+        let locked = team_seal::Locked::read(None, text)?;
+        let known: std::collections::HashSet<String> =
+            self.catalog.folder_credentials.values().map(GroupCredential::vault_id).collect();
         self.remember(ctx, Vec::new());
         let imported = self.catalog.import(imported);
+        // Only the passwords of credentials this import brought in: one
+        // whose id was already here keeps its own passwords, and the root
+        // of a team file stays out of the catalog.
+        let adopted: std::collections::HashSet<String> = self
+            .catalog
+            .folder_credentials
+            .values()
+            .map(GroupCredential::vault_id)
+            .filter(|vault_id| !known.contains(vault_id))
+            .collect();
+        let locked = locked
+            .map(|mut locked| {
+                locked.sealed.retain(|item| adopted.contains(&item.vault_id));
+                locked
+            })
+            .filter(|locked| !locked.sealed.is_empty());
+        // Sealed group passwords, as a team file carries them.
+        if let Some(locked) = locked {
+            self.team_password.push_back(TeamPasswordAsk {
+                team: String::new(),
+                import: Some(path.to_string()),
+                locked,
+                changed: false,
+                typed: String::new(),
+                error: None,
+                opening: false,
+                focus: true,
+            });
+        }
         self.save_catalog();
         self.catalog_view.imported();
         let mut text = t!("app-imported", count = imported.count, path = path);
@@ -3036,6 +3517,9 @@ impl Trinect {
             || self.multi.is_some()
             || self.editor.is_some()
             || self.group_credential.is_some()
+            || !self.team_password.is_empty()
+            || !self.team_migrate.is_empty()
+            || self.publish.is_some()
             || self.quick.is_some()
             || self.opener.is_some()
             || self.service_help.is_some()
@@ -7516,6 +8000,46 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_file_with_sealed_passwords_asks_the_team_password() {
+        let dir = std::env::temp_dir().join(format!("trinect-import-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut machine = Connection::new();
+        machine.host = "192.0.2.40".into();
+        machine.folder = "Loja".into();
+        let credential =
+            catalog::GroupCredential { id: "g1".into(), user: "root".into(), ..Default::default() };
+        let file = Catalog {
+            connections: vec![machine],
+            folder_credentials: BTreeMap::from([("Loja".to_string(), credential)]),
+            ..Catalog::default()
+        };
+        let mut table: toml::Table = toml::from_str(&file.to_toml()).unwrap();
+        let secrets =
+            BTreeMap::from([("Loja".to_string(), vec![(vault::Secret::SshPassword, "x".to_string())])]);
+        let (seal, key) = team_seal::TeamKey::create("da equipe 1").unwrap();
+        team_seal::seal_passwords(&mut table, &key, &secrets).unwrap();
+        let text = team_seal::sign(&toml::to_string(&table).unwrap(), &seal, &key).unwrap();
+        assert!(!text.contains("\"x\""), "the password goes sealed");
+        let path = dir.join("equipe.toml");
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        app.import_catalog_file(&egui::Context::default(), &path).unwrap();
+        assert_eq!(app.catalog.connections.len(), 1);
+        assert_eq!(app.catalog.folder_credentials["Loja"].user, "root");
+        let ask = app.team_password.front().unwrap();
+        assert_eq!(ask.import.as_deref(), Some(path.as_str()));
+        let opened = ask.locked.open("da equipe 1").unwrap().unwrap();
+        assert_eq!(opened.set[0].0, "group-g1", "an imported copy keeps its own id");
+        // Imported again, the credential is already here: its passwords
+        // stay the ones kept here and nothing asks.
+        app.import_catalog_file(&egui::Context::default(), &path).unwrap();
+        assert_eq!(app.team_password.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_team_connection_with_the_id_of_a_personal_one_stays_personal() {
         let (dir, team_dir) = team_config("team-personal-id");
         let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
@@ -7534,6 +8058,63 @@ mod tests {
                 app.catalog.connections.iter().filter(|c| c.id == "p").map(|c| c.folder.as_str()).collect();
             assert_eq!(copies, ["Casa"]);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_team_connection_changes_here_in_its_group_and_goes_back_to_the_team() {
+        let (dir, team_dir) = team_config("team-adjust");
+        let ctx = egui::Context::default();
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let base = team::load_base(&team_dir).unwrap();
+        let mut changed = app.catalog.get("a").unwrap().clone();
+        assert_eq!(changed.folder, "@n2/Rede");
+        changed.ssh.port = 2201;
+        app.save_connection(&ctx, changed.clone(), Vec::new());
+        assert_eq!(app.catalog.get("a").unwrap().ssh.port, 2201);
+        assert!(team::adjusted(&base, &team::part(&app.catalog, "n2"), "a"));
+        assert_eq!(
+            team::load_local(&team_dir).unwrap().get("a").unwrap().ssh.port,
+            2201,
+            "kept in local.toml"
+        );
+        let moved = Connection { folder: "Casa".into(), ..changed };
+        app.save_connection(&ctx, moved, Vec::new());
+        assert_eq!(app.catalog.get("a").unwrap().folder, "@n2/Rede", "the group is the team's");
+        app.revert_to_team(&ctx, "a");
+        assert_eq!(app.catalog.get("a").unwrap().ssh.port, base.get("a").unwrap().ssh.port);
+        assert!(!team::adjusted(&base, &team::part(&app.catalog, "n2"), "a"));
+        app.undo_catalog(&ctx);
+        assert_eq!(app.catalog.get("a").unwrap().ssh.port, 2201, "Ctrl+Z brings the change back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn joining_a_team_offers_to_take_out_the_personal_copies() {
+        let (dir, team_dir) = team_config("team-join-copies");
+        let ctx = egui::Context::default();
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        app.catalog.teams[0].synced = None;
+        let mut mine = Connection::new();
+        mine.id = "p".into();
+        mine.host = "192.0.2.30".into();
+        mine.folder = "Lojas/Loja 1".into();
+        mine.favorite = true;
+        app.catalog.upsert(mine);
+        app.catalog.folders.push("Vazia".into());
+        app.catalog.normalize();
+        let before = team::part(&app.catalog, "n2");
+        let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+        app.team_synced(&ctx, "n2".into(), false, before, Ok(synced));
+        let pairs = app.team_migrate.front().expect("offered at the first sync").pairs.clone();
+        assert_eq!(pairs, [("p".to_string(), "a".to_string())]);
+        app.migrate_to_team(&ctx, &pairs, "N2");
+        assert!(app.catalog.get("p").is_none());
+        assert!(app.catalog.get("a").unwrap().favorite, "the favorite goes to the team one");
+        assert!(!app.catalog.folders.iter().any(|f| f.starts_with("Lojas")), "{:?}", app.catalog.folders);
+        assert!(app.catalog.folders.contains(&"Vazia".to_string()), "a group it did not empty stays");
+        app.undo_catalog(&ctx);
+        assert_eq!(app.catalog.get("p").unwrap().folder, "Lojas/Loja 1");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

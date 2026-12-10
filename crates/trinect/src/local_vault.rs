@@ -26,9 +26,9 @@ use crate::i18n::t;
 pub const FILE: &str = "secrets.vault";
 const FORMAT: u32 = 1;
 /// OWASP's figure for PBKDF2-HMAC-SHA256 (2023).
-const ROUNDS: u32 = 600_000;
-const SALT_LEN: usize = 16;
-const KEY_LEN: usize = 32;
+pub(crate) const ROUNDS: u32 = 600_000;
+pub(crate) const SALT_LEN: usize = 16;
+pub(crate) const KEY_LEN: usize = 32;
 /// Shorter master passwords are refused when the vault is created.
 pub const MIN_PASSWORD: usize = 8;
 
@@ -163,7 +163,7 @@ fn owner_only(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn derive(password: &str, salt: &[u8], rounds: u32) -> [u8; KEY_LEN] {
+pub(crate) fn derive(password: &str, salt: &[u8], rounds: u32) -> [u8; KEY_LEN] {
     let mut key = [0; KEY_LEN];
     let rounds = NonZeroU32::new(rounds).unwrap_or(NonZeroU32::MIN);
     ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, rounds, salt, password.as_bytes(), &mut key);
@@ -185,11 +185,11 @@ fn damaged() -> String {
     t!("local-vault-damaged")
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

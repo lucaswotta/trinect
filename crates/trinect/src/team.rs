@@ -95,10 +95,142 @@ fn scoped(id: &str, folder: &str) -> String {
     if folder.is_empty() { format!("@{id}") } else { format!("@{id}{FOLDER_SEPARATOR}{folder}") }
 }
 
+/// Start of the vault id of a group credential a person set on a group of
+/// a team, apart from the ids the team file brings.
+const OWN_CREDENTIAL: &str = "own-";
+
+pub fn own_credential_id() -> String {
+    format!("{OWN_CREDENTIAL}{}", catalog::new_id())
+}
+
+/// A group credential set here, not one of the team file.
+pub fn is_own_credential(credential: &catalog::GroupCredential) -> bool {
+    credential.id.starts_with(OWN_CREDENTIAL)
+}
+
+/// The id a group credential of the file of team `team` takes here: the
+/// file comes from someone else, and the same id in a catalog of here, as
+/// that of whoever published it, would have its passwords written over.
+pub fn credential_id(team: &str, id: &str) -> String {
+    format!("{team}-{id}")
+}
+
 /// The connection as the team file has it: the favorite and the last use
 /// are of each person.
 pub fn shared(connection: &Connection) -> Connection {
     Connection { favorite: false, last_used: None, ..connection.clone() }
+}
+
+/// The connection as a person may adjust it here: favorite and last use
+/// are always of each person, and a connection that inherits takes its
+/// login from the credential of its group, which may be one set here.
+fn adjustable(connection: &Connection) -> Connection {
+    let mut adjustable = shared(connection);
+    if adjustable.inherit && !adjustable.inherited_vaults.is_empty() {
+        adjustable.ssh.user.clear();
+        adjustable.ssh.key_file = None;
+        adjustable.ssh.jump.clear();
+    }
+    // Worked out from the group credentials, which may be one set here.
+    adjustable.inherited_vaults.clear();
+    adjustable.group_forwards.clear();
+    adjustable.group_host_keys = None;
+    adjustable
+}
+
+/// Connection `id` of `local` (the copy here, as `part` gives it) has a
+/// field changed here that differs from `base`, the team file of the last
+/// sync: "ajustada localmente".
+pub fn adjusted(base: &Catalog, local: &Catalog, id: &str) -> bool {
+    match (base.get(id), local.get(id)) {
+        (Some(team), Some(mine)) => adjustable(team) != adjustable(mine),
+        _ => false,
+    }
+}
+
+/// Connection `id` as the team file of the last sync has it, where
+/// `current` shows it: "Voltar ao da equipe". Favorite and last use stay.
+pub fn reverted(base: &Catalog, current: &Connection) -> Option<Connection> {
+    let team = base.get(&current.id)?;
+    Some(Connection {
+        folder: current.folder.clone(),
+        favorite: current.favorite,
+        last_used: current.last_used,
+        ..team.clone()
+    })
+}
+
+/// The personal connections with the host and ports of a connection of
+/// team `team`, each with that one: offered to leave when one joins the
+/// team. Two containers on one host differ by the port; none when the
+/// team has more than one such connection.
+pub fn duplicates(catalog: &Catalog, team: &str) -> Vec<(String, String)> {
+    let theirs: Vec<&Connection> =
+        catalog.connections.iter().filter(|connection| team_id(&connection.folder) == Some(team)).collect();
+    catalog
+        .connections
+        .iter()
+        .filter(|mine| team_id(&mine.folder).is_none() && !mine.host.trim().is_empty())
+        .filter_map(|mine| {
+            let ports = |c: &Connection| (c.ssh.port, c.vnc.port);
+            let same: Vec<&Connection> = theirs
+                .iter()
+                .copied()
+                .filter(|team| team.host.trim().eq_ignore_ascii_case(mine.host.trim()))
+                .filter(|team| ports(team) == ports(mine))
+                .collect();
+            match same.as_slice() {
+                [found] => Some((mine.id.clone(), found.id.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Takes out the personal connections of `pairs` (see `duplicates`),
+/// their favorite and last use passing to the team connection, and the
+/// personal groups they leave empty, unless something else is kept for
+/// that group (a credential, a command, a publish). Returns the ids
+/// taken out.
+pub fn migrate(catalog: &mut Catalog, pairs: &[(String, String)]) -> Vec<String> {
+    let mut removed = Vec::new();
+    let mut left = std::collections::BTreeSet::new();
+    for (mine, theirs) in pairs {
+        let Some(personal) = catalog.get(mine).filter(|c| team_id(&c.folder).is_none()).cloned() else {
+            continue;
+        };
+        let Some(team) = catalog.connections.iter_mut().find(|c| c.id == *theirs) else { continue };
+        team.favorite |= personal.favorite;
+        team.last_used = team.last_used.max(personal.last_used);
+        catalog.remove(mine);
+        let mut folder = personal.folder.as_str();
+        while !folder.is_empty() {
+            left.insert(folder.to_string());
+            folder = folder.rsplit_once(FOLDER_SEPARATOR).map_or("", |(parent, _)| parent);
+        }
+        removed.push(mine.clone());
+    }
+    // Deepest first, so a parent sees its subgroups already gone.
+    let mut folders: Vec<String> = left.into_iter().collect();
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.matches(FOLDER_SEPARATOR).count()));
+    for folder in folders {
+        let within = |path: &str| catalog::is_within(path, &folder);
+        let kept = catalog.connections.iter().any(|c| c.in_folder(&folder))
+            || catalog.folders.iter().any(|path| *path != folder && within(path))
+            || catalog.folder_credentials.keys().any(|path| within(path))
+            || catalog.publish.keys().any(|path| within(path))
+            || catalog.commands.iter().any(|command| !command.scope.is_empty() && within(&command.scope));
+        if !kept {
+            catalog.delete_folder(&folder, "");
+        }
+    }
+    catalog.normalize();
+    removed
+}
+
+/// The team file as of the last sync.
+pub fn load_base(team_dir: &Path) -> Result<Catalog, String> {
+    Catalog::load(&team_dir.join("base.toml"))
 }
 
 /// The part of the app catalog that belongs to team `id`, with the paths
@@ -146,6 +278,24 @@ pub fn detach(catalog: &mut Catalog, id: &str) {
     catalog.folder_credentials.retain(|f, _| !mine(f));
     catalog.folder_sftp.retain(|f, _| !mine(f));
     catalog.commands.retain(|command| !mine(&command.scope));
+}
+
+/// The vault ids of the group credentials of team `id`, those of the team
+/// file and those set here, which leave with the team; an id also used
+/// outside the team stays.
+pub fn vault_ids(catalog: &Catalog, id: &str) -> Vec<String> {
+    let outside: Vec<&str> = catalog
+        .folder_credentials
+        .iter()
+        .filter(|(folder, _)| team_id(folder) != Some(id))
+        .map(|(_, credential)| credential.id.as_str())
+        .collect();
+    part(catalog, id)
+        .folder_credentials
+        .values()
+        .filter(|credential| !credential.id.is_empty() && !outside.contains(&credential.id.as_str()))
+        .map(catalog::GroupCredential::vault_id)
+        .collect()
 }
 
 /// Puts `part` in the app catalog as team `id`, in place of what it had.
@@ -238,15 +388,19 @@ pub struct Synced {
     pub merged: Catalog,
     /// The team file as read, the new `base.toml`, for `save_base`.
     pub base: Catalog,
+    /// The sealed group passwords of the team file.
+    pub locked: Option<crate::team_seal::Locked>,
+    /// What became of them, once the caller tried the vault.
+    pub unlock: Option<crate::team_seal::Unlock>,
 }
 
 /// Reads the team file and merges it with `local`. `local.toml` and
 /// `base.toml` are left to the interface: this runs while the user may
 /// change the team copy, and a write here would drop that change.
 pub fn sync(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
-    let base = Catalog::load(&team_dir.join("base.toml"))?;
-    let remote = fetch(&source.source)?;
-    Ok(Synced { merged: merge(&base, local, &remote), base: remote })
+    let base = load_base(team_dir)?;
+    let (remote, locked) = fetch(&source.id, &source.source)?;
+    Ok(Synced { merged: merge(&base, local, &remote), base: remote, locked, unlock: None })
 }
 
 /// The source is read over HTTP, not as a path.
@@ -255,10 +409,10 @@ fn is_address(source: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// The team file at `source`, without what is of each person. A file that
-/// is not there is an error, never an empty team: a share not mounted
-/// would read as every team connection gone.
-fn fetch(source: &str) -> Result<Catalog, String> {
+/// The team file at `source`, without what is of each person, and its
+/// sealed passwords. A file that is not there is an error, never an empty
+/// team: a share not mounted would read as every team connection gone.
+fn fetch(team: &str, source: &str) -> Result<(Catalog, Option<crate::team_seal::Locked>), String> {
     let text = if is_address(source) {
         crate::http::get_text(source.trim())?
     } else {
@@ -274,8 +428,14 @@ fn fetch(source: &str) -> Result<Catalog, String> {
         return Err(format!("{}: {}", source.trim(), t!("team-file-empty")));
     }
     let mut remote = Catalog::from_toml(text).map_err(|error| format!("{}: {error}", source.trim()))?;
+    let locked = crate::team_seal::Locked::read(Some(team), text)
+        .map_err(|error| format!("{}: {error}", source.trim()))?;
     remote.teams.clear();
     remote.view_only_folders.clear();
+    remote.publish.clear();
+    for credential in remote.folder_credentials.values_mut() {
+        credential.id = credential_id(team, &credential.id);
+    }
     remote.connections = remote.connections.iter().map(shared).collect();
     // As `attach` shows them, so the copy here and the file compare the
     // same folder.
@@ -285,7 +445,7 @@ fn fetch(source: &str) -> Result<Catalog, String> {
         }
     }
     remote.normalize();
-    Ok(remote)
+    Ok((remote, locked))
 }
 
 /// What a sync changed here, by connection name, for the notice after it.
@@ -485,6 +645,90 @@ mod tests {
     }
 
     #[test]
+    fn the_passwords_of_a_team_leave_with_it_and_those_used_outside_stay() {
+        let credential =
+            |id: &str| GroupCredential { id: id.into(), user: "root".into(), ..Default::default() };
+        let mut app = cat(vec![
+            conn("p", "Filiais", 22),
+            conn("t1", "@n2/Loja 1", 22),
+            conn("t2", "@n2/Loja 2", 22),
+            conn("u1", "@n3/Loja 1", 22),
+        ]);
+        app.folder_credentials.insert("Filiais".into(), credential("comum"));
+        app.folder_credentials.insert("@n2".into(), credential("n2-g"));
+        app.folder_credentials.insert("@n2/Loja 1".into(), credential("own-1"));
+        app.folder_credentials.insert("@n2/Loja 2".into(), credential("comum"));
+        app.folder_credentials.insert("@n3".into(), credential("n3-g"));
+        app.normalize();
+        assert_eq!(vault_ids(&app, "n2"), ["group-n2-g", "group-own-1"]);
+    }
+
+    #[test]
+    fn a_connection_changed_here_shows_adjusted_and_goes_back_to_the_team() {
+        let mut base =
+            cat(vec![Connection { inherit: true, ..conn("a", "Rede", 22) }, conn("b", "Rede", 22)]);
+        let credential = |id: &str, user: &str| GroupCredential {
+            id: id.into(),
+            user: user.into(),
+            host_keys: Some(crate::prefs::HostKeys::AcceptNew),
+            ..Default::default()
+        };
+        base.folder_credentials.insert(String::new(), credential("n2-g", "root"));
+        base.normalize();
+        let mut local = base.clone();
+        local.connections[1].favorite = true;
+        // A credential of one's own on the team root gives another login,
+        // vault and host keys: not a change of the connections.
+        local.folder_credentials.insert(String::new(), credential("own-1", "suporte"));
+        local.normalize();
+        assert_eq!(local.get("a").unwrap().ssh.user, "suporte");
+        assert!(!adjusted(&base, &local, "a") && !adjusted(&base, &local, "b"));
+        local.connections[1].ssh.port = 2201;
+        assert!(adjusted(&base, &local, "b"));
+        let shown = Connection { folder: "@n2/Rede".into(), ..local.connections[1].clone() };
+        let back = reverted(&base, &shown).unwrap();
+        assert_eq!((back.ssh.port, back.folder.as_str(), back.favorite), (22, "@n2/Rede", true));
+    }
+
+    #[test]
+    fn the_personal_copies_of_team_machines_leave_with_their_empty_groups() {
+        let mut app = cat(vec![
+            Connection { favorite: true, last_used: Some(7), ..conn("p1", "Lojas/Loja 1", 22) },
+            Connection { host: "192.0.2.99".into(), ..conn("p2", "Lojas/Loja 2", 22) },
+            Connection { host: "192.0.2.50".into(), ..conn("p5", "Lojas/Loja 2", 2200) },
+            Connection { host: "192.0.2.50".into(), ..conn("p3", "Outra", 22) },
+            conn("p4", "Mantida", 22),
+        ]);
+        app.folder_credentials.insert(
+            "Mantida".into(),
+            GroupCredential { id: "m".into(), user: "root".into(), ..Default::default() },
+        );
+        let mut team = cat(vec![
+            conn("t1", "Loja 1", 22),
+            Connection { host: "192.0.2.50".into(), ..conn("t2", "A", 22) },
+            Connection { host: "192.0.2.50".into(), ..conn("t3", "B", 2222) },
+        ]);
+        team.normalize();
+        attach(&mut app, "n2", &team);
+        // p1 and p4 share the host of t1; p3 that of t2 and t3, told apart
+        // by the port; p5 has that host on a port of none of them.
+        let pairs = duplicates(&app, "n2");
+        assert_eq!(
+            pairs,
+            [("p1".into(), "t1".into()), ("p3".into(), "t2".into()), ("p4".into(), "t1".into())]
+        );
+        let removed = migrate(&mut app, &pairs);
+        assert_eq!(removed, ["p1", "p3", "p4"]);
+        let t1 = app.get("t1").unwrap();
+        assert_eq!((t1.favorite, t1.last_used), (true, Some(7)));
+        assert!(
+            app.folders.contains(&"Lojas/Loja 2".to_string()) && app.folders.contains(&"Lojas".to_string())
+        );
+        assert!(!app.folders.iter().any(|f| f == "Lojas/Loja 1" || f == "Outra"));
+        assert!(app.folders.contains(&"Mantida".to_string()), "its credential keeps it");
+    }
+
+    #[test]
     fn team_connections_follow_the_credential_of_the_team_root() {
         let mut app = Catalog::default();
         let mut shared = cat(vec![Connection { inherit: true, ..conn("t1", "Loja 1", 22) }]);
@@ -565,11 +809,13 @@ mod tests {
         let mut shared =
             cat(vec![Connection { favorite: true, last_used: Some(9), ..conn("a", "Rede", 22) }]);
         shared.view_only_folders.insert("Rede".into());
+        shared.publish.insert("Rede".into(), crate::team_publish::Publish::default());
         shared.save(&file).unwrap();
         let synced = sync(&team(&file), &dir.join("state"), &Catalog::default()).unwrap();
         let a = synced.merged.get("a").unwrap();
         assert_eq!((a.favorite, a.last_used), (false, None));
         assert!(synced.merged.view_only_folders.is_empty());
+        assert!(synced.merged.publish.is_empty(), "where whoever published it writes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

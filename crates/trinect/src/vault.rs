@@ -19,6 +19,9 @@ pub enum Secret {
     /// login, for that connection only. Apart from `SshPassword`, which may
     /// hold an old copy of the group's password.
     SshOwnPassword,
+    /// The password that opens the sealed group passwords of a team file;
+    /// never shown nor copied with a connection.
+    TeamPassword,
 }
 
 impl Secret {
@@ -32,6 +35,7 @@ impl Secret {
             Secret::SshPassword => "ssh",
             Secret::SshKeyPassphrase => "ssh-key",
             Secret::SshOwnPassword => "ssh-own",
+            Secret::TeamPassword => "team",
         }
     }
 }
@@ -143,6 +147,19 @@ fn apply_in(store: &impl Store, connection_id: &str, secret: Secret, change: &Ch
 
 pub fn delete_all(connection_id: &str) -> Result<(), String> {
     Secret::ALL.iter().try_for_each(|secret| apply(connection_id, *secret, &Change::Delete))
+}
+
+/// Copies the secrets of `from_id` that `to_id` lacks; what `to_id` has
+/// stays.
+pub fn copy_missing(from_id: &str, to_id: &str) -> Result<(), String> {
+    for secret in Secret::ALL {
+        if get(to_id, secret)?.is_none()
+            && let Some(password) = get(from_id, secret)?
+        {
+            apply(to_id, secret, &Change::Set(password))?;
+        }
+    }
+    Ok(())
 }
 
 /// Copies the saved secrets of a duplicated connection.

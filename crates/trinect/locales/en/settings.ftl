@@ -285,6 +285,47 @@ team-remove-text = { $count ->
    *[other] The catalog and its { $count } connections leave the sidebar.
 } Nothing changes at the source; you can add it again.
 team-legacy-removed = Team { $team } used a source Trinect no longer reads (git, sheet, command or CSV/JSON list) and left the sidebar. Ask whoever keeps the catalog for the address of the team file and add it again.
+team-password-title = Team password of { $team }
+team-password-text = The team file brings the group password sealed and comes signed. Type the team password, which whoever keeps the catalog passes on apart: it opens the passwords and checks that nobody changed the file on the way, and the team connections come in after it. It stays in the vault and is asked again only if it changes.
+team-password-changed = The team password kept in the vault no longer opens the file: whoever keeps the catalog changed it. Type the new one.
+team-password-hint = Team password
+team-password-later = Not now
+team-password-open = Open
+team-password-opening = Opening…
+team-password-wrong = Wrong team password. Nothing was saved.
+team-password-stored = Team password kept in the vault: the machines of { $team } use the group credential.
+import-password-title = Team password of { $path }
+import-password-text = The imported file brings sealed group passwords. Type the team password to keep them in the vault; the team password itself is not kept. Without it, the connections come in and the password is asked when connecting.
+import-password-stored = Group passwords kept in the vault.
+team-seal-damaged = the password sealed in the team file is damaged or was changed
+team-seal-tampered = the team file was changed after it was published, by hand or on the way; nothing of it came in. Whoever keeps the catalog publishes it again from Trinect.
+team-seal-missing = the team file came without a signature, but this team has a team password; nothing of it came in. Whoever keeps the catalog publishes it again with the team password.
+team-seal-short = The team password needs { $min } characters or more.
+team-seal-failed = could not seal the group password
+publish-menu = Publish for the team…
+publish-title = Publish { $group } for the team
+publish-note = The group becomes the team catalog: its subgroups show right under the team, and its credential holds for every machine. Whoever adds the address of the file in Settings > Catalog > Team catalogs only reads it; the app of the others never writes to it.
+publish-where = Where to write
+publish-to-path = A file on this computer or in a network folder
+publish-to-machine = A file on a machine of the catalog, over SFTP (e.g. the web server that serves the file)
+publish-pick-machine = Pick the machine
+publish-remote-hint = /var/www/html/trinect/team.toml
+publish-commands = Saved commands that go with it
+publish-password = Team password
+publish-password-hint = Pass it on to the others apart (in person or by message)
+publish-password-kept = Kept in the vault; type to change it
+publish-password-note = Seals the passwords of the group credentials in the file and signs the file: the app of the others refuses a file changed on the way. Without passwords in the group, it is optional.
+publish-password-confirm = Type the team password again
+publish-password-mismatch = The two team passwords are not the same.
+publish-path-hint = \\server\team\team.toml
+publish-go = Publish
+publish-running = Publishing…
+publish-needs-target = Pick where to write the file.
+publish-needs-password = Type the team password: the group passwords only go sealed.
+publish-done = { $count ->
+    [one] 1 connection
+   *[other] { $count } connections
+} of { $group } published to { $path }.
 team-remove = Remove
 team-add = Add team catalog…
 team-add-legend = Add team catalog
@@ -302,15 +343,15 @@ team-ro-left-out = { $count ->
     [one] 1 from the team (read-only) was left out.
    *[other] { $count } from the team (read-only) were left out.
 }
-team-ro-connection = Read-only: copy it to your catalog to change it.
+team-ro-connection = The group of a team connection is the team's: to change the group, copy it to your catalog.
 team-ro-group = Read-only: renaming, moving and deleting are up to who keeps the catalog.
 team-copied-note = Copied from the team catalog { $team }.
 team-copy-to-mine = Copy to my catalog
-team-menu-head = { $team }, read-only
+team-menu-head = { $team }, of the team
 team-copy-host = Copy host
 team-copied-host = Copied: { $host }
-team-view-data = View the data…
-team-ro-menu-hint = To change it, copy it to your catalog.
+team-view-data = Edit on this computer…
+team-ro-menu-hint = Moving and deleting stay with whoever keeps the catalog; for that, copy it to your catalog.
 team-copied-to-mine = { $name } copied to your catalog, in No group.
 team-open-all = Open all ({ $count })
 team-check-group = Check the group state ({ $count })
@@ -319,7 +360,24 @@ team-ro-short = Read-only.
 team-ro-group-hint = Renaming, moving and deleting are up to who keeps the catalog
 team-group-ro-hint = Read-only: comes from the team catalog
 team-form-title = Team connection
-team-form-ro = Read-only: comes from the team catalog { $team }. To change it, copy it to your catalog.
+team-form-local = Comes from the team catalog { $team }. What you change here holds on this computer only and stays at the next syncs; the rest follows the team. The group is the team's.
+team-form-adjusted = Adjusted locally: a field differs from the team catalog { $team } and holds on this computer only. The rest follows the team.
+team-form-revert = Back to the team's
+team-reverted = { $name } is back to the team catalog.
+team-revert-syncing = The team is updating right now. Try "Back to the team's" when it ends.
+team-migrate-title = Repeated connections in { $team }
+team-migrate-text = { $count ->
+    [one] 1 connection of yours has the host of one of the team.
+   *[other] { $count } connections of yours have the host of one of the team.
+} Remove yours? The favorite, the passwords of the connection, the picture and the layout go to the team one, and groups of yours left empty go too. Ctrl+Z undoes it.
+team-migrate-row = { $mine } ({ $group }) → { $theirs }
+team-migrate-more = and { $count } more
+team-migrate-keep = Keep mine
+team-migrate-remove = Remove mine
+team-migrated = { $count ->
+    [one] 1 connection of yours left
+   *[other] { $count } connections of yours left
+} for those of the team { $team }.
 settings-pane-connection = Connection
 settings-reconnect = When the connection drops
 settings-check-title = Machine state
