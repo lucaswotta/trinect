@@ -11,6 +11,8 @@ mod components;
 mod connection_form;
 mod credentials;
 mod detect;
+#[cfg(windows)]
+mod drag_out;
 mod failure;
 mod fonts;
 mod form;
