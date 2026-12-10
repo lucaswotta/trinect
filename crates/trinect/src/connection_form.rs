@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, vec2};
+use tokio::runtime::Handle;
 
 use crate::catalog::{
     Connection, CredentialAuth, Forward, GroupCredential, Services, clean_folder, group_credential,
     inherited_login, parse_tags,
 };
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::detect::{Detect, Found};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
@@ -27,6 +28,8 @@ use crate::vault::{Change, Secret};
 
 const MESSAGE_HEIGHT: f32 = 36.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extensions of the CA certificate the system window offers.
+const CERTIFICATES: &[&str] = &["pem", "crt", "cer"];
 /// A port field, `style="width:80px"` of the mockup.
 const FIELD_PORT: f32 = 80.0;
 /// Two lines of notes, as `textarea rows="2"`.
@@ -586,6 +589,7 @@ impl ConnectionForm {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
+        runtime: &Handle,
         folders: &[(String, String)],
         credentials: &BTreeMap<String, GroupCredential>,
     ) -> FormResult {
@@ -628,7 +632,7 @@ impl ConnectionForm {
                 let mut child = ui.new_child(
                     egui::UiBuilder::new().max_rect(pane).layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                self.pane_ui(&mut child, folders, pane);
+                self.pane_ui(&mut child, runtime, folders, pane);
                 ui.allocate_rect(body, Sense::hover());
                 if message {
                     result = self.message_ui(ui);
@@ -675,7 +679,13 @@ impl ConnectionForm {
         }
     }
 
-    fn pane_ui(&mut self, ui: &mut egui::Ui, folders: &[(String, String)], rect: egui::Rect) {
+    fn pane_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        runtime: &Handle,
+        folders: &[(String, String)],
+        rect: egui::Rect,
+    ) {
         egui::ScrollArea::vertical()
             .id_salt("editor-pane")
             .max_height(rect.height())
@@ -697,9 +707,9 @@ impl ConnectionForm {
                         // The `fieldset disabled` of the mockup: the data shows, nothing edits.
                         ui.add_enabled_ui(!self.read_only(), |ui| match self.pane {
                             Pane::General => self.general_ui(ui, folders),
-                            Pane::Ssh => self.ssh_ui(ui, folders),
+                            Pane::Ssh => self.ssh_ui(ui, runtime, folders),
                             Pane::Ports => self.ports_ui(ui),
-                            Pane::Vnc => self.vnc_ui(ui),
+                            Pane::Vnc => self.vnc_ui(ui, runtime),
                         });
                     });
             });
@@ -825,7 +835,7 @@ impl ConnectionForm {
         });
     }
 
-    fn ssh_ui(&mut self, ui: &mut egui::Ui, folders: &[(String, String)]) {
+    fn ssh_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, folders: &[(String, String)]) {
         if let Some((group, credential)) = self.group_credential() {
             let label = folders
                 .iter()
@@ -865,7 +875,7 @@ impl ConnectionForm {
                     components::form_hint(ui, &t!("editor-password-vault"));
                 }
                 Auth::Key => {
-                    self.key_file_row(ui);
+                    self.key_file_row(ui, runtime);
                     let hint = if self.is_new { t!("editor-passphrase-hint") } else { saved_hint.clone() };
                     secret_row(ui, &t!("editor-key-passphrase"), &mut self.secrets[2], &hint);
                 }
@@ -951,20 +961,27 @@ impl ConnectionForm {
             });
     }
 
-    /// "Arquivo da chave" with "Escolher…", which lists the private keys
-    /// of the keys folder.
-    fn key_file_row(&mut self, ui: &mut egui::Ui) {
+    /// "Arquivo da chave" with "Procurar…" and "Escolher…", which lists the
+    /// private keys of the keys folder.
+    fn key_file_row(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         components::form_label(ui, &t!("editor-key-file"));
         let error = self.error(Field::KeyFile).map(str::to_string);
         ui.horizontal(|ui| {
             let pick_width = 87.0;
-            let edit = egui::TextEdit::singleline(&mut self.draft.key_file)
-                .hint_text(
-                    egui::RichText::new(t!("editor-key-file-hint")).font(style::monospace(style::TEXT_BODY)),
-                )
-                .font(style::monospace(style::TEXT_BODY))
-                .desired_width(ui.available_width() - pick_width - style::SPACE_2);
-            let response = components::form_field(ui, edit, error.is_some());
+            let room = vec2(ui.available_width() - pick_width - style::SPACE_2, style::CONTROL_HEIGHT);
+            let response = ui
+                .allocate_ui(room, |ui| {
+                    components::path_field(
+                        ui,
+                        runtime,
+                        "editor-key-file",
+                        &mut self.draft.key_file,
+                        PathPick::File(&[]),
+                        Some(&t!("editor-key-file-hint")),
+                        error.is_some(),
+                    )
+                })
+                .inner;
             self.focus_and_clear(&response, Some(Field::KeyFile), false);
             let keys = private_keys();
             let pick = ui.add_enabled(!keys.is_empty(), components::button(t!("editor-key-pick")));
@@ -1161,7 +1178,7 @@ impl ConnectionForm {
         }
     }
 
-    fn vnc_ui(&mut self, ui: &mut egui::Ui) {
+    fn vnc_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         let saved_hint = if self.is_new { String::new() } else { t!("catalog-form-saved-hint") };
         let uses_ssh = self.draft.connection.services.uses_ssh_login();
         components::form_grid(ui, "editor-vnc", |ui| {
@@ -1176,11 +1193,18 @@ impl ConnectionForm {
                     .desired_width(f32::INFINITY)
             });
             secret_row(ui, &t!("catalog-form-password"), &mut self.secrets[0], &saved_hint);
-            self.text_row(ui, &t!("editor-vnc-ca"), None, false, |draft| {
-                egui::TextEdit::singleline(&mut draft.connection.vnc.ca_file)
-                    .hint_text(t!("editor-vnc-ca-hint"))
-                    .desired_width(f32::INFINITY)
-            });
+            components::form_label(ui, &t!("editor-vnc-ca"));
+            let response = components::path_field(
+                ui,
+                runtime,
+                "editor-vnc-ca",
+                &mut self.draft.connection.vnc.ca_file,
+                PathPick::File(CERTIFICATES),
+                Some(&t!("editor-vnc-ca-hint")),
+                false,
+            );
+            self.focus_and_clear(&response, None, false);
+            ui.end_row();
             if let Some(group) = self.credential_group() {
                 let label = group.replace('/', " / ");
                 if !uses_ssh {
@@ -1551,7 +1575,7 @@ impl GroupCredentialForm {
         &self.group
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> GroupCredentialResult {
+    pub fn show(&mut self, ctx: &egui::Context, runtime: &Handle) -> GroupCredentialResult {
         let mut result = GroupCredentialResult::Open;
         let title = t!("group-credential-title", group = self.label.as_str());
         let response = components::dialog(ctx, egui::Id::unique("group-credential"), style::DIALOG_M, |ui| {
@@ -1602,15 +1626,13 @@ impl GroupCredentialForm {
                         }
                         Auth::Key => {
                             components::form_label(ui, &t!("editor-key-file"));
-                            components::form_field(
+                            components::path_field(
                                 ui,
-                                egui::TextEdit::singleline(&mut self.key_file)
-                                    .hint_text(
-                                        egui::RichText::new(t!("editor-key-file-hint"))
-                                            .font(style::monospace(style::TEXT_BODY)),
-                                    )
-                                    .font(style::monospace(style::TEXT_BODY))
-                                    .desired_width(f32::INFINITY),
+                                runtime,
+                                "group-credential-key",
+                                &mut self.key_file,
+                                PathPick::File(&[]),
+                                Some(&t!("editor-key-file-hint")),
                                 false,
                             );
                             ui.end_row();

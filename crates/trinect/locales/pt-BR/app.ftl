@@ -410,3 +410,7 @@ close-title = Desconectar { $name }?
 close-stops = Desconectar interrompe:
 close-no-ask = Não perguntar de novo para esta sessão
 close-stay = Continuar conectado
+browse = Procurar…
+browse-file-title = Escolher arquivo
+browse-save-title = Salvar como
+browse-folder-title = Escolher pasta

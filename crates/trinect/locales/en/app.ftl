@@ -407,3 +407,7 @@ close-title = Disconnect { $name }?
 close-stops = Disconnecting stops:
 close-no-ask = Do not ask again for this session
 close-stay = Stay connected
+browse = Browse…
+browse-file-title = Choose a file
+browse-save-title = Save as
+browse-folder-title = Choose a folder

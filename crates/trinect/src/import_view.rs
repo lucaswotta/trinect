@@ -5,9 +5,10 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use tokio::runtime::Handle;
 
 use crate::catalog::{self, Catalog, Connection, Services};
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::i18n::t;
 use crate::import::{
     self, CsvTable, Entry, Field, Ignored, OnDuplicate, Outcome, Protocol, RangeError, Row, Source,
@@ -138,7 +139,7 @@ impl ImportWizard {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, catalog: &Catalog) -> Option<WizardAction> {
+    pub fn ui(&mut self, ctx: &egui::Context, runtime: &Handle, catalog: &Catalog) -> Option<WizardAction> {
         let mut action = None;
         let modal = components::dialog(ctx, egui::Id::unique("import-wizard"), WIDTH, |ui| {
             if components::dialog_header(ui, crate::icons::Icon::Import, &t!("import-title"), None, true) {
@@ -147,7 +148,7 @@ impl ImportWizard {
             components::dialog_body(ui, |ui| {
                 self.stepper(ui);
                 match self.step {
-                    Step::Source => self.source_ui(ui),
+                    Step::Source => self.source_ui(ui, runtime),
                     Step::Columns => self.columns_ui(ui),
                     Step::Preview => self.preview_ui(ui, catalog),
                     Step::Summary => {
@@ -238,7 +239,7 @@ impl ImportWizard {
 
     /// `importStep1`: the programs in a bordered list, then the file with
     /// its label in the 136 point column.
-    fn source_ui(&mut self, ui: &mut egui::Ui) {
+    fn source_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         let theme = crate::theme::current(ui.ctx());
         egui::Frame::NONE
             .stroke(egui::Stroke::new(style::STROKE_THIN, theme.border.color32()))
@@ -266,10 +267,8 @@ impl ImportWizard {
             });
         form_grid(ui, "import-source-form", |ui| {
             ui.label(t!("import-path"));
-            let field = egui::TextEdit::singleline(&mut self.path)
-                .font(style::monospace(style::TEXT_BODY))
-                .desired_width(f32::INFINITY);
-            components::field(ui, field, None);
+            let pick = source_pick(self.source);
+            components::path_field(ui, runtime, "import-path", &mut self.path, pick, None, false);
             ui.end_row();
             ui.label("");
             components::note(ui, &t!("import-path-hint", from = source_from(self.source)));
@@ -789,6 +788,21 @@ fn source_name(source: Source) -> String {
     }
 }
 
+/// What "Procurar…" asks for: the default of each source, a folder of
+/// sessions or the file of a program; PuTTY on Windows keeps its sessions
+/// in the registry, exported to a `.reg` file.
+fn source_pick(source: Source) -> PathPick {
+    match source {
+        Source::SshConfig => PathPick::File(&[]),
+        Source::Remmina => PathPick::Folder,
+        Source::MRemoteNg => PathPick::File(&["xml"]),
+        Source::Putty if cfg!(windows) => PathPick::File(&["reg"]),
+        Source::Putty => PathPick::Folder,
+        Source::MobaXterm => PathPick::File(&["ini"]),
+        Source::Csv => PathPick::File(&["csv"]),
+    }
+}
+
 fn source_from(source: Source) -> String {
     match source {
         Source::SshConfig => t!("import-from-ssh-config"),
@@ -1165,12 +1179,13 @@ mod tests {
 
     #[test]
     fn picking_csv_keeps_the_source_step_height() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let height = |source: Source| {
             let mut wizard = ImportWizard::new(source);
             let mut height = 0.0;
             frame(|ui| {
                 ui.set_width(WIDTH);
-                height = ui.scope(|ui| wizard.source_ui(ui)).response.rect.height();
+                height = ui.scope(|ui| wizard.source_ui(ui, runtime.handle())).response.rect.height();
             });
             height
         };
