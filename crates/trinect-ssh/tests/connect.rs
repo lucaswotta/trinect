@@ -141,6 +141,34 @@ async fn a_new_host_key_is_recorded_without_asking_and_a_changed_one_refused() {
     assert_eq!(std::fs::read_to_string(&config.known_hosts).unwrap(), moved, "the recorded key stays");
 }
 
+/// A host the system `ssh` knows by another key, never opened by Trinect:
+/// accept-new does not record the offered key on its own, the user is asked.
+#[tokio::test]
+async fn accept_new_asks_when_the_system_ssh_knows_another_key() {
+    let dir = TempDir::new("accept-new-system");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let port = start_server("host_a", ALL_METHODS).await;
+    let system = dir.0.join("system_known_hosts");
+    let other_key = std::fs::read_to_string(fixture("host_b.pub")).unwrap();
+    std::fs::write(&system, format!("[127.0.0.1]:{port} {other_key}")).unwrap();
+    let config = Config {
+        password: Some(PASSWORD.into()),
+        system_known_hosts: Some(system),
+        accept_new_host_keys: true,
+        ..config(port, &dir)
+    };
+
+    let refused = Connection::open(&config, prompt(false, Arc::clone(&asked))).await.err().unwrap();
+    assert!(matches!(refused, Error::HostKeyRejected(_)), "{refused}");
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    assert!(!config.known_hosts.exists(), "nothing recorded");
+
+    Connection::open(&config, prompt(true, Arc::clone(&asked))).await.unwrap();
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    let recorded = std::fs::read_to_string(&config.known_hosts).unwrap();
+    assert!(recorded.contains(&format!("[127.0.0.1]:{port} ssh-ed25519 ")), "{recorded}");
+}
+
 /// The wall opens several machines at once: each unknown host key waits in
 /// the app's queue, past the connect timeout, until its turn is answered.
 #[tokio::test]
