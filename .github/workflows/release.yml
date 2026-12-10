@@ -15,6 +15,7 @@ on:
       - about.toml
       - crates/trinect/assets/linux/**
       - crates/trinect/build.rs
+      - .cargo/**
   workflow_dispatch:
 
 permissions:
@@ -195,6 +196,36 @@ jobs:
           assert subsystem == 2, f"subsystem {subsystem}, expected 2 (GUI)"
           assert open(sys.argv[2], "rb").read() in exe, "icon not embedded"
           print("GUI subsystem, icon embedded")
+          EOF
+      - name: Check the linked runtime
+        run: |
+          # The C runtime is linked in (.cargo/config.toml): a Windows without
+          # the Visual C++ Redistributable has no VCRUNTIME140.dll to load.
+          python - target/release/trinect.exe <<'EOF'
+          import struct, sys
+          exe = open(sys.argv[1], "rb").read()
+          pe = struct.unpack_from("<I", exe, 0x3C)[0]
+          sections, = struct.unpack_from("<H", exe, pe + 6)
+          optional = pe + 24
+          optional_size, = struct.unpack_from("<H", exe, pe + 20)
+          # PE32+: the data directories start at 112; the imports are the 2nd.
+          imports_rva, = struct.unpack_from("<I", exe, optional + 112 + 8)
+          def offset(rva):
+              for n in range(sections):
+                  header = optional + optional_size + 40 * n
+                  size, address, _, raw = struct.unpack_from("<IIII", exe, header + 8)
+                  if address <= rva < address + size:
+                      return rva - address + raw
+              raise ValueError(f"RVA {rva:#x} is in no section")
+          names = []
+          descriptor = offset(imports_rva)
+          while (name_rva := struct.unpack_from("<I", exe, descriptor + 12)[0]) != 0:
+              start = offset(name_rva)
+              names.append(exe[start:exe.index(b"\0", start)].decode())
+              descriptor += 20
+          print("imports:", ", ".join(names))
+          runtime = [n for n in names if n.lower().startswith(("vcruntime", "msvcp", "api-ms-win-crt"))]
+          assert not runtime, f"links the C runtime as a DLL: {runtime}"
           EOF
       - name: Package
         env:
