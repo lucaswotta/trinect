@@ -235,7 +235,8 @@ jobs:
           # adapter on Windows, which checks the fall back to WARP.
           $logs = "$env:LOCALAPPDATA\trinect\logs"
           foreach ($backend in @('', 'metal')) {
-            $env:WGPU_BACKEND = $backend
+            # pwsh keeps an empty variable, and wgpu reads it as no backend.
+            if ($backend) { $env:WGPU_BACKEND = $backend } else { Remove-Item Env:WGPU_BACKEND -ErrorAction Ignore }
             if (Test-Path $logs) { Remove-Item -Recurse -Force $logs }
             $log = "$logs\trinect.log"
             $app = Start-Process target\release\trinect.exe -PassThru
@@ -248,8 +249,9 @@ jobs:
               Start-Sleep -Milliseconds 500
             }
             Get-Content $log
-            if ($backend -and -not (Select-String -Quiet -Path $log -Pattern 'renderer Wgpu: ')) {
-              throw "WGPU_BACKEND='$backend': the first renderer did not fail"
+            $wgpuFailed = Select-String -Quiet -Path $log -Pattern 'renderer Wgpu: '
+            if ([bool]$backend -ne [bool]$wgpuFailed) {
+              throw "WGPU_BACKEND='$backend': wgpu failed: $([bool]$wgpuFailed)"
             }
             Stop-Process -Id $app.Id
             $app.WaitForExit()
