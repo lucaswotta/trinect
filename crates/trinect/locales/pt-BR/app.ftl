@@ -237,6 +237,24 @@ app-check-scope-all = de todas as conexões
 app-check-scope-group = de { $group }
 app-check-empty = Nada para verificar aqui.
 app-check-cancelled = Verificação cancelada: { $done } de { $total } prontas.
+app-check-pictures = { $taken ->
+    [one] { $taken } imagem atualizada.
+   *[other] { $taken } imagens atualizadas.
+}
+app-check-pictures-missed = { $taken ->
+    [one] { $taken } imagem atualizada
+   *[other] { $taken } imagens atualizadas
+}; { $missed ->
+    [one] { $missed } falhou
+   *[other] { $missed } falharam
+}: { $reasons }.
+app-check-pictures-host-key = Para a chave de host, abra a máquina uma vez e aceite a chave, ou escolha "Aceitar e gravar" em Configurações > Conexão.
+app-picture-no-secret = { $count } sem senha ou credencial
+app-picture-host-key = { $count } com chave de host desconhecida ou mudada
+app-picture-login-refused = { $count } com login SSH recusado
+app-picture-vnc-refused = { $count } com senha VNC recusada
+app-picture-no-reply = { $count } sem resposta a tempo
+app-picture-other = { $count } por outro motivo (ver o log)
 
 session-jump-hint = SSH, SFTP e o túnel do VNC passam pelo salto { $jump } ({ $host }:{ $port }). Se o salto cair, esta sessão cai junto.
 session-vnc-tunnel = VNC pelo túnel SSH
