@@ -15,6 +15,8 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::catalog::Connection;
+use crate::failure;
+use crate::i18n::t;
 use crate::prefs::Preferences;
 use crate::snapshot::Snapshot;
 use crate::target::{Jump, Secrets, Target};
@@ -134,30 +136,132 @@ pub async fn tcp_probe(probe: Probe, port: u16) -> bool {
     opened
 }
 
+/// Why a screen gave no picture, as the notice at the end of the round
+/// groups them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureError {
+    /// No password, passphrase or credential to log in with, as when the
+    /// group credential the machine inherits was never saved.
+    NoSecret,
+    /// An SSH or VNC host key never accepted here, which nobody is there
+    /// to accept, or one that changed.
+    HostKey,
+    LoginRefused,
+    /// The VNC server refused the password.
+    VncRefused,
+    /// The host, the VNC server or its first picture did not come in time.
+    NoReply,
+    Other,
+}
+
+impl PictureError {
+    const ALL: [PictureError; 6] = [
+        PictureError::NoSecret,
+        PictureError::HostKey,
+        PictureError::LoginRefused,
+        PictureError::VncRefused,
+        PictureError::NoReply,
+        PictureError::Other,
+    ];
+
+    fn of_ssh(error: &trinect_ssh::Error) -> Self {
+        use trinect_ssh::{Attempt, Error};
+        let refused = |attempt: &Attempt| {
+            matches!(
+                attempt,
+                Attempt::PasswordRefused | Attempt::KeyboardInteractiveRefused | Attempt::KeyRefused(_)
+            )
+        };
+        match error {
+            Error::Jump { source, .. } => Self::of_ssh(source),
+            Error::KeyNeedsPassphrase => PictureError::NoSecret,
+            // Nothing of this connection was offered for the server to refuse.
+            Error::AuthFailed { tried, .. } if !tried.iter().any(refused) => PictureError::NoSecret,
+            error => Self::of(failure::Reason::of_ssh(error)),
+        }
+    }
+
+    fn of(reason: failure::Reason) -> Self {
+        use failure::Reason;
+        match reason {
+            Reason::PasswordMissing => PictureError::NoSecret,
+            Reason::HostKey => PictureError::HostKey,
+            Reason::SshLogin => PictureError::LoginRefused,
+            Reason::PasswordRefused | Reason::GroupPasswordRefused => PictureError::VncRefused,
+            Reason::VncNoReply | Reason::Closed | Reason::NoRoute => PictureError::NoReply,
+            Reason::Other => PictureError::Other,
+        }
+    }
+
+    fn counted(self, count: usize) -> String {
+        match self {
+            PictureError::NoSecret => t!("app-picture-no-secret", count = count),
+            PictureError::HostKey => t!("app-picture-host-key", count = count),
+            PictureError::LoginRefused => t!("app-picture-login-refused", count = count),
+            PictureError::VncRefused => t!("app-picture-vnc-refused", count = count),
+            PictureError::NoReply => t!("app-picture-no-reply", count = count),
+            PictureError::Other => t!("app-picture-other", count = count),
+        }
+    }
+}
+
+/// The notice of a round with pictures: how many came and, for the
+/// others, how many by each reason, the most frequent first.
+pub fn pictures_notice(taken: usize, missed: &[(String, PictureError)]) -> String {
+    if missed.is_empty() {
+        return t!("app-check-pictures", taken = taken);
+    }
+    let mut counts: Vec<(PictureError, usize)> = PictureError::ALL
+        .into_iter()
+        .map(|reason| (reason, missed.iter().filter(|(_, error)| *error == reason).count()))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let reasons = counts.iter().map(|(reason, count)| reason.counted(*count)).collect::<Vec<_>>().join(", ");
+    let mut text = t!("app-check-pictures-missed", taken = taken, missed = missed.len(), reasons = reasons);
+    if counts.iter().any(|(reason, _)| *reason == PictureError::HostKey) {
+        text = format!("{text} {}", t!("app-check-pictures-host-key"));
+    }
+    text
+}
+
 /// Opens a VNC session only to read one picture of the screen and closes
 /// it. Nothing goes to the server: no key, pointer or clipboard. Unknown
 /// host keys are refused, since nobody is there to be asked, unless
-/// "Chave de host nova" records them; any failure gives `None`, which
-/// keeps the picture the grid had.
-pub async fn grab_screen(screen: Screen) -> Option<Snapshot> {
+/// "Chave de host nova" records them. A failure keeps the picture the grid
+/// had and goes to the log with the machine and the reason.
+pub async fn grab_screen(screen: Screen) -> Result<Snapshot, PictureError> {
     let Screen { connection, jump, prefs } = screen;
+    let (id, host) = (connection.id.clone(), connection.host.clone());
     let loaded = tokio::task::spawn_blocking(move || {
         let (secrets, _) = Secrets::load(&connection.id, &connection.inherited_vaults);
         Target::from_connection(&connection, &prefs, secrets, jump).map(|target| (target, prefs))
     });
-    let (target, prefs) = loaded.await.ok()?.ok()?;
-    grab_target(&target, &prefs).await
+    let picture = match loaded.await {
+        Ok(Ok((target, prefs))) => grab_target(&target, &prefs, PICTURE_TIMEOUT).await,
+        Ok(Err(error)) => Err((PictureError::Other, error)),
+        Err(error) => Err((PictureError::Other, error.to_string())),
+    };
+    picture.map_err(|(error, detail)| {
+        log::warn!("picture {id} {host}: {error:?}: {detail}");
+        error
+    })
 }
 
-/// `grab_screen` once the secrets are read.
-async fn grab_target(target: &Target, prefs: &Preferences) -> Option<Snapshot> {
+/// `grab_screen` once the secrets are read; the error comes with the
+/// message of the library, for the log.
+async fn grab_target(
+    target: &Target,
+    prefs: &Preferences,
+    wait: Duration,
+) -> Result<Snapshot, (PictureError, String)> {
     let known_hosts = prefs.known_hosts_path();
     let quality = prefs.thumbnail_quality.params();
     let refuse: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { false }));
     let link = match target.ssh.as_ref().filter(|_| target.tunnel) {
         Some(config) => {
             let link = Arc::new(trinect_ssh::Link::new(config.clone(), refuse.clone()));
-            link.connection().await.ok()?;
+            link.connection().await.map_err(|error| (PictureError::of_ssh(&error), error.to_string()))?;
             Some(link)
         }
         None => None,
@@ -176,17 +280,22 @@ async fn grab_target(target: &Target, prefs: &Preferences) -> Option<Snapshot> {
             on_update.notify_one();
         }
     };
-    let session = crate::open_vnc(target, link, options, on_event, trust).await.ok()?;
-    tokio::time::timeout(PICTURE_TIMEOUT, updated.notified()).await.ok()?;
+    let session = crate::open_vnc(target, link, options, on_event, trust)
+        .await
+        .map_err(|failed| (PictureError::of(failed.reason), failed.message))?;
+    tokio::time::timeout(wait, updated.notified())
+        .await
+        .map_err(|_| (PictureError::NoReply, format!("{wait:?}")))?;
     let framebuffer = session.framebuffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (width, height) = (usize::from(framebuffer.width()), usize::from(framebuffer.height()));
-    Some(Snapshot::from_framebuffer(framebuffer.rgba(), width, height, crate::snapshot::now()))
+    Ok(Snapshot::from_framebuffer(framebuffer.rgba(), width, height, crate::snapshot::now()))
 }
 
 pub enum Event {
     Started(String),
     Finished(String, CheckResult),
     Screen(String, Snapshot),
+    NoScreen(String, PictureError),
 }
 
 /// Tests every probe, at most `max` at a time, the ports of one probe
@@ -202,7 +311,7 @@ pub async fn run_round<P, F, G, H>(
     P: Fn(Probe, u16) -> F + Send + Sync + 'static,
     F: Future<Output = bool> + Send,
     G: Fn(Screen) -> H + Send + Sync + 'static,
-    H: Future<Output = Option<Snapshot>> + Send,
+    H: Future<Output = Result<Snapshot, PictureError>> + Send,
 {
     let permits = Arc::new(Semaphore::new(max.max(1)));
     let probe_port = Arc::new(probe_port);
@@ -222,10 +331,12 @@ pub async fn run_round<P, F, G, H>(
             }
             let find = |port: Option<u16>| port.map(|p| answered.iter().any(|&(q, ok)| q == p && ok));
             let state = state_of(find(probe.ssh_port), find(probe.other_port));
-            if let Some(screen) = probe.screen.filter(|_| state != CheckState::Down)
-                && let Some(snapshot) = grab(screen).await
-            {
-                let _ = events.send(Event::Screen(probe.id.clone(), snapshot));
+            if let Some(screen) = probe.screen.filter(|_| state != CheckState::Down) {
+                let event = match grab(screen).await {
+                    Ok(snapshot) => Event::Screen(probe.id.clone(), snapshot),
+                    Err(error) => Event::NoScreen(probe.id.clone(), error),
+                };
+                let _ = events.send(event);
             }
             drop(permit);
             let result = CheckResult { state, at: unix_now(), ports: answered };
@@ -267,6 +378,11 @@ pub struct Round {
     pub scope: Scope,
     pub total: usize,
     pub done: usize,
+    /// The round also takes the pictures of the screens.
+    pub screens: bool,
+    /// Pictures taken, and the screens that gave none with the reason.
+    pub taken: usize,
+    pub missed: Vec<(String, PictureError)>,
     events: Receiver<Event>,
     task: JoinHandle<()>,
 }
@@ -315,7 +431,8 @@ impl Checker {
         let (sender, events) = mpsc::channel();
         let total = probes.len();
         let task = runtime.spawn(run_round(probes, MAX_PARALLEL, tcp_probe, grab_screen, sender));
-        self.round = Some(Round { scope, total, done: 0, events, task });
+        self.round =
+            Some(Round { scope, total, done: 0, screens, taken: 0, missed: Vec::new(), events, task });
         true
     }
 
@@ -330,6 +447,9 @@ impl Checker {
     /// Takes the results that arrived; returns the round that just ended.
     pub fn poll(&mut self) -> Option<Round> {
         let round = self.round.as_mut()?;
+        // Read before the drain: the task sends nothing once it is over, so
+        // the drain takes the last of its events and none is left behind.
+        let task_over = round.task.is_finished();
         while let Ok(event) = round.events.try_recv() {
             match event {
                 Event::Started(id) => {
@@ -340,10 +460,14 @@ impl Checker {
                     self.results.insert(id, result);
                     round.done += 1;
                 }
-                Event::Screen(id, snapshot) => self.screens.push((id, snapshot)),
+                Event::Screen(id, snapshot) => {
+                    round.taken += 1;
+                    self.screens.push((id, snapshot));
+                }
+                Event::NoScreen(id, error) => round.missed.push((id, error)),
             }
         }
-        if round.done >= round.total || round.task.is_finished() && round.events.try_recv().is_err() {
+        if round.done >= round.total || task_over {
             self.running.clear();
             return self.round.take();
         }
@@ -461,12 +585,13 @@ mod tests {
         assert_eq!(old, Preferences { auto_reconnect: false, ..Preferences::default() });
     }
 
-    async fn no_screen(_: Screen) -> Option<Snapshot> {
-        None
+    async fn no_screen(_: Screen) -> Result<Snapshot, PictureError> {
+        Err(PictureError::Other)
     }
 
     /// Screens that answer get their picture; one that is down is not
-    /// opened, and a grab that fails sends nothing, so the old picture stays.
+    /// opened, and a grab that fails sends its reason instead of a picture,
+    /// so the old picture stays.
     #[tokio::test]
     async fn round_takes_pictures_of_the_screens_that_answer() {
         let screen = |id: &str| {
@@ -485,12 +610,10 @@ mod tests {
         let grab = move |screen: Screen| {
             asked.lock().unwrap().push(screen.connection.id.clone());
             async move {
-                (screen.connection.id == "up").then(|| Snapshot {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![0; 4],
-                    taken: 7,
-                })
+                match screen.connection.id == "up" {
+                    true => Ok(Snapshot { width: 1, height: 1, rgba: vec![0; 4], taken: 7 }),
+                    false => Err(PictureError::NoSecret),
+                }
             }
         };
         let (sender, events) = mpsc::channel();
@@ -499,18 +622,21 @@ mod tests {
             .try_iter()
             .filter_map(|event| match event {
                 Event::Screen(id, snapshot) => Some(format!("{id}@{}", snapshot.taken)),
+                Event::NoScreen(id, error) => Some(format!("{id}:{error:?}")),
                 _ => None,
             })
             .collect();
-        assert_eq!(pictures, ["up@7"]);
+        assert_eq!(pictures.len(), 2, "{pictures:?}");
+        assert!(pictures.contains(&"up@7".to_string()) && pictures.contains(&"broken:NoSecret".to_string()));
         let mut asked = grabbed.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, ["broken", "up"]);
     }
 
     /// A VNC server of 8x8 that sends one gray picture, without password,
-    /// and returns the types of the messages the client sent.
-    async fn fake_vnc_server() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+    /// and returns the types of the messages the client sent. Without
+    /// `picture` it never sends one.
+    async fn fake_vnc_server(picture: bool) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -548,7 +674,7 @@ mod tests {
                 if stream.read_exact(&mut skipped).await.is_err() {
                     break;
                 }
-                if kind == 3 && !answered {
+                if kind == 3 && !answered && picture {
                     answered = true;
                     let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 0];
                     update.extend(std::iter::repeat_n(0x80, 8 * 8 * 4));
@@ -564,7 +690,7 @@ mod tests {
     /// reads: no key, pointer or clipboard message reaches the server.
     #[tokio::test]
     async fn grab_reads_one_picture_and_sends_no_input() {
-        let (port, server) = fake_vnc_server().await;
+        let (port, server) = fake_vnc_server(true).await;
         let mut connection = named("tela", "127.0.0.1");
         connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: false };
         connection.vnc.tunnel = false;
@@ -572,7 +698,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trinect-grab-{}", std::process::id()));
         let prefs = Preferences { known_hosts: Some(dir.join("known_hosts")), ..Preferences::default() };
         let target = Target::from_connection(&connection, &prefs, Secrets::default(), None).unwrap();
-        let snapshot = grab_target(&target, &prefs).await.expect("a picture");
+        let snapshot = grab_target(&target, &prefs, PICTURE_TIMEOUT).await.expect("a picture");
         assert_eq!((snapshot.width, snapshot.height), (8, 8));
         assert_eq!(&snapshot.rgba[..3], &[0x80, 0x80, 0x80]);
         let kinds = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
@@ -602,7 +728,8 @@ mod tests {
 
         let ask = Preferences { known_hosts: Some(known_hosts.clone()), ..Preferences::default() };
         let target = Target::from_connection(&connection, &ask, secrets(), None).unwrap();
-        assert!(grab_target(&target, &ask).await.is_none());
+        let refused = grab_target(&target, &ask, PICTURE_TIMEOUT).await.err().map(|(error, _)| error);
+        assert_eq!(refused, Some(PictureError::HostKey));
         assert!(!known_hosts.exists());
 
         let accept = Preferences { host_keys: crate::prefs::HostKeys::AcceptNew, ..ask };
@@ -613,6 +740,129 @@ mod tests {
         let recorded = std::fs::read_to_string(&known_hosts).unwrap();
         assert!(recorded.contains(&format!("[127.0.0.1]:{ssh_port} ")), "{recorded}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A VNC server that asks for the VNC password (security type 2) and
+    /// refuses any answer.
+    async fn fake_vnc_refusing() -> u16 {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"RFB 003.008\n").await.unwrap();
+            stream.read_exact(&mut [0u8; 12]).await.unwrap();
+            stream.write_all(&[1, 2]).await.unwrap();
+            // A client without a password may close here.
+            if stream.read_u8().await.is_err() {
+                return;
+            }
+            stream.write_all(&[7u8; 16]).await.unwrap();
+            if stream.read_exact(&mut [0u8; 16]).await.is_err() {
+                return;
+            }
+            let reason = b"Authentication failed";
+            let mut result = 1u32.to_be_bytes().to_vec();
+            result.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+            result.extend_from_slice(reason);
+            let _ = stream.write_all(&result).await;
+        });
+        port
+    }
+
+    fn screen_on(port: u16) -> Connection {
+        let mut connection = named("tela", "127.0.0.1");
+        connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: false };
+        connection.vnc.tunnel = false;
+        connection.vnc.port = port;
+        connection
+    }
+
+    /// Each reason a picture did not come is told apart: no VNC password,
+    /// the password refused, no picture in time.
+    #[tokio::test]
+    async fn a_grab_that_fails_says_why() {
+        let prefs = Preferences::default();
+        let reason = |target: Target, wait| async move {
+            grab_target(&target, &Preferences::default(), wait).await.err().map(|(error, _)| error)
+        };
+
+        let target =
+            Target::from_connection(&screen_on(fake_vnc_refusing().await), &prefs, Secrets::default(), None)
+                .unwrap();
+        assert_eq!(reason(target, PICTURE_TIMEOUT).await, Some(PictureError::NoSecret));
+
+        let secrets = Secrets { vnc_password: Some("errada".into()), ..Secrets::default() };
+        let target =
+            Target::from_connection(&screen_on(fake_vnc_refusing().await), &prefs, secrets, None).unwrap();
+        assert_eq!(reason(target, PICTURE_TIMEOUT).await, Some(PictureError::VncRefused));
+
+        let (port, _server) = fake_vnc_server(false).await;
+        let target = Target::from_connection(&screen_on(port), &prefs, Secrets::default(), None).unwrap();
+        assert_eq!(reason(target, Duration::from_millis(200)).await, Some(PictureError::NoReply));
+    }
+
+    /// A tunnel with no password to log in with: the group credential was
+    /// never saved, the case of the report.
+    #[tokio::test]
+    async fn a_tunnel_without_a_secret_is_told_apart_from_a_refused_login() {
+        use crate::ports::ssh_server::{ALL_METHODS, PASSWORD, USER, start_server};
+        let ssh_port = start_server("host_a", ALL_METHODS).await;
+        let mut connection = screen_on(5900);
+        connection.services.ssh = true;
+        connection.vnc.tunnel = true;
+        connection.ssh.port = ssh_port;
+        connection.ssh.user = USER.into();
+        let dir = std::env::temp_dir().join(format!("trinect-grab-no-secret-{}", std::process::id()));
+        let prefs = Preferences {
+            known_hosts: Some(dir.join("known_hosts")),
+            host_keys: crate::prefs::HostKeys::AcceptNew,
+            ..Preferences::default()
+        };
+        async fn reason(
+            connection: &Connection,
+            prefs: &Preferences,
+            secrets: Secrets,
+        ) -> (PictureError, String) {
+            let target = Target::from_connection(connection, prefs, secrets, None).unwrap();
+            grab_target(&target, prefs, PICTURE_TIMEOUT).await.expect_err("no picture")
+        }
+        let (error, detail) = reason(&connection, &prefs, Secrets::default()).await;
+        assert_eq!(error, PictureError::NoSecret, "{detail}");
+        let wrong = Secrets { ssh_password: Some("errada".into()), ..Secrets::default() };
+        let (error, detail) = reason(&connection, &prefs, wrong).await;
+        assert_eq!(error, PictureError::LoginRefused, "{detail}");
+        assert!(!detail.contains("errada") && !detail.contains(PASSWORD), "{detail}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_errors_become_the_reasons_of_the_notice() {
+        use trinect_ssh::{Attempt, Error};
+        let failed = |tried| Error::AuthFailed { user: "ops".into(), tried };
+        let of = |error: &Error| PictureError::of_ssh(error);
+        assert_eq!(of(&failed(vec![Attempt::AgentNotSet, Attempt::NoCredentials])), PictureError::NoSecret);
+        assert_eq!(of(&failed(vec![Attempt::AgentKeysRefused])), PictureError::NoSecret);
+        assert_eq!(of(&failed(vec![Attempt::PasswordRefused])), PictureError::LoginRefused);
+        assert_eq!(of(&Error::KeyNeedsPassphrase), PictureError::NoSecret);
+        assert_eq!(of(&Error::HostKeyRejected("pdv".into())), PictureError::HostKey);
+        let jump =
+            Error::Jump { via: "bastion:22".into(), source: Box::new(Error::HostKeyRejected("b".into())) };
+        assert_eq!(of(&jump), PictureError::HostKey);
+        assert_eq!(of(&Error::Timeout("pdv:22".into())), PictureError::NoReply);
+    }
+
+    #[test]
+    fn the_notice_counts_the_pictures_and_groups_the_failures() {
+        assert_eq!(pictures_notice(512, &[]), "512 imagens atualizadas.");
+        let mut missed = vec![("a".to_string(), PictureError::NoReply)];
+        missed.extend((0..3).map(|index| (format!("s{index}"), PictureError::NoSecret)));
+        assert_eq!(
+            pictures_notice(1, &missed),
+            "1 imagem atualizada; 4 falharam: 3 sem senha ou credencial, 1 sem resposta a tempo."
+        );
+        let host_key = pictures_notice(0, &[("k".to_string(), PictureError::HostKey)]);
+        assert!(host_key.contains("1 falhou") && host_key.contains("Aceitar e gravar"), "{host_key}");
     }
 
     /// A screen that does not answer gives no picture, so the grid keeps
@@ -628,7 +878,8 @@ mod tests {
         connection.vnc.port = port;
         let prefs = Preferences::default();
         let target = Target::from_connection(&connection, &prefs, Secrets::default(), None).unwrap();
-        assert!(grab_target(&target, &prefs).await.is_none());
+        let missed = grab_target(&target, &prefs, PICTURE_TIMEOUT).await.err().map(|(error, _)| error);
+        assert_eq!(missed, Some(PictureError::NoReply));
     }
 
     /// A fake server that keeps each connection until the client closes it.
@@ -673,7 +924,7 @@ mod tests {
             .try_iter()
             .filter_map(|event| match event {
                 Event::Finished(_, result) => Some(result),
-                Event::Started(_) | Event::Screen(..) => None,
+                Event::Started(_) | Event::Screen(..) | Event::NoScreen(..) => None,
             })
             .collect();
         assert_eq!(finished.len(), 20);

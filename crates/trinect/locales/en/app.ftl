@@ -237,6 +237,21 @@ app-check-scope-all = of every connection
 app-check-scope-group = of { $group }
 app-check-empty = Nothing to check here.
 app-check-cancelled = Check cancelled: { $done } of { $total } done.
+app-check-pictures = { $taken ->
+    [one] { $taken } picture updated.
+   *[other] { $taken } pictures updated.
+}
+app-check-pictures-missed = { $taken ->
+    [one] { $taken } picture updated
+   *[other] { $taken } pictures updated
+}; { $missed } failed: { $reasons }.
+app-check-pictures-host-key = For the host key, open the machine once and accept its key, or pick "Accept and record" in Settings > Connection.
+app-picture-no-secret = { $count } without password or credential
+app-picture-host-key = { $count } with an unknown or changed host key
+app-picture-login-refused = { $count } with the SSH login refused
+app-picture-vnc-refused = { $count } with the VNC password refused
+app-picture-no-reply = { $count } without an answer in time
+app-picture-other = { $count } for another reason (see the log)
 
 session-jump-hint = SSH, SFTP and the VNC tunnel go through the jump { $jump } ({ $host }:{ $port }). If the jump drops, this session drops with it.
 session-vnc-tunnel = VNC through the SSH tunnel

@@ -3401,13 +3401,18 @@ impl Trinect {
     /// automatic one would open connections to every machine of a large
     /// catalog without the user asking.
     fn check_tick(&mut self, ctx: &egui::Context) {
-        self.checker.poll();
+        let ended = self.checker.poll();
         for (id, snapshot) in self.checker.take_screens() {
             if let Err(error) = self.gallery.save(&id, &snapshot) {
                 let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or(id);
                 let text = t!("app-snapshot-error", name = name, error = error.to_string());
                 self.notices.push(NoticeKind::Error, text, None, Instant::now());
             }
+        }
+        if let Some(round) = ended.filter(|round| round.screens) {
+            let kind = if round.missed.is_empty() { NoticeKind::Info } else { NoticeKind::Warn };
+            let text = port_check::pictures_notice(round.taken, &round.missed);
+            self.notices.push(kind, text, None, Instant::now());
         }
         self.catalog_view.checks = self.checker.view();
         if self.checker.is_running() {
