@@ -19,6 +19,9 @@ serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
 directories = "6.0"
 rfd = "0.17"
+# Already built by egui-winit; reads the files copied in the file manager
+# for Ctrl+V on the VNC screen, which egui's clipboard does not.
+arboard = { version = "3.7", default-features = false }
 # Already built by epaint; writes the last screen of each connection.
 png = "0.18"
 # Local date and hour of a kept screen ("imagem de hoje 14:32").

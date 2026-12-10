@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !session.rect_counts().iter().any(|(code, _)| *code >= 0) {
         match tokio::time::timeout_at(deadline, events.recv()).await? {
-            Some(Event::FramebufferUpdated | Event::CursorChanged) => {}
+            Some(Event::FramebufferUpdated | Event::CursorChanged | Event::Files(_)) => {}
             other => return Err(format!("expected a framebuffer update, got {other:?}").into()),
         }
     }

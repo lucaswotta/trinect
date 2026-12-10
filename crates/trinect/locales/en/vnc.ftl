@@ -128,3 +128,36 @@ wall-remove = Take { $name } off the wall (disconnects this screen)
 wall-ssh-error = SSH: { $error }
 wall-closed-by-server = Connection closed by the server
 wall-error-with-vault = { $error } ({ $vault })
+
+vnc-files-hint = Files of the remote computer: send and download over VNC
+vnc-files-menu = Files of the remote computer
+vnc-files-title = Files
+vnc-files-title-via = Files ({ $channel })
+vnc-files-close = Close the files panel
+vnc-files-unsupported = This VNC server does not take files. Only UltraVNC and TightVNC move files over VNC; for the others, use the SFTP of an SSH connection.
+vnc-files-refused = The VNC server has file transfer turned off, or the session logged in view only. Turn transfer on in the server's options or use the SFTP of an SSH connection.
+vnc-files-no-folders = { $count ->
+    [one] The folder { $name } was not sent: VNC sends files, not folders. Use SFTP for folders.
+   *[other] { $count } folders were not sent: VNC sends files, not folders. Use SFTP for folders.
+}
+vnc-files-drop = Drop to send to { $folder }
+vnc-files-send = Send files…
+vnc-files-send-hint = Files can also be dragged onto the screen or pasted with Ctrl+V
+vnc-files-send-title = Send to { $folder }
+vnc-files-up = Up one folder
+vnc-files-refresh = Refresh
+vnc-files-home = the server's Desktop
+vnc-files-drives = Drives
+vnc-files-empty = Empty folder
+vnc-files-list-failed = Could not open the folder: { $error }
+vnc-files-open-hint = Open the folder
+vnc-files-download-hint = Download to the downloads folder
+vnc-files-transfers = Transfers
+vnc-files-clear = Clear
+vnc-files-sent = Sent to { $folder }
+vnc-files-received = Done, { $size } in the downloads folder
+vnc-files-rejected = the server refused the file
+vnc-files-inaccessible = the server does not let this folder be read
+vnc-files-lost = the VNC connection dropped
+vnc-files-no-answer = the server did not answer
+vnc-files-too-large = the folder has too many items to list

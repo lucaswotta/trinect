@@ -17,6 +17,7 @@ use trinect_ssh::sftp::{self, Entry, EntryKind, Sftp, Stamp};
 use trinect_ssh::transfer::{self, Direction, JobState, Request};
 use trinect_ssh::{Link, Transfers};
 
+pub use edit::open_with_system;
 use edit::{Edit, EditState};
 pub use tree::Sort;
 use tree::{COLUMNS, Listing, Note, Owners, Row, Selection, chain};
@@ -357,11 +358,7 @@ impl SftpColumn {
         let (tx, rx) = channel();
         let repaint = ctx.clone();
         let transfers = Transfers::start(Arc::clone(&link), &runtime, move || repaint.request_repaint());
-        let download_dir = directories::UserDirs::new()
-            .and_then(|dirs| {
-                dirs.download_dir().map(Path::to_path_buf).or_else(|| Some(dirs.home_dir().to_path_buf()))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
+        let download_dir = download_dir();
         static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let edit_dir = edit::session_dir();
@@ -2074,6 +2071,14 @@ impl SftpColumn {
         let dropped: Vec<PathBuf> =
             dropped.into_iter().filter(|path| !lies_under(path, &self.edit_dir)).collect();
         let Some(dir) = self.target_dir() else { return };
+        // Where the system tells where the drop is, the VNC screen takes
+        // the files dropped on it.
+        let ctx = ui.ctx();
+        if crate::vnc_files::drop_point(ctx)
+            .is_some_and(|point| crate::vnc_files::over_vnc_screen(ctx, point))
+        {
+            return;
+        }
         if hovering {
             let painter = ui
                 .ctx()
@@ -2817,6 +2822,15 @@ fn local_name(name: &str, windows: bool) -> Option<String> {
     }
 }
 
+/// The user's downloads folder, or the home folder without one.
+pub fn download_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|dirs| {
+            dirs.download_dir().map(Path::to_path_buf).or_else(|| Some(dirs.home_dir().to_path_buf()))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// `dir/name`, or `dir/name (2).ext` and so on when it exists or is in
 /// `queued`. A name whose `.part` exists is taken too: the download would
 /// overwrite that file.
@@ -2972,7 +2986,7 @@ fn transfers_max_height(below_path: f32) -> f32 {
     (below_path / 3.0).max(0.0)
 }
 
-fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     human_size_in(crate::i18n::locale(), bytes)
 }
 
