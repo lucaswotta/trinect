@@ -571,12 +571,13 @@ impl Catalog {
         write_atomically(path, &self.to_toml())
     }
 
-    /// Adds the imported connections. One with an id already here, or
-    /// with the same host in the same group, takes the file's version and
-    /// is counted so the user is told; favorite and last use stay of this
-    /// person. Group colors, group credentials and SFTP folders come where
-    /// this catalog has none of its own; a saved command of the same name
-    /// takes the file's version. Groups of a team stay with the team.
+    /// Adds the imported connections. One with an id already here, or else
+    /// one that was here before with the same host and ports in the same
+    /// group, takes the file's version and is counted so the user is told;
+    /// favorite and last use stay of this person. Group colors, group
+    /// credentials and SFTP folders come where this catalog has none of
+    /// its own; a personal saved command of the same name takes the file's
+    /// version. Groups of a team stay with the team.
     pub fn import(&mut self, other: Catalog) -> Imported {
         let personal = |folder: &str| crate::team::team_id(folder).is_none();
         let connections: Vec<Connection> =
@@ -597,24 +598,34 @@ impl Catalog {
             self.folder_sftp.entry(folder).or_insert(start);
         }
         for command in other.commands.into_iter().filter(|command| personal(&command.scope)) {
-            match self.commands.iter_mut().find(|current| current.name == command.name) {
+            let same = |current: &SavedCommand| personal(&current.scope) && current.name == command.name;
+            match self.commands.iter_mut().find(|current| same(current)) {
                 Some(current) => *current = command,
                 None => self.commands.push(command),
             }
         }
+        // The host match looks only at what was here before the import and
+        // was not matched yet: two machines of the file on one host (two
+        // containers, say) would otherwise end as one.
+        let before = self.connections.len();
+        let mut matched = std::collections::HashSet::new();
         for mut connection in connections {
-            let same_machine = |current: &Connection| {
-                current.id == connection.id
-                    || (!connection.host.trim().is_empty()
-                        && current.host.trim().eq_ignore_ascii_case(connection.host.trim())
-                        && clean_folder(&current.folder) == clean_folder(&connection.folder))
-            };
-            match self
+            let by_id = self
                 .connections
-                .iter_mut()
-                .find(|current| personal(&current.folder) && same_machine(current))
-            {
+                .iter()
+                .position(|current| personal(&current.folder) && current.id == connection.id);
+            let same_machine = |current: &Connection| {
+                personal(&current.folder)
+                    && !matched.contains(&current.id)
+                    && !connection.host.trim().is_empty()
+                    && current.host.trim().eq_ignore_ascii_case(connection.host.trim())
+                    && (current.ssh.port, current.vnc.port) == (connection.ssh.port, connection.vnc.port)
+                    && clean_folder(&current.folder) == clean_folder(&connection.folder)
+            };
+            let found = by_id.or_else(|| self.connections[..before].iter().position(same_machine));
+            match found.map(|index| &mut self.connections[index]) {
                 Some(current) => {
+                    matched.insert(current.id.clone());
                     connection.id = current.id.clone();
                     connection.favorite = current.favorite;
                     connection.last_used = current.last_used;
@@ -1435,6 +1446,37 @@ mod tests {
         assert_eq!((first.id.as_str(), first.favorite, first.last_used), (mine.id.as_str(), true, Some(5)));
         assert_eq!(catalog.connections[1].last_used, None);
         assert_eq!(catalog.commands[0].command, "df -h");
+    }
+
+    #[test]
+    fn two_machines_of_a_file_on_one_host_stay_two() {
+        let mut first = machine("Container A", "Docker", &[]);
+        first.ssh.port = 2201;
+        let mut second = machine("Container B", "Docker", &[]);
+        second.ssh.port = 2202;
+        let file = Catalog { connections: vec![first, second], ..Catalog::default() };
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.import(file.clone()), Imported { count: 2, replaced: 0 });
+        assert_eq!(catalog.connections.len(), 2);
+        // Again, as the export of this very catalog: nothing new.
+        let exported = Catalog { connections: catalog.connections.clone(), ..Catalog::default() };
+        assert_eq!(catalog.import(exported), Imported { count: 2, replaced: 0 });
+        let names: Vec<_> = catalog.connections.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Container A", "Container B"]);
+    }
+
+    #[test]
+    fn an_imported_command_leaves_a_team_command_of_the_same_name_alone() {
+        let team = SavedCommand {
+            name: "Disco".into(),
+            command: "df".into(),
+            scope: "@n2".into(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog { commands: vec![team.clone()], ..Catalog::default() };
+        let mine = SavedCommand { name: "Disco".into(), command: "df -h".into(), ..Default::default() };
+        catalog.import(Catalog { commands: vec![mine.clone()], ..Catalog::default() });
+        assert_eq!(catalog.commands, [team, mine]);
     }
 
     #[test]

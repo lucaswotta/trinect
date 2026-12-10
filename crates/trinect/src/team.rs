@@ -126,11 +126,15 @@ pub fn shared(connection: &Connection) -> Connection {
 /// login from the credential of its group, which may be one set here.
 fn adjustable(connection: &Connection) -> Connection {
     let mut adjustable = shared(connection);
-    if adjustable.inherit {
+    if adjustable.inherit && !adjustable.inherited_vaults.is_empty() {
         adjustable.ssh.user.clear();
         adjustable.ssh.key_file = None;
         adjustable.ssh.jump.clear();
     }
+    // Worked out from the group credentials, which may be one set here.
+    adjustable.inherited_vaults.clear();
+    adjustable.group_forwards.clear();
+    adjustable.group_host_keys = None;
     adjustable
 }
 
@@ -156,10 +160,10 @@ pub fn reverted(base: &Catalog, current: &Connection) -> Option<Connection> {
     })
 }
 
-/// The personal connections with the host of a connection of team
-/// `team`, each with that one: offered to leave when one joins the team.
-/// With more than one of the team on that host, the one with the same
-/// ports; none when that does not tell them apart.
+/// The personal connections with the host and ports of a connection of
+/// team `team`, each with that one: offered to leave when one joins the
+/// team. Two containers on one host differ by the port; none when the
+/// team has more than one such connection.
 pub fn duplicates(catalog: &Catalog, team: &str) -> Vec<(String, String)> {
     let theirs: Vec<&Connection> =
         catalog.connections.iter().filter(|connection| team_id(&connection.folder) == Some(team)).collect();
@@ -168,21 +172,17 @@ pub fn duplicates(catalog: &Catalog, team: &str) -> Vec<(String, String)> {
         .iter()
         .filter(|mine| team_id(&mine.folder).is_none() && !mine.host.trim().is_empty())
         .filter_map(|mine| {
+            let ports = |c: &Connection| (c.ssh.port, c.vnc.port);
             let same: Vec<&Connection> = theirs
                 .iter()
                 .copied()
                 .filter(|team| team.host.trim().eq_ignore_ascii_case(mine.host.trim()))
+                .filter(|team| ports(team) == ports(mine))
                 .collect();
-            let found = match same.as_slice() {
-                [one] => Some(*one),
-                _ => {
-                    let ports = |c: &Connection| (c.ssh.port, c.vnc.port);
-                    let matching: Vec<&Connection> =
-                        same.iter().copied().filter(|team| ports(team) == ports(mine)).collect();
-                    (matching.len() == 1).then(|| matching[0])
-                }
-            }?;
-            Some((mine.id.clone(), found.id.clone()))
+            match same.as_slice() {
+                [found] => Some((mine.id.clone(), found.id.clone())),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -665,12 +665,23 @@ mod tests {
 
     #[test]
     fn a_connection_changed_here_shows_adjusted_and_goes_back_to_the_team() {
-        let base = cat(vec![Connection { inherit: true, ..conn("a", "Rede", 22) }, conn("b", "Rede", 22)]);
+        let mut base =
+            cat(vec![Connection { inherit: true, ..conn("a", "Rede", 22) }, conn("b", "Rede", 22)]);
+        let credential = |id: &str, user: &str| GroupCredential {
+            id: id.into(),
+            user: user.into(),
+            host_keys: Some(crate::prefs::HostKeys::AcceptNew),
+            ..Default::default()
+        };
+        base.folder_credentials.insert(String::new(), credential("n2-g", "root"));
+        base.normalize();
         let mut local = base.clone();
         local.connections[1].favorite = true;
-        // A login the group credential set here gives is not a change of
-        // the connection.
-        local.connections[0].ssh.user = "suporte".into();
+        // A credential of one's own on the team root gives another login,
+        // vault and host keys: not a change of the connections.
+        local.folder_credentials.insert(String::new(), credential("own-1", "suporte"));
+        local.normalize();
+        assert_eq!(local.get("a").unwrap().ssh.user, "suporte");
         assert!(!adjusted(&base, &local, "a") && !adjusted(&base, &local, "b"));
         local.connections[1].ssh.port = 2201;
         assert!(adjusted(&base, &local, "b"));
@@ -684,6 +695,7 @@ mod tests {
         let mut app = cat(vec![
             Connection { favorite: true, last_used: Some(7), ..conn("p1", "Lojas/Loja 1", 22) },
             Connection { host: "192.0.2.99".into(), ..conn("p2", "Lojas/Loja 2", 22) },
+            Connection { host: "192.0.2.50".into(), ..conn("p5", "Lojas/Loja 2", 2200) },
             Connection { host: "192.0.2.50".into(), ..conn("p3", "Outra", 22) },
             conn("p4", "Mantida", 22),
         ]);
@@ -699,7 +711,7 @@ mod tests {
         team.normalize();
         attach(&mut app, "n2", &team);
         // p1 and p4 share the host of t1; p3 that of t2 and t3, told apart
-        // by the port.
+        // by the port; p5 has that host on a port of none of them.
         let pairs = duplicates(&app, "n2");
         assert_eq!(
             pairs,

@@ -149,6 +149,19 @@ pub fn delete_all(connection_id: &str) -> Result<(), String> {
     Secret::ALL.iter().try_for_each(|secret| apply(connection_id, *secret, &Change::Delete))
 }
 
+/// Copies the secrets of `from_id` that `to_id` lacks; what `to_id` has
+/// stays.
+pub fn copy_missing(from_id: &str, to_id: &str) -> Result<(), String> {
+    for secret in Secret::ALL {
+        if get(to_id, secret)?.is_none()
+            && let Some(password) = get(from_id, secret)?
+        {
+            apply(to_id, secret, &Change::Set(password))?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies the saved secrets of a duplicated connection.
 pub fn copy_all(from_id: &str, to_id: &str) -> Result<(), String> {
     for secret in Secret::ALL {

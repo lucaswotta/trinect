@@ -364,11 +364,12 @@ team-form-local = Comes from the team catalog { $team }. What you change here ho
 team-form-adjusted = Adjusted locally: a field differs from the team catalog { $team } and holds on this computer only. The rest follows the team.
 team-form-revert = Back to the team's
 team-reverted = { $name } is back to the team catalog.
+team-revert-syncing = The team is updating right now. Try "Back to the team's" when it ends.
 team-migrate-title = Repeated connections in { $team }
 team-migrate-text = { $count ->
     [one] 1 connection of yours has the host of one of the team.
    *[other] { $count } connections of yours have the host of one of the team.
-} Remove yours? The favorite, the picture and the layout go to the team one, and groups of yours left empty go too. Ctrl+Z undoes it.
+} Remove yours? The favorite, the passwords of the connection, the picture and the layout go to the team one, and groups of yours left empty go too. Ctrl+Z undoes it.
 team-migrate-row = { $mine } ({ $group }) → { $theirs }
 team-migrate-more = and { $count } more
 team-migrate-keep = Keep mine

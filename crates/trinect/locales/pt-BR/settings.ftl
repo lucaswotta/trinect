@@ -370,11 +370,12 @@ team-form-local = Vem do catálogo da equipe { $team }. O que você mudar aqui v
 team-form-adjusted = Ajustada localmente: algum campo difere do catálogo da equipe { $team } e vale só neste computador. O resto segue a equipe.
 team-form-revert = Voltar ao da equipe
 team-reverted = { $name } voltou ao catálogo da equipe.
+team-revert-syncing = A equipe está atualizando agora. Tente "Voltar ao da equipe" quando terminar.
 team-migrate-title = Conexões repetidas em { $team }
 team-migrate-text = { $count ->
     [one] 1 conexão sua tem o mesmo host de uma da equipe.
    *[other] { $count } conexões suas têm o mesmo host de uma da equipe.
-} Remover as suas? O favorito, a imagem e o layout passam para a da equipe, e grupos seus que ficarem vazios saem também. Ctrl+Z desfaz.
+} Remover as suas? O favorito, as senhas da conexão, a imagem e o layout passam para a da equipe, e grupos seus que ficarem vazios saem também. Ctrl+Z desfaz.
 team-migrate-row = { $mine } ({ $group }) → { $theirs }
 team-migrate-more = e mais { $count }
 team-migrate-keep = Manter as minhas

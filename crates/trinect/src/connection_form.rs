@@ -551,6 +551,11 @@ impl ConnectionForm {
         self.errors.iter().find(|(f, _)| *f == field).map(|(_, text)| text.as_str())
     }
 
+    /// The connection as it was when the editor opened.
+    pub fn initial(&self) -> &Connection {
+        &self.initial.connection
+    }
+
     /// The id of the connection being edited.
     pub fn id(&self) -> &str {
         &self.initial.connection.id
