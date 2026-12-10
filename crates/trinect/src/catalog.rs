@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::prefs::HostKeys;
 
@@ -123,8 +123,21 @@ pub struct GroupCredential {
     pub forwards: Vec<Forward>,
     /// "Chave de host nova" of the group and its subgroups, over the
     /// preference, so a catalog handed to a team comes with it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_host_keys")]
     pub host_keys: Option<HostKeys>,
+}
+
+/// The value is typed by hand in the file: one this version does not know
+/// leaves the group on the preference instead of failing the whole catalog.
+fn lenient_host_keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<HostKeys>, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    match value.try_into() {
+        Ok(host_keys) => Ok(Some(host_keys)),
+        Err(error) => {
+            log::warn!("folder_credential.host_keys: {error}");
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,6 +1601,36 @@ mod tests {
         let saved = catalog.to_toml();
         assert!(saved.contains("host_keys = \"accept-new\""), "{saved}");
         assert_eq!(Catalog::from_toml(&saved).unwrap(), catalog);
+    }
+
+    #[test]
+    fn an_unknown_host_keys_value_leaves_the_group_on_the_preference() {
+        let text = r#"
+            [folder_credential.Filiais]
+            user = "ops"
+            host_keys = "accept_new"
+
+            [folder_credential.Matriz]
+            host_keys = 1
+
+            [[connection]]
+            id = "a"
+            name = "Estação 301"
+            host = "192.0.2.1"
+            folder = "Filiais"
+
+            [[connection]]
+            id = "b"
+            name = "Servidor"
+            host = "192.0.2.2"
+            folder = "Matriz"
+        "#;
+        let catalog = Catalog::from_toml(text).unwrap();
+        assert_eq!(catalog.connections.len(), 2);
+        assert_eq!(catalog.folder_credentials["Filiais"].user, "ops");
+        assert_eq!(catalog.folder_credentials["Filiais"].host_keys, None);
+        assert_eq!(catalog.get("a").unwrap().group_host_keys, None);
+        assert_eq!(catalog.get("b").unwrap().group_host_keys, None);
     }
 
     #[test]
