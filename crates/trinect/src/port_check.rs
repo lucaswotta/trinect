@@ -447,6 +447,9 @@ impl Checker {
     /// Takes the results that arrived; returns the round that just ended.
     pub fn poll(&mut self) -> Option<Round> {
         let round = self.round.as_mut()?;
+        // Read before the drain: the task sends nothing once it is over, so
+        // the drain takes the last of its events and none is left behind.
+        let task_over = round.task.is_finished();
         while let Ok(event) = round.events.try_recv() {
             match event {
                 Event::Started(id) => {
@@ -464,7 +467,7 @@ impl Checker {
                 Event::NoScreen(id, error) => round.missed.push((id, error)),
             }
         }
-        if round.done >= round.total || round.task.is_finished() && round.events.try_recv().is_err() {
+        if round.done >= round.total || task_over {
             self.running.clear();
             return self.round.take();
         }
