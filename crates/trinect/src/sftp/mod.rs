@@ -240,6 +240,19 @@ enum Action {
     View(Entry),
     /// "Acompanhar log": a terminal tab runs the command.
     Follow(Entry),
+    /// A file dragged out of the window: downloaded first, then handed to
+    /// the system's drag.
+    DragOut(Entry),
+}
+
+/// The file of `DragOut` being downloaded while the button stays down.
+struct DragOut {
+    remote: String,
+    local: PathBuf,
+    job: u64,
+    /// The download failed: nothing is tried again until the button is
+    /// let go.
+    failed: bool,
 }
 
 /// A file shown read-only, as "Ver" reads it.
@@ -319,6 +332,7 @@ pub struct SftpColumn {
     download_dir: String,
     edit_dir: PathBuf,
     edits: Vec<Edit>,
+    drag_out: Option<DragOut>,
     /// Uploads already seen done, whose folders were read again.
     uploaded: HashSet<u64>,
     /// The folder of the catalog the tree opens in, instead of the home.
@@ -395,6 +409,7 @@ impl SftpColumn {
             download_dir: download_dir.display().to_string(),
             edit_dir,
             edits: Vec::new(),
+            drag_out: None,
             uploaded: HashSet::new(),
             start: None,
             catalog_group: None,
@@ -1292,6 +1307,7 @@ impl SftpColumn {
             self.apply(ui.ctx(), action);
         }
         self.files_from_system(ui, column);
+        self.poll_drag_out(ui.ctx());
         self.dialog_ui(ui.ctx());
         self.viewer_ui(ui.ctx());
     }
@@ -1809,7 +1825,15 @@ impl SftpColumn {
         }
         response.dnd_set_drag_payload(RemotePath(entry.path.clone()));
         if response.dragged() {
-            drag_label(ui.ctx(), &entry.name);
+            let drag = self.drag_out.as_ref().filter(|drag| drag.remote == entry.path);
+            if drag.is_some_and(|drag| !drag.failed) {
+                drag_label(ui.ctx(), &t!("sftp-drag-out-waiting", name = entry.name.as_str()));
+            } else {
+                drag_label(ui.ctx(), &entry.name);
+            }
+            if cfg!(windows) && entry.kind == EntryKind::File && drag.is_none() && left_window(ui.ctx()) {
+                actions.push(Action::DragOut(entry.clone()));
+            }
         }
         response.context_menu(|ui| {
             if selected && self.selection.len() > 1 {
@@ -1968,6 +1992,72 @@ impl SftpColumn {
             Action::CopyPath(path) => ctx.copy_text(path),
             Action::View(entry) => self.view(entry),
             Action::Follow(entry) => self.terminal_command = Some(follow_command(&entry.path)),
+            Action::DragOut(entry) => self.start_drag_out(entry),
+        }
+    }
+
+    /// A file dragged past the window's edge is downloaded to a folder of
+    /// its own under the session's copies, keeping its name for the place
+    /// it is dropped on.
+    fn start_drag_out(&mut self, entry: Entry) {
+        let Some(name) = safe_local_name(&entry.name) else {
+            self.error = Some(t!("sftp-unsafe-names", names = entry.path.as_str()));
+            return;
+        };
+        static DRAGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = DRAGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = self.edit_dir.join(format!("drag-{number}"));
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            let path = dir.display().to_string();
+            self.error =
+                Some(t!("sftp-create-local-failed", path = path.as_str(), error = error.to_string()));
+            return;
+        }
+        let local = dir.join(name);
+        let job = self.transfers.push(Request {
+            direction: Direction::Download,
+            local: local.clone(),
+            remote: entry.path.clone(),
+        });
+        self.drag_out = Some(DragOut { remote: entry.path, local, job, failed: false });
+    }
+
+    /// Hands the downloaded file to the system's drag while the button is
+    /// still down; a release before the download ends cancels it, since the
+    /// copy sits in a hidden folder that nobody else would use.
+    fn poll_drag_out(&mut self, ctx: &egui::Context) {
+        let Some(drag) = &mut self.drag_out else { return };
+        let held = ctx.input(|input| input.pointer.primary_down())
+            && egui::DragAndDrop::has_payload_of_type::<RemotePath>(ctx);
+        if !held {
+            let job = drag.job;
+            self.drag_out = None;
+            let finished =
+                self.transfers.jobs().into_iter().any(|found| found.id == job && found.state.is_finished());
+            if !finished {
+                self.transfers.cancel(job);
+            }
+            return;
+        }
+        let state = self.transfers.jobs().into_iter().find(|job| job.id == drag.job).map(|job| job.state);
+        match state {
+            Some(JobState::Done) if !drag.failed => {
+                let local = drag.local.clone();
+                self.drag_out = None;
+                #[cfg(windows)]
+                if let Err(error) = crate::drag_out::drag_files(&[local]) {
+                    self.error = Some(t!("sftp-drag-out-failed", error = error));
+                }
+                #[cfg(not(windows))]
+                let _ = local;
+                // The system's drag took the release of the button, which
+                // egui never sees.
+                ctx.stop_dragging();
+                egui::DragAndDrop::clear_payload(ctx);
+            }
+            Some(JobState::Failed(_) | JobState::Cancelled) | None => drag.failed = true,
+            Some(_) if drag.failed => {}
+            Some(_) => ctx.request_repaint_after(Duration::from_millis(100)),
         }
     }
 
@@ -1979,6 +2069,10 @@ impl SftpColumn {
                 input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect::<Vec<_>>(),
             )
         });
+        // A copy dragged out and let go over this window again goes nowhere,
+        // rather than over the file it came from.
+        let dropped: Vec<PathBuf> =
+            dropped.into_iter().filter(|path| !lies_under(path, &self.edit_dir)).collect();
         let Some(dir) = self.target_dir() else { return };
         if hovering {
             let painter = ui
@@ -2633,6 +2727,31 @@ fn home_short(path: &str) -> String {
     }
 }
 
+/// The pointer, held down on a dragged row, is past the window's edge.
+fn left_window(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.pointer.latest_pos().is_some_and(|pos| !input.viewport_rect().contains(pos)))
+}
+
+/// `path` lies under `folder`, also when the two are spelled apart: %TEMP%
+/// may come in 8.3 form (`C:\Users\NOMELO~1`) and a drop with the long name.
+fn lies_under(path: &Path, folder: &Path) -> bool {
+    if path.starts_with(folder) {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(folder)) {
+        (Ok(path), Ok(folder)) => path.starts_with(folder),
+        _ => false,
+    }
+}
+
+/// `rect` moved the least that puts it inside `window`.
+fn keep_inside(rect: egui::Rect, window: egui::Rect) -> egui::Rect {
+    rect.translate(egui::vec2(
+        (window.right() - rect.right()).min(0.0) + (window.left() - rect.left()).max(0.0),
+        (window.bottom() - rect.bottom()).min(0.0) + (window.top() - rect.top()).max(0.0),
+    ))
+}
+
 fn drag_label(ctx: &egui::Context, name: &str) {
     let Some(pointer) = ctx.pointer_latest_pos() else { return };
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2640,6 +2759,9 @@ fn drag_label(ctx: &egui::Context, name: &str) {
     let text =
         painter.layout_no_wrap(name.to_string(), style::proportional(style::TEXT_BODY), style::OVERLAY_TEXT);
     let rect = egui::Rect::from_min_size(pointer + egui::vec2(14.0, 6.0), text.size()).expand(style::SPACE_1);
+    // Past the window's edge, where a drag out waits for its download, the
+    // label would be cut away: it stays at the nearest edge inside.
+    let rect = keep_inside(rect, ctx.content_rect());
     painter.rect_filled(rect, style::RADIUS_M, style::OVERLAY_SCRIM_STRONG);
     painter.galley(rect.min + egui::Vec2::splat(style::SPACE_1), text, style::OVERLAY_TEXT);
 }
@@ -2902,6 +3024,28 @@ fn mode_string(mode: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_drag_label_past_the_edge_stays_inside_the_window() {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let label = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(120.0, 24.0));
+        assert_eq!(keep_inside(label(900.0, 650.0), window), label(680.0, 576.0));
+        assert_eq!(keep_inside(label(-40.0, -10.0), window), label(0.0, 0.0));
+        assert_eq!(keep_inside(label(100.0, 100.0), window), label(100.0, 100.0));
+    }
+
+    #[test]
+    fn a_copy_dropped_back_is_known_by_its_real_folder() {
+        let folder = std::env::temp_dir().join(format!("trinect-in-folder-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("drag-0")).unwrap();
+        let file = folder.join("drag-0").join("log.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let spelled_apart = folder.join("drag-0").join("..").join("drag-0").join("log.txt");
+        assert!(lies_under(&file, &folder));
+        assert!(lies_under(&spelled_apart, &folder.join(".")));
+        assert!(!lies_under(&std::env::temp_dir().join("other.txt"), &folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     use super::*;
 
     #[test]

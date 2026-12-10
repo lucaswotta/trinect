@@ -62,6 +62,15 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 x11-dl = "2.21"
 
 [target.'cfg(windows)'.dependencies]
+# Already built by wgpu; the shell's drag of files out of the SFTP tree,
+# which windows-sys cannot call (COM methods).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
