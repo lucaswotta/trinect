@@ -4,6 +4,8 @@
 -app-name = trinect
 
 app-no-config-dir = sem pasta de configuração: o catálogo não será salvo
+app-start-failed-title = { -app-name } não abriu
+app-start-failed = O { -app-name } não conseguiu abrir a janela neste computador. Último erro: { $error }. O log com os detalhes fica em { $folder }.
 app-font-missing = fonte { $font } não encontrada; o terminal usa a padrão
 app-catalog-not-saved = catálogo não salvo: { $error }
 app-settings-not-saved = configurações não salvas: { $error }

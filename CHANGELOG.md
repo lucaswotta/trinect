@@ -4,6 +4,11 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Corrigido
+
+- Windows: o app não abria em computadores sem o Visual C++ Redistributable, porque dependia do `VCRUNTIME140.dll`. O runtime C passa a ir dentro do `trinect.exe`.
+- A janela não abria, sem aviso, quando o wgpu escolhia uma placa de vídeo ou um driver que não conseguia usar. O app tenta agora outro modo de desenho: no Windows, o rasterizador por software do DirectX 12 (WARP), que funciona por Área de Trabalho Remota e com o driver de vídeo básico, e depois OpenGL 2 (glow). O log registra o modo usado, e se nenhum funcionar uma caixa de erro mostra o motivo e onde está o log.
+
 ## [1.0.0] - 2026-12-09
 
 Primeira versão estável. Pacotes: os mesmos da 0.0.1-beta, mais `SHA256SUMS.txt.sig`, a assinatura Ed25519 dos hashes que a atualização automática confere.
