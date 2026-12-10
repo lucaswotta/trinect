@@ -4,10 +4,35 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+## [1.1.0] - 2026-12-10
+
+### Adicionado
+
+- VNC: enviar e receber arquivos com servidores UltraVNC e TightVNC 2. Painel de arquivos ao lado da tela (ícone de pasta na barra ou no menu "…"): pasta remota, subir, atualizar, clique num arquivo baixa para Downloads, "Enviar arquivos…", andamento e cancelar. Arquivos colados com `Ctrl+V` também vão e, no Windows, arquivos soltos do Explorer sobre a tela. Um nome que já existe na pasta remota ganha "(2)"; nada é substituído. Outros servidores (RealVNC, TigerVNC) não transferem arquivos pelo VNC, e o painel diz isso. (#156)
+- SFTP (Windows): arrastar um arquivo da árvore para o Explorer, a Área de Trabalho ou outro programa. Ao passar da borda da janela o arquivo é baixado e, com o botão ainda pressionado, vira um arraste do Windows; soltar antes do fim do download cancela. (#64)
+- Equipe: "Publicar para a equipe…", no menu do grupo, grava o grupo como arquivo da equipe num caminho local ou de rede, ou por SFTP numa máquina do catálogo. As senhas da credencial do grupo vão seladas com a senha da equipe (PBKDF2-HMAC-SHA256 com 600 000 rodadas, ChaCha20-Poly1305) e o arquivo vai assinado; o colega digita a senha da equipe uma vez e ela fica no cofre. (#159)
+- Equipe: uma conexão da equipe pode ser ajustada neste computador (porta, usuário, serviços) sem virar cópia pessoal; o editor mostra "Ajustada localmente" e "Voltar ao da equipe". Ao entrar numa equipe, as conexões pessoais com o mesmo host podem ser removidas, levando favorito, imagem e layout para a da equipe.
+- Equipe: grupo de equipe aceita "Credenciais padrão do grupo…", para usar uma credencial própria no lugar da que veio no arquivo. (#157)
+- "Importar catálogo TOML…" soma ao catálogo atual um TOML do Trinect (o de "Exportar catálogo" ou o de uma equipe), por id ou por host no mesmo grupo, mantendo favoritos e último uso. (#162)
+- SSH: preferência "Chave de host nova" em Configurações > Conexão. "Aceitar e gravar" grava a chave de uma máquina nunca acessada sem perguntar, como `StrictHostKeyChecking=accept-new` do OpenSSH; uma chave diferente da gravada continua bloqueada. Também por grupo, com `host_keys = "accept-new"` em `[folder_credential."Grupo"]`. (#165)
+- Janela: minimizar, maximizar e fechar ficam na barra de abas, sem a barra de título do sistema; a parte vazia da barra move a janela e o duplo clique maximiza. (#155)
+- Botão "Procurar…" nos campos de arquivo e pasta (chave SSH, certificado da CA do VNC, importar e exportar catálogo, temas e comandos, importar de outros programas), com a janela de seleção do sistema. (#169)
+- SFTP: a fila de transferências vazia mostra o botão "Enviar arquivos…".
+
+### Alterado
+
+- Equipe: uma fonte só, o TOML do Trinect, lido de `http(s)://` ou de um caminho local ou de rede, e sincronizado ao abrir o app e por "Atualizar agora". Toda equipe é somente leitura no app. Credencial do grupo, pasta do SFTP do grupo e comandos salvos passam a vir no arquivo. (#158, #160)
+- Equipe: as fontes `git`, planilha CSV, comando e lista CSV/JSON por endereço saem; equipes configuradas assim são removidas ao abrir o app, com aviso. Equipes de pasta TOML continuam, como somente leitura.
+- Exportar um tema abre "Salvar como" com o nome do tema, em vez de gravar direto na pasta pessoal.
+
 ### Corrigido
 
 - Windows: o app não abria em computadores sem o Visual C++ Redistributable, porque dependia do `VCRUNTIME140.dll`. O runtime C passa a ir dentro do `trinect.exe`.
 - A janela não abria, sem aviso, quando o wgpu escolhia uma placa de vídeo ou um driver que não conseguia usar. O app tenta agora outro modo de desenho: no Windows, o rasterizador por software do DirectX 12 (WARP), que funciona por Área de Trabalho Remota e com o driver de vídeo básico, e depois OpenGL 2 (glow). O log registra o modo usado, e se nenhum funcionar uma caixa de erro mostra o motivo e onde está o log.
+- SFTP: recarregar depois que o servidor fechou o canal mostrava `SFTP: session closed` a cada clique; o canal é reaberto. (#166)
+- Catálogo: "Verificar tudo e atualizar as imagens" diz por que uma tela ficou sem imagem (sem senha ou credencial, chave de host, login recusado, sem resposta a tempo). (#163)
+- Configurações: rótulos de caixas de seleção e notas passavam da borda do painel. (#164)
+- Lateral: uma contagem de 3 dígitos ou mais cobria o cadeado da pasta da equipe. (#161)
 
 ## [1.0.0] - 2026-12-09
 
@@ -100,6 +125,7 @@ Primeira versão pública. Pacotes: `.deb`, AppImage e `.tar.gz` para Linux x86_
 
 Listadas no [README.md da 0.0.1-beta](https://github.com/lucaswotta/trinect/blob/v0.0.1-beta/README.md#limitações).
 
-[Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.0.0...HEAD
+[Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/lucaswotta/trinect/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/lucaswotta/trinect/compare/v0.0.1-beta...v1.0.0
 [0.0.1-beta]: https://github.com/lucaswotta/trinect/releases/tag/v0.0.1-beta
