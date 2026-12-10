@@ -469,9 +469,20 @@ pub enum PathPick {
 /// the path chosen, or `None` again when it was cancelled.
 type Picked = Arc<Mutex<Option<Option<PathBuf>>>>;
 
+/// The system window a `browse` button opened and the last pass that drew
+/// the button.
+#[derive(Clone)]
+struct Pending {
+    window: Picked,
+    drawn: u64,
+}
+
 /// `button`, which opens the system window for `pick` where `current`
 /// points, on `runtime` so the frame does not wait; the path chosen, on
 /// the frame it arrives. `id` keeps the windows of several buttons apart.
+/// The system window is not modal: a pass that does not draw the button
+/// means its field closed, and the answer is dropped so it cannot land in
+/// another field that reuses `id`.
 pub fn browse(
     ui: &mut Ui,
     button: Button,
@@ -481,16 +492,25 @@ pub fn browse(
     current: &str,
 ) -> Option<PathBuf> {
     let id = egui::Id::unique(("browse", id));
-    let window: Option<Picked> = ui.data(|data| data.get_temp(id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let pending: Option<Pending> = ui.data_mut(|data| {
+        let pending = data.get_temp(id);
+        data.remove::<Pending>(id);
+        pending
+    });
+    let window = pending.filter(|pending| pending.drawn + 1 >= pass).map(|pending| pending.window);
     let open = window.as_ref().is_some_and(|window| window.lock().expect("browse lock poisoned").is_none());
     let mut picked = None;
-    if let Some(window) = window.filter(|_| !open) {
-        ui.data_mut(|data| data.remove::<Picked>(id));
-        picked = window.lock().expect("browse lock poisoned").take().flatten();
+    if let Some(window) = window {
+        if open {
+            ui.data_mut(|data| data.insert_temp(id, Pending { window, drawn: pass }));
+        } else {
+            picked = window.lock().expect("browse lock poisoned").take().flatten();
+        }
     }
     if ui.add_enabled(!open, button).clicked() {
         let window = Picked::default();
-        ui.data_mut(|data| data.insert_temp(id, Arc::clone(&window)));
+        ui.data_mut(|data| data.insert_temp(id, Pending { window: Arc::clone(&window), drawn: pass }));
         let dialog = system_dialog(pick, current);
         let ctx = ui.ctx().clone();
         runtime.spawn(async move {
@@ -1405,29 +1425,70 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 mod tests {
     use super::*;
 
+    /// One pass that draws the `path_field` "test" over `path`, or nothing
+    /// when there is no `path`; whether the field changed.
+    fn draw_path_field(ctx: &egui::Context, runtime: &Handle, mut path: Option<&mut String>) -> bool {
+        let mut changed = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(path) = path.as_deref_mut() {
+                let pick = PathPick::File(&["toml"]);
+                changed = path_field(ui, runtime, "test", path, pick, None, false).changed();
+            }
+        });
+        output.textures_delta.clear();
+        changed
+    }
+
+    /// A pass that draws the field "test" over `path` and the system window
+    /// its button opens there.
+    fn open_system_window(ctx: &egui::Context, runtime: &Handle, path: &mut String) -> Picked {
+        draw_path_field(ctx, runtime, Some(path));
+        let window = Picked::default();
+        let pending = Pending { window: Arc::clone(&window), drawn: ctx.cumulative_pass_nr() - 1 };
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(("browse", "test")), pending));
+        window
+    }
+
+    fn answer(window: &Picked, chosen: Option<PathBuf>) {
+        *window.lock().unwrap() = Some(chosen);
+    }
+
     /// The system window answers from another thread: the field takes the
     /// path on the next frame and keeps its text when it was cancelled.
     #[test]
     fn path_field_takes_the_chosen_path_and_keeps_its_text_on_cancel() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
-        let answer = |path: &mut String, chosen: Option<PathBuf>| {
-            let window = Picked::new(Mutex::new(Some(chosen)));
-            ctx.data_mut(|data| data.insert_temp(egui::Id::unique(("browse", "test")), window));
-            let mut changed = false;
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let pick = PathPick::File(&["toml"]);
-                changed = path_field(ui, runtime.handle(), "test", path, pick, None, false).changed();
-            });
-            output.textures_delta.clear();
-            changed
-        };
         let mut path = String::from("~/a.toml");
-        assert!(!answer(&mut path, None));
+        let window = open_system_window(&ctx, runtime.handle(), &mut path);
+        assert!(!draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
+        answer(&window, None);
+        assert!(!draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
         assert_eq!(path, "~/a.toml");
+
+        let window = open_system_window(&ctx, runtime.handle(), &mut path);
+        assert!(!draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
         let chosen = PathBuf::from("b.toml");
-        assert!(answer(&mut path, Some(chosen.clone())));
+        answer(&window, Some(chosen.clone()));
+        assert!(draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
         assert_eq!(path, chosen.display().to_string());
+    }
+
+    /// Exporting the catalog, closing the dialog and opening Import, both
+    /// with the field "catalog-file", must not hand the import the path
+    /// chosen for the export.
+    #[test]
+    fn path_field_drops_the_answer_of_a_field_that_closed() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut path = String::from("~/export.toml");
+        let window = open_system_window(&ctx, runtime.handle(), &mut path);
+        draw_path_field(&ctx, runtime.handle(), None);
+        answer(&window, Some(PathBuf::from("chosen.toml")));
+        let mut path = String::from("~/import.toml");
+        assert!(!draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
+        assert!(!draw_path_field(&ctx, runtime.handle(), Some(&mut path)));
+        assert_eq!(path, "~/import.toml");
     }
 
     #[test]
