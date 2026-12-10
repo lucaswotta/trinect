@@ -57,6 +57,7 @@ mod update;
 mod vault;
 mod vnc_view;
 mod wall;
+mod window_chrome;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -210,7 +211,8 @@ fn native_options() -> eframe::NativeOptions {
             .with_app_id("io.github.lucaswotta.Trinect")
             .with_icon(app_icon())
             .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0]),
+            .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0])
+            .with_decorations(false),
         ..Default::default()
     }
 }
@@ -1467,7 +1469,8 @@ impl Trinect {
             .with_app_id("io.github.lucaswotta.Trinect")
             .with_icon(app_icon())
             .with_inner_size([place.width, place.height])
-            .with_min_inner_size([480.0, 320.0]);
+            .with_min_inner_size([480.0, 320.0])
+            .with_decorations(false);
         if let (Some(x), Some(y)) = (place.x, place.y) {
             builder = builder.with_position([x, y]);
         }
@@ -1478,19 +1481,19 @@ impl Trinect {
             egui::Panel::top(egui::Id::unique("wall-window-bar"))
                 .exact_size(style::TAB_BAR_HEIGHT)
                 .resizable(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme::current(ui.ctx()).panel.color32())
-                        .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
-                )
+                .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        if ui.add(components::button(t!("tab-menu-back")).icon(Icon::Home)).clicked() {
-                            *click = Some(TabClick::AttachWall);
-                        }
+                    window_chrome::title_bar(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.add_space(style::SPACE_3);
+                            if ui.add(components::button(t!("tab-menu-back")).icon(Icon::Home)).clicked() {
+                                *click = Some(TabClick::AttachWall);
+                            }
+                        });
                     });
                 });
             self.wall_body(ui);
+            window_chrome::resize_edges(ui.ctx());
         });
     }
 
@@ -3427,7 +3430,8 @@ impl Trinect {
         let away = self.away();
         let sessions = &self.sessions;
         let bar = BarView::main(sessions, &away, self.wall_tab(), numbers, Some(!self.catalog_view.rail));
-        let tabs = |ui: &mut egui::Ui| *click = tab_bar(ui, sessions, &bar);
+        let tabs =
+            |ui: &mut egui::Ui| *click = window_chrome::title_bar(ui, |ui| tab_bar(ui, sessions, &bar));
         let state = |id: &str| {
             sessions
                 .iter()
@@ -4141,7 +4145,8 @@ impl Trinect {
                 .with_app_id("io.github.lucaswotta.Trinect")
                 .with_icon(app_icon())
                 .with_inner_size([place.width, place.height])
-                .with_min_inner_size([480.0, 320.0]);
+                .with_min_inner_size([480.0, 320.0])
+                .with_decorations(false);
             if let (Some(x), Some(y)) = (place.x, place.y) {
                 builder = builder.with_position([x, y]);
             }
@@ -4168,6 +4173,7 @@ impl Trinect {
                 if self.windows[index].asking {
                     self.window_close_ui(&ctx, index, click);
                 }
+                window_chrome::resize_edges(&ctx);
             });
         }
     }
@@ -4452,6 +4458,7 @@ impl eframe::App for Trinect {
         // After the windows too: a tab moved out keeps its SFTP column.
         self.save_sftp_pin();
         self.dialogs_ui(&ctx);
+        window_chrome::resize_edges(&ctx);
         if let Some(click) = click {
             self.tab_click(&ctx, click);
         }
@@ -4558,7 +4565,7 @@ fn tab_bar_panel(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView, click:
         .resizable(false)
         .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
         .show(ui, |ui| {
-            if let Some(clicked) = tab_bar(ui, sessions, view) {
+            if let Some(clicked) = window_chrome::title_bar(ui, |ui| tab_bar(ui, sessions, view)) {
                 *click = Some(clicked);
             }
         });
