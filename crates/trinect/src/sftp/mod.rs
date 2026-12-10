@@ -2052,20 +2052,7 @@ impl SftpColumn {
         egui::ScrollArea::vertical().id_salt("sftp-jobs").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if jobs.is_empty() && self.edits.is_empty() {
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(if drops_arrive() {
-                                t!("sftp-transfers-empty")
-                            } else {
-                                t!("sftp-transfers-empty-wayland")
-                            })
-                            .size(style::TEXT_CAPTION)
-                            .color(theme.text_weak.color32()),
-                        )
-                        .wrap(),
-                    );
-                });
+                self.empty_queue_ui(ui);
             }
             let now = ui.input(|input| input.time);
             self.rates.retain(|id, _| jobs.iter().any(|job| job.id == *id && job.state == JobState::Running));
@@ -2090,6 +2077,33 @@ impl SftpColumn {
                 self.job_ui(ui, job);
             }
             self.edits_ui(ui);
+        });
+    }
+
+    /// `.empty` of the queue: one line and the button that picks files to
+    /// send where the tree's upload button would.
+    fn empty_queue_ui(&mut self, ui: &mut egui::Ui) {
+        let theme = theme::current(ui.ctx());
+        let text = if drops_arrive() { t!("sftp-transfers-empty") } else { t!("sftp-transfers-empty-pick") };
+        let dir = self.target_dir();
+        egui::Frame::NONE.inner_margin(egui::Margin::same(style::SPACE_3 as i8)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = style::SPACE_2;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text).size(style::TEXT_CAPTION).color(theme.text_weak.color32()),
+                    )
+                    .wrap(),
+                );
+                let button = components::button(t!("sftp-transfers-upload")).icon(Icon::Upload).small();
+                let response = ui.add_enabled(dir.is_some(), button);
+                if let Some(dir) = dir {
+                    let hint = t!("sftp-upload-to", dir = dir.as_str());
+                    if response.on_hover_text(hint).clicked() {
+                        self.pick_upload(dir, Pick::Files);
+                    }
+                }
+            });
         });
     }
 

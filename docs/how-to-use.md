@@ -43,7 +43,8 @@ To see two machines side by side, or keep a screen on another monitor, hold the 
 
 ## 3. SFTP
 
-- **Upload**: drag files from the file manager onto the tree (X11 and Windows), or use "Upload files to this folder…" in a folder's menu. The queue shows the progress, and an interrupted transfer resumes where it stopped.
+- **Upload**: drag files from the file manager onto the tree (X11 and Windows), use "Upload files to this folder…" in a folder's menu, or "Upload files…" in the empty queue. The queue shows the progress, and an interrupted transfer resumes where it stopped.
+- **Wayland**: in a Wayland session, files dropped from the file manager do not reach the window. Use "Upload files…", or start Trinect with `WAYLAND_DISPLAY=` (empty) so it uses XWayland, where dropping files works: `WAYLAND_DISPLAY= trinect`.
 - **Download**: "Download" saves to the downloads folder, "Download to…" asks for the folder, and "Open folder" in the queue shows the file.
 - **Open in the editor**: a double click on a file opens it in the system's program; when it is saved, Trinect uploads it again.
 - **Drag to the terminal**: an item of the tree dropped on the SSH column pastes its full path.
