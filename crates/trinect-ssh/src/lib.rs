@@ -158,6 +158,10 @@ pub struct Config {
     /// The system `ssh`'s `known_hosts`, read only: a key it already trusts
     /// is accepted without asking.
     pub system_known_hosts: Option<PathBuf>,
+    /// A host key never seen is recorded and accepted without asking, as
+    /// `StrictHostKeyChecking=accept-new`; a key that differs from the
+    /// recorded one is still refused.
+    pub accept_new_host_keys: bool,
     /// Covers TCP connect, key exchange and authentication, but not the time
     /// the user takes to answer the host key question.
     pub connect_timeout: Duration,
@@ -187,6 +191,7 @@ impl Config {
             use_agent: true,
             known_hosts: known_hosts::default_path().ok_or(Error::NoKnownHostsPath)?,
             system_known_hosts: known_hosts::system_path(),
+            accept_new_host_keys: false,
             connect_timeout: CONNECT_TIMEOUT,
             jump: None,
         })
@@ -213,6 +218,7 @@ struct ClientHandler {
     port: u16,
     known_hosts: PathBuf,
     system_known_hosts: Option<PathBuf>,
+    accept_new: bool,
     prompt: HostKeyPrompt,
     remote_forwards: forward::RemoteMap,
     /// Set once the user is asked, which lifts the handshake timeout.
@@ -248,6 +254,17 @@ impl client::Handler for ClientHandler {
             // still caught.
             HostKeyStatus::Unknown if self.trusted_by_system(key) => {
                 known_hosts::learn(&self.known_hosts, &self.host, self.port, key)?;
+                Ok(true)
+            }
+            HostKeyStatus::Unknown if self.accept_new => {
+                known_hosts::learn(&self.known_hosts, &self.host, self.port, key)?;
+                log::info!(
+                    "new host key of {}:{} recorded: {} {}",
+                    self.host,
+                    self.port,
+                    key.algorithm(),
+                    known_hosts::fingerprint(key)
+                );
                 Ok(true)
             }
             HostKeyStatus::Unknown => {
@@ -348,6 +365,7 @@ impl Connection {
             port: config.port,
             known_hosts: config.known_hosts.clone(),
             system_known_hosts: config.system_known_hosts.clone(),
+            accept_new: config.accept_new_host_keys,
             prompt,
             remote_forwards: remote_forwards.clone(),
             asked: Arc::clone(&asked),

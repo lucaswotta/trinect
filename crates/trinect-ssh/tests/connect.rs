@@ -118,6 +118,29 @@ async fn host_key_is_asked_once_and_refused_when_it_changes() {
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }
 
+/// accept-new: only the first key goes in without a question; a changed
+/// one is refused all the same.
+#[tokio::test]
+async fn a_new_host_key_is_recorded_without_asking_and_a_changed_one_refused() {
+    let dir = TempDir::new("accept-new");
+    let asked = Arc::new(AtomicUsize::new(0));
+
+    let port = start_server("host_a", ALL_METHODS).await;
+    let config = Config { password: Some(PASSWORD.into()), accept_new_host_keys: true, ..config(port, &dir) };
+    Connection::open(&config, prompt(false, Arc::clone(&asked))).await.unwrap();
+    let recorded = std::fs::read_to_string(&config.known_hosts).unwrap();
+    assert!(recorded.trim_start().starts_with(&format!("[127.0.0.1]:{port} ssh-ed25519 ")), "{recorded}");
+
+    let other_port = start_server("host_b", ALL_METHODS).await;
+    let moved = recorded.replace(&format!(":{port} "), &format!(":{other_port} "));
+    std::fs::write(&config.known_hosts, &moved).unwrap();
+    let config = Config { port: other_port, ..config };
+    let changed = Connection::open(&config, prompt(true, Arc::clone(&asked))).await.err().unwrap();
+    assert!(matches!(changed, Error::HostKeyChanged { .. }), "{changed}");
+    assert_eq!(asked.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read_to_string(&config.known_hosts).unwrap(), moved, "the recorded key stays");
+}
+
 /// The wall opens several machines at once: each unknown host key waits in
 /// the app's queue, past the connect timeout, until its turn is answered.
 #[tokio::test]
