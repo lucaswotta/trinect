@@ -2297,10 +2297,13 @@ mod tests {
         let (state, _) = vnc_test("RFB 004.001", &[2, 13, 128]);
         assert_eq!(state, ProbeState::Failed(crate::failure::proprietary_security(&[13, 128])));
 
+        // TightVNC 1.3 offers its own type alone.
         let (state, _) = vnc_test("RFB 003.008", &[1, 16]);
+        assert_eq!(state, ProbeState::Answered(t!("editor-test-answered", server = "RFB 3.8")));
+        let (state, _) = vnc_test("RFB 003.008", &[1, 17]);
         assert_eq!(
             state,
-            ProbeState::Failed(t!("editor-test-no-security", server = "RFB 3.8", types = "16"))
+            ProbeState::Failed(t!("editor-test-no-security", server = "RFB 3.8", types = "17"))
         );
 
         let (state, written) = vnc_test("RFB 003.003", &[0, 0, 0, 0, 0, 0, 0, 4, b'b', b'u', b's', b'y']);

@@ -55,6 +55,7 @@ mod theme;
 mod theme_editor;
 mod update;
 mod vault;
+mod vnc_files;
 mod vnc_view;
 mod wall;
 mod window_chrome;
@@ -1689,7 +1690,14 @@ impl Trinect {
                 self.notices.push(NoticeKind::Warn, text, None, Instant::now());
             }
             Event::CursorChanged => view.cursor_changed(),
+            Event::Files(event) => {
+                view.files.event(rfb, event);
+                for (kind, text) in view.files.take_notices() {
+                    self.notices.push(kind, text, None, Instant::now());
+                }
+            }
             Event::Reconnecting { attempt, error, delay } => {
+                view.files.reconnecting();
                 view.status = Some(lost_reason(&failure::vnc_error(&error)));
                 view.retry = Some((attempt, Instant::now() + delay));
             }
@@ -3703,6 +3711,11 @@ impl Trinect {
         }
         let SessionClick { head, action, stop, saved } =
             session_ui(ui, id, session, &meta, grab, self.prefs.release_key(), &terminal);
+        if let Some((_, view)) = &mut session.vnc {
+            for (kind, text) in view.files.take_notices() {
+                self.notices.push(kind, text, None, Instant::now());
+            }
+        }
         if let (Some(connection), Some(pin)) =
             (&tab.connection, session.sftp.as_mut().and_then(SftpColumn::take_start_pin))
         {
@@ -5376,6 +5389,7 @@ fn vnc_column(
                 bar::Slot::overflow(bar::SQUARE, 6),
                 bar::Slot::overflow(bar::SQUARE, 7),
                 bar::Slot::overflow(bar::SQUARE, 8),
+                bar::Slot::overflow(bar::SQUARE, 4),
             ];
             let mut shown = bar::fit(&slots, chip_width, ui.available_width(), gap);
             if !monitors {
@@ -5386,6 +5400,11 @@ fn vnc_column(
                 egui::Popup::menu(&more).show(|ui| {
                     vnc_more_menu(ui, &shown.hidden, &scale, vnc, view, name, &mut click);
                 });
+            }
+            if !shown.hidden[6]
+                && bar::button(ui, Icon::Folder, None, view.files.open, &t!("vnc-files-hint")).clicked()
+            {
+                view.files.open = !view.files.open;
             }
             if !shown.hidden[5]
                 && bar::button(ui, Icon::Camera, None, false, &t!("session-snapshot")).clicked()
@@ -5440,7 +5459,16 @@ fn vnc_column(
     if focus {
         bar.request_focus();
     }
+    let zone = ui.available_rect_before_wrap();
+    if view.files.open {
+        let panel = egui::Panel::right(egui::Id::unique(("vnc-files", name)))
+            .resizable(false)
+            .exact_size(vnc_files::PANEL_WIDTH)
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(style::SPACE_3));
+        panel.show(ui, |ui| view.files.ui(ui, vnc));
+    }
     view.show(ui, vnc, grab);
+    view.files.take_drops(ui, zone, vnc);
     click
 }
 
@@ -5490,6 +5518,9 @@ fn vnc_more_menu(
     }
     if hidden[5] && menu::item(ui, &t!("session-snapshot"), menu::Item::new(Icon::Camera)).clicked() {
         click.saved = Some(save_vnc_screen(vnc, name));
+    }
+    if hidden[6] && menu::check(ui, &t!("vnc-files-menu"), view.files.open).clicked() {
+        view.files.open = !view.files.open;
     }
 }
 

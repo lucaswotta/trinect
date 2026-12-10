@@ -5,6 +5,7 @@
 mod auth;
 mod client;
 mod encoding;
+mod files;
 mod framebuffer;
 pub mod keysym;
 mod ra2;
@@ -16,5 +17,6 @@ pub use client::{
 };
 pub use encoding::cursor::Cursor;
 pub use encoding::{Encoding, encoding_name};
+pub use files::{Channel, FileError, FileEvent, RemoteEntry, TransferId, free_name};
 pub use framebuffer::{Changes, Framebuffer, Rect, Screen};
 pub use vencrypt::TlsConfig;

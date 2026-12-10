@@ -5309,6 +5309,7 @@ name = "trinect"
 version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
+ "arboard",
  "chrono",
  "directories",
  "eframe",
