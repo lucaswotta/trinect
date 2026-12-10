@@ -248,7 +248,7 @@ jobs:
               Start-Sleep -Milliseconds 500
             }
             Get-Content $log
-            if ($backend -and -not (Select-String -Quiet -Path $log -Pattern 'renderer Wgpu failed')) {
+            if ($backend -and -not (Select-String -Quiet -Path $log -Pattern 'renderer Wgpu: ')) {
               throw "WGPU_BACKEND='$backend': the first renderer did not fail"
             }
             Stop-Process -Id $app.Id

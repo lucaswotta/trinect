@@ -188,7 +188,7 @@ fn main() -> ExitCode {
             // The panic hook has written the message and the backtrace.
             Err(payload) => panic_message(payload.as_ref()),
         };
-        log::error!("renderer {attempt:?} failed: {last_error}");
+        log::error!("renderer {attempt:?}: {last_error}");
         // The app was running: the failure is not one of drawing the first
         // frame, and another renderer would start it a second time.
         let state = startup.take();

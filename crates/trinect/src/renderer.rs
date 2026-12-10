@@ -37,7 +37,7 @@ impl Renderer {
                         .iter()
                         .find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu)
                         .cloned()
-                        .ok_or_else(|| "DX12 has no software adapter".to_owned())
+                        .ok_or_else(|| "WARP".to_owned())
                 };
                 setup.native_adapter_selector = Some(std::sync::Arc::new(pick_warp));
                 options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
@@ -52,7 +52,7 @@ pub fn describe(cc: &eframe::CreationContext) -> String {
     if let Some(state) = &cc.wgpu_render_state {
         let info = state.adapter.get_info();
         return format!(
-            "wgpu {:?} on {} ({:?}, driver {} {})",
+            "wgpu {:?} {} ({:?}) {} {}",
             info.backend, info.name, info.device_type, info.driver, info.driver_info
         );
     }
