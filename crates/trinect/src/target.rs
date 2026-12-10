@@ -2,7 +2,7 @@
 //! secrets, or from the quick connection form.
 
 use crate::catalog::{Connection, Services};
-use crate::prefs::Preferences;
+use crate::prefs::{HostKeys, Preferences};
 use crate::vault::Secret;
 
 /// The host a connection is reached through: a catalog connection with SSH
@@ -18,6 +18,8 @@ pub struct Jump {
     pub key_file: Option<std::path::PathBuf>,
     /// The group vaults the catalog jump inherits from.
     pub inherited_vaults: Vec<String>,
+    /// "Chave de host nova" of the groups of the catalog jump.
+    pub host_keys: Option<HostKeys>,
 }
 
 impl Jump {
@@ -37,6 +39,7 @@ impl Jump {
                 user: via.ssh.user.clone(),
                 key_file: via.ssh.key_file.clone(),
                 inherited_vaults: via.inherited_vaults.clone(),
+                host_keys: via.group_host_keys,
             });
         }
         let (user, address) = spec.rsplit_once('@').map_or(("", spec), |(user, rest)| (user, rest));
@@ -52,6 +55,7 @@ impl Jump {
             user: user.to_string(),
             key_file: None,
             inherited_vaults: Vec::new(),
+            host_keys: None,
         })
     }
 
@@ -66,6 +70,7 @@ impl Jump {
             password: secrets.ssh_password,
             key_file: self.key_file.as_deref().map(|key| prefs.resolve_key(key)),
             key_passphrase: secrets.ssh_key_passphrase,
+            accept_new_host_keys: HostKeys::accept_new(prefs.host_keys, self.host_keys),
             ..base
         };
         if let Some(path) = prefs.known_hosts_path() {
@@ -191,16 +196,19 @@ impl Target {
             forwards: if needs_ssh { connection.forwards() } else { Vec::new() },
         };
         target.apply(prefs);
+        if let Some(ssh) = &mut target.ssh {
+            ssh.accept_new_host_keys = HostKeys::accept_new(prefs.host_keys, connection.group_host_keys);
+        }
         Ok(target)
     }
 
     /// Settings that come from the preferences, not from the connection.
     pub fn apply(&mut self, prefs: &Preferences) {
-        if let Some(ssh) = &mut self.ssh
-            && let Some(path) = prefs.known_hosts_path()
-        {
+        let Some(ssh) = &mut self.ssh else { return };
+        if let Some(path) = prefs.known_hosts_path() {
             ssh.known_hosts = path;
         }
+        ssh.accept_new_host_keys = prefs.host_keys == HostKeys::AcceptNew;
     }
 }
 
@@ -241,6 +249,30 @@ mod tests {
         let target = Target::from_connection(&vnc_only, &prefs, Secrets::default(), None).unwrap();
         assert!(!target.tunnel && target.ssh.is_none());
         assert_eq!(target.vnc_ca, None);
+    }
+
+    #[test]
+    fn the_group_choice_on_new_host_keys_goes_over_the_preference() {
+        let mut connection = Connection {
+            host: "192.0.2.10".into(),
+            services: Services { sftp: true, vnc: false, ssh: true },
+            ..Connection::new()
+        };
+        let accepts = |connection: &Connection, host_keys| {
+            let prefs = Preferences { host_keys, ..Preferences::default() };
+            let target = Target::from_connection(connection, &prefs, Secrets::default(), None).unwrap();
+            target.ssh.unwrap().accept_new_host_keys
+        };
+        assert!(!accepts(&connection, HostKeys::Ask));
+        assert!(accepts(&connection, HostKeys::AcceptNew));
+        connection.group_host_keys = Some(HostKeys::Ask);
+        assert!(!accepts(&connection, HostKeys::AcceptNew));
+        connection.group_host_keys = Some(HostKeys::AcceptNew);
+        assert!(accepts(&connection, HostKeys::Ask));
+
+        let jump = Jump::resolve("ops@bastion", &[]).unwrap();
+        let prefs = Preferences { host_keys: HostKeys::AcceptNew, ..Preferences::default() };
+        assert!(jump.config(&prefs).unwrap().accept_new_host_keys);
     }
 
     /// The CA field of the editor reaches the VeNCrypt X509 configuration;

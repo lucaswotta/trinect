@@ -14,7 +14,7 @@ use crate::fonts::MonoFont;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::{
-    LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
+    HostKeys, LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
     ThumbnailQuality, UI_SCALES, release_key_label,
 };
 use crate::session_layout;
@@ -732,6 +732,17 @@ impl SettingsView {
                     self.host_keys = None;
                 }
                 ui.end_row();
+                components::form_label(ui, &t!("settings-new-host-key"));
+                egui::ComboBox::from_id_salt("host-keys")
+                    .width(SELECT_M)
+                    .selected_text(prefs.host_keys.label())
+                    .show_ui(ui, |ui| {
+                        for host_keys in HostKeys::ALL {
+                            ui.selectable_value(&mut prefs.host_keys, host_keys, host_keys.label());
+                        }
+                    });
+                ui.end_row();
+                components::form_hint(ui, &t!("settings-new-host-key-hint"));
                 components::form_label(ui, &t!("settings-keys-dir"));
                 let field = components::path_field(
                     ui,

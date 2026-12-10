@@ -1534,6 +1534,8 @@ pub struct GroupCredentialForm {
     forwards: String,
     /// The first line of `forwards` that does not read, from 1.
     bad_forward: Option<usize>,
+    /// Not edited here; kept as the catalog file has it.
+    host_keys: Option<crate::prefs::HostKeys>,
     existed: bool,
     hops: Vec<Hop>,
     inheriting: usize,
@@ -1564,6 +1566,7 @@ impl GroupCredentialForm {
                 .collect::<Vec<_>>()
                 .join("\n"),
             bad_forward: None,
+            host_keys: credential.host_keys,
             existed: saved.is_some(),
             hops: Hop::list(&catalog.connections, ""),
             inheriting: catalog.connections.iter().filter(|c| c.inherit && c.in_folder(group)).count(),
@@ -1741,6 +1744,7 @@ impl GroupCredentialForm {
                             .then(|| PathBuf::from(self.key_file.trim())),
                         jump: self.jump.clone(),
                         forwards: forwards.unwrap_or_default(),
+                        host_keys: self.host_keys,
                     };
                     let ssh_password = (self.auth == Auth::Password && !self.password.is_empty())
                         .then(|| self.password.clone());
@@ -2186,6 +2190,7 @@ mod tests {
                 key_file: Some("~/.ssh/filial117".into()),
                 jump: String::new(),
                 forwards: Vec::new(),
+                host_keys: None,
             },
         )]);
         let mut form = ConnectionForm::new(connection, true, &[]);

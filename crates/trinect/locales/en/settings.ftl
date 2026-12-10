@@ -54,6 +54,10 @@ quality-medium = Medium
 quality-high = High
 
 settings-known-hosts = known_hosts file
+settings-new-host-key = New host key
+settings-new-host-key-hint = With "Accept and record", the key of a machine never reached before goes into known_hosts without asking, and its fingerprint into the log. A key that differs from the recorded one always blocks the connection. A catalog group may set its own value.
+host-keys-ask = Ask
+host-keys-accept-new = Accept and record
 settings-keys-dir = Keys folder
 settings-keys-dir-hint = Keys with a relative path in the connections are looked up in the keys folder.
 

@@ -158,6 +158,11 @@ pub struct Config {
     /// The system `ssh`'s `known_hosts`, read only: a key it already trusts
     /// is accepted without asking.
     pub system_known_hosts: Option<PathBuf>,
+    /// A host key never seen is recorded and accepted without asking, as
+    /// `StrictHostKeyChecking=accept-new`; a key that differs from the
+    /// recorded one is still refused, and one that differs from the key in
+    /// `system_known_hosts` still goes to the prompt.
+    pub accept_new_host_keys: bool,
     /// Covers TCP connect, key exchange and authentication, but not the time
     /// the user takes to answer the host key question.
     pub connect_timeout: Duration,
@@ -187,6 +192,7 @@ impl Config {
             use_agent: true,
             known_hosts: known_hosts::default_path().ok_or(Error::NoKnownHostsPath)?,
             system_known_hosts: known_hosts::system_path(),
+            accept_new_host_keys: false,
             connect_timeout: CONNECT_TIMEOUT,
             jump: None,
         })
@@ -213,6 +219,7 @@ struct ClientHandler {
     port: u16,
     known_hosts: PathBuf,
     system_known_hosts: Option<PathBuf>,
+    accept_new: bool,
     prompt: HostKeyPrompt,
     remote_forwards: forward::RemoteMap,
     /// Set once the user is asked, which lifts the handshake timeout.
@@ -220,11 +227,11 @@ struct ClientHandler {
 }
 
 impl ClientHandler {
-    /// A system file that cannot be read trusts nothing.
-    fn trusted_by_system(&self, key: &PublicKey) -> bool {
-        self.system_known_hosts.as_deref().is_some_and(|path| {
-            matches!(known_hosts::check(path, &self.host, self.port, key), Ok(HostKeyStatus::Known))
-        })
+    /// What the system `ssh`'s file says of `key`; a file that cannot be read
+    /// says nothing.
+    fn system_status(&self, key: &PublicKey) -> Option<HostKeyStatus> {
+        let path = self.system_known_hosts.as_deref()?;
+        known_hosts::check(path, &self.host, self.port, key).ok()
     }
 }
 
@@ -235,6 +242,7 @@ impl client::Handler for ClientHandler {
         let PublicKeyOrCertificate::PublicKey { key, .. } = offered else {
             return Err(Error::HostCertificate);
         };
+        let system = self.system_status(key);
         match known_hosts::check(&self.known_hosts, &self.host, self.port, key)? {
             HostKeyStatus::Known => Ok(true),
             HostKeyStatus::Changed { recorded } => Err(Error::HostKeyChanged {
@@ -246,8 +254,23 @@ impl client::Handler for ClientHandler {
             // A key the system `ssh` was already told to trust needs no
             // second question; it is recorded here so a later change is
             // still caught.
-            HostKeyStatus::Unknown if self.trusted_by_system(key) => {
+            HostKeyStatus::Unknown if system == Some(HostKeyStatus::Known) => {
                 known_hosts::learn(&self.known_hosts, &self.host, self.port, key)?;
+                Ok(true)
+            }
+            // The system `ssh` knows the host by another key: accept-new does
+            // not settle that alone, the user is asked.
+            HostKeyStatus::Unknown
+                if self.accept_new && !matches!(system, Some(HostKeyStatus::Changed { .. })) =>
+            {
+                known_hosts::learn(&self.known_hosts, &self.host, self.port, key)?;
+                log::info!(
+                    "new host key of {}:{} recorded: {} {}",
+                    self.host,
+                    self.port,
+                    key.algorithm(),
+                    known_hosts::fingerprint(key)
+                );
                 Ok(true)
             }
             HostKeyStatus::Unknown => {
@@ -348,6 +371,7 @@ impl Connection {
             port: config.port,
             known_hosts: config.known_hosts.clone(),
             system_known_hosts: config.system_known_hosts.clone(),
+            accept_new: config.accept_new_host_keys,
             prompt,
             remote_forwards: remote_forwards.clone(),
             asked: Arc::clone(&asked),
