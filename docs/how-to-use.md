@@ -41,6 +41,17 @@ To see two machines side by side, or keep a screen on another monitor, hold the 
 - Each connection remembers the place and size of its window; when that monitor is gone, the window opens on the main screen.
 - On Wayland the compositor places the windows, and a tab comes back from another window by double click or by its menu.
 
+### Files over VNC
+
+With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files without SSH.
+
+- **Send**: drag files from the file manager onto the remote screen, copy them and paste with `Ctrl+V` while the screen has focus, or use "Send files…" in the files panel. They go to the folder the panel shows: at first the user's Desktop on UltraVNC and the public Desktop (`C:\Users\Public\Desktop`) on TightVNC, which runs as a service. A file of the same name is not replaced: the new one gets `(2)`.
+- **Download**: the folder icon in the VNC column bar opens the panel with the folders of the remote computer; a click on a file writes it to the downloads folder. The panel shows the progress, and "Cancel" stops without leaving half a file.
+- Files only: folders go through SFTP. A transfer cut by a dropped connection does not resume.
+- TigerVNC, RealVNC, x11vnc and the macOS VNC have no file transfer in an open protocol; dropping a file on their screen says so and points to SFTP. UltraVNC refuses when transfer is off in its options or when the session logged in with the view-only password.
+- Dropping on the VNC screen relies on Windows telling where the file landed. On Linux, use "Send files…" in the panel.
+- The `files` format of the RFB extended clipboard is not used: no known server implements it.
+
 ## 3. SFTP
 
 - **Upload**: drag files from the file manager onto the tree (X11 and Windows), use "Upload files to this folder…" in a folder's menu, or "Upload files…" in the empty queue. The queue shows the progress, and an interrupted transfer resumes where it stopped.

@@ -41,6 +41,17 @@ Para ver duas máquinas lado a lado ou deixar uma tela noutro monitor, segure a 
 - Cada conexão lembra a posição e o tamanho da sua janela; se o monitor não existir mais, a janela abre na tela principal.
 - No Wayland quem decide a posição das janelas é o compositor, e uma aba volta de outra janela pelo duplo clique ou pelo menu.
 
+### Arquivos pelo VNC
+
+Com servidores UltraVNC e TightVNC 2, a coluna VNC envia e recebe arquivos sem SSH.
+
+- **Enviar**: arraste arquivos do gerenciador de arquivos para a tela remota, copie-os e cole com `Ctrl+V` com a tela em foco, ou use "Enviar arquivos…" no painel de arquivos. Eles vão para a pasta que o painel mostra: de início a Área de Trabalho do usuário no UltraVNC e a Área de Trabalho pública (`C:\Users\Public\Desktop`) no TightVNC, que roda como serviço. Um arquivo de mesmo nome não é substituído: o novo ganha `(2)`.
+- **Baixar**: o ícone de pasta na barra da coluna VNC abre o painel com as pastas do computador remoto; um clique num arquivo o grava na pasta de downloads. O painel mostra o andamento, e "Cancelar" interrompe sem deixar arquivo pela metade.
+- Só arquivos: pastas vão pelo SFTP. Uma transferência interrompida pela queda da conexão não continua de onde parou.
+- TigerVNC, RealVNC, x11vnc e o VNC do macOS não têm transferência de arquivos num protocolo aberto; soltar um arquivo na tela deles avisa e sugere o SFTP. O UltraVNC recusa quando a transferência está desligada nas opções dele ou quando a sessão entrou com a senha de só ver.
+- Soltar na tela VNC depende de o Windows dizer onde o arquivo caiu. No Linux, use "Enviar arquivos…" no painel.
+- O formato `files` da área de transferência estendida do RFB não é usado: nenhum servidor conhecido o implementa.
+
 ## 3. SFTP
 
 - **Enviar**: arraste arquivos do gerenciador de arquivos para a árvore (X11 e Windows), use "Enviar arquivos para esta pasta…" no menu de uma pasta ou "Enviar arquivos…" na fila vazia. A fila mostra o andamento, e uma transferência interrompida continua de onde parou.
