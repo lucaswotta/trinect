@@ -2023,14 +2023,20 @@ impl SftpColumn {
     }
 
     /// Hands the downloaded file to the system's drag while the button is
-    /// still down; a release before the download ends drops the drag and
-    /// leaves the copy in the queue.
+    /// still down; a release before the download ends cancels it, since the
+    /// copy sits in a hidden folder that nobody else would use.
     fn poll_drag_out(&mut self, ctx: &egui::Context) {
         let Some(drag) = &mut self.drag_out else { return };
         let held = ctx.input(|input| input.pointer.primary_down())
             && egui::DragAndDrop::has_payload_of_type::<RemotePath>(ctx);
         if !held {
+            let job = drag.job;
             self.drag_out = None;
+            let finished =
+                self.transfers.jobs().into_iter().any(|found| found.id == job && found.state.is_finished());
+            if !finished {
+                self.transfers.cancel(job);
+            }
             return;
         }
         let state = self.transfers.jobs().into_iter().find(|job| job.id == drag.job).map(|job| job.state);
@@ -2066,7 +2072,7 @@ impl SftpColumn {
         // A copy dragged out and let go over this window again goes nowhere,
         // rather than over the file it came from.
         let dropped: Vec<PathBuf> =
-            dropped.into_iter().filter(|path| !path.starts_with(&self.edit_dir)).collect();
+            dropped.into_iter().filter(|path| !lies_under(path, &self.edit_dir)).collect();
         let Some(dir) = self.target_dir() else { return };
         if hovering {
             let painter = ui
@@ -2726,6 +2732,26 @@ fn left_window(ctx: &egui::Context) -> bool {
     ctx.input(|input| input.pointer.latest_pos().is_some_and(|pos| !input.viewport_rect().contains(pos)))
 }
 
+/// `path` lies under `folder`, also when the two are spelled apart: %TEMP%
+/// may come in 8.3 form (`C:\Users\NOMELO~1`) and a drop with the long name.
+fn lies_under(path: &Path, folder: &Path) -> bool {
+    if path.starts_with(folder) {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(folder)) {
+        (Ok(path), Ok(folder)) => path.starts_with(folder),
+        _ => false,
+    }
+}
+
+/// `rect` moved the least that puts it inside `window`.
+fn keep_inside(rect: egui::Rect, window: egui::Rect) -> egui::Rect {
+    rect.translate(egui::vec2(
+        (window.right() - rect.right()).min(0.0) + (window.left() - rect.left()).max(0.0),
+        (window.bottom() - rect.bottom()).min(0.0) + (window.top() - rect.top()).max(0.0),
+    ))
+}
+
 fn drag_label(ctx: &egui::Context, name: &str) {
     let Some(pointer) = ctx.pointer_latest_pos() else { return };
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2733,6 +2759,9 @@ fn drag_label(ctx: &egui::Context, name: &str) {
     let text =
         painter.layout_no_wrap(name.to_string(), style::proportional(style::TEXT_BODY), style::OVERLAY_TEXT);
     let rect = egui::Rect::from_min_size(pointer + egui::vec2(14.0, 6.0), text.size()).expand(style::SPACE_1);
+    // Past the window's edge, where a drag out waits for its download, the
+    // label would be cut away: it stays at the nearest edge inside.
+    let rect = keep_inside(rect, ctx.content_rect());
     painter.rect_filled(rect, style::RADIUS_M, style::OVERLAY_SCRIM_STRONG);
     painter.galley(rect.min + egui::Vec2::splat(style::SPACE_1), text, style::OVERLAY_TEXT);
 }
@@ -2995,6 +3024,28 @@ fn mode_string(mode: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_drag_label_past_the_edge_stays_inside_the_window() {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let label = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(120.0, 24.0));
+        assert_eq!(keep_inside(label(900.0, 650.0), window), label(680.0, 576.0));
+        assert_eq!(keep_inside(label(-40.0, -10.0), window), label(0.0, 0.0));
+        assert_eq!(keep_inside(label(100.0, 100.0), window), label(100.0, 100.0));
+    }
+
+    #[test]
+    fn a_copy_dropped_back_is_known_by_its_real_folder() {
+        let folder = std::env::temp_dir().join(format!("trinect-in-folder-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("drag-0")).unwrap();
+        let file = folder.join("drag-0").join("log.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let spelled_apart = folder.join("drag-0").join("..").join("drag-0").join("log.txt");
+        assert!(lies_under(&file, &folder));
+        assert!(lies_under(&spelled_apart, &folder.join(".")));
+        assert!(!lies_under(&std::env::temp_dir().join("other.txt"), &folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     use super::*;
 
     #[test]

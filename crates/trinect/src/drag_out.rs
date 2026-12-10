@@ -13,12 +13,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 use windows_sys::Win32::Graphics::Gdi::ValidateRect;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
 
 /// Drags `paths` until they are let go; `Ok(true)` when a program took
 /// them. The system runs its own loop meanwhile, so the frame waits.
 pub fn drag_files(paths: &[PathBuf]) -> Result<bool, String> {
+    // The frame read the button at its start; let go since, the system's
+    // drag would drop the file at once wherever the pointer is.
+    // SAFETY: no pointers; reads the button's state now.
+    if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000 == 0 {
+        return Ok(false);
+    }
     // SAFETY: each path is a valid wide string for the call; the lists it
     // returns are freed below.
     let lists: Vec<*mut ITEMIDLIST> =
@@ -37,7 +43,10 @@ pub fn drag_files(paths: &[PathBuf]) -> Result<bool, String> {
         // SAFETY: made by ILCreateFromPathW and freed once.
         unsafe { ILFree(Some(list)) };
     }
-    if !window.is_null() {
+    // Before the system's loop ran the button is still down and winit
+    // still holds the mouse: a release posted now would hand the real one
+    // to another program.
+    if dragged.is_ok() && !window.is_null() {
         // The system's loop took the release of the button; winit gets one,
         // so egui does not keep the button down.
         // SAFETY: posting to this thread's window with no pointers.
