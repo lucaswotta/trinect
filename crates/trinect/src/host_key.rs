@@ -100,10 +100,13 @@ mod tests {
         }
     }
 
+    /// Each call writes its own file: tests run in parallel, and a shared
+    /// name let one test truncate the file while another read it.
     fn file(name: &str, text: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("trinect-host-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+        let path = dir.join(format!("{name}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&path, text).unwrap();
         path
     }
