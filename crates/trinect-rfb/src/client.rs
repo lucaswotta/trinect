@@ -338,13 +338,20 @@ impl Session {
 
     /// Asks for the listing of a folder on the server, answered with
     /// `FileEvent::Listing`; an empty path lists the drives.
+    /// Asks for `FileEvent::Ready` with the folder uploads go to by
+    /// default, or `FileEvent::Refused`; UltraVNC asks the server's
+    /// permission now if no file action did.
+    pub fn files_home(&self) {
+        let _ = self.files.send(FileCommand::Home);
+    }
+
     pub fn list_files(&self, path: Vec<String>) {
         let _ = self.files.send(FileCommand::List(path));
     }
 
-    /// Sends a local file to the folder `dir` on the server, once
-    /// `FileEvent::Ready` came. A file of the same name there is kept and
-    /// the new one gets a number.
+    /// Sends a local file to the folder `dir` on the server, or to the
+    /// home folder of `FileEvent::Ready` when `dir` is empty. A file of the
+    /// same name there is kept and the new one gets a number.
     pub fn upload_file(&self, local: PathBuf, dir: Vec<String>) -> TransferId {
         let id = self.next_transfer.fetch_add(1, Ordering::Relaxed);
         let _ = self.files.send(FileCommand::Upload { id, local, dir });
@@ -1106,7 +1113,7 @@ async fn run_connection(
         }
     };
     // File messages from the server go to the file task without waiting,
-    // so a slow disk never holds the screen; the task's own messages wait
+    // so the reader never waits for the file side; the task's own messages wait
     // behind the input, a block at a time.
     let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
     let (file_out_tx, mut file_out_rx) = mpsc::channel(FILE_BLOCKS_QUEUED);

@@ -146,6 +146,7 @@ vnc-files-send-hint = Files can also be dragged onto the screen or pasted with C
 vnc-files-send-title = Send to { $folder }
 vnc-files-up = Up one folder
 vnc-files-refresh = Refresh
+vnc-files-home = the server's Desktop
 vnc-files-drives = Drives
 vnc-files-empty = Empty folder
 vnc-files-list-failed = Could not open the folder: { $error }

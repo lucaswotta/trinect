@@ -370,7 +370,9 @@ impl VncView {
                     self.release_keys(session);
                     return false;
                 }
-                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } if !self.v_seen => {
+                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. }
+                    if !self.v_seen && modifiers.command =>
+                {
                     self.sync_modifiers(session, modifiers);
                     let files = (self.clipboard_files)();
                     if !files.is_empty() {
@@ -408,7 +410,7 @@ impl VncView {
                     tap(session, paste_key);
                 }
                 egui::Event::Paste(text) => {
-                    if self.last_modifiers.command {
+                    if self.last_modifiers.command && !answers_probe {
                         self.v_seen = true;
                     }
                     if self.clipboard_sync && text != self.clipboard {

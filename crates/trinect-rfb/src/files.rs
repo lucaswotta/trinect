@@ -11,10 +11,11 @@
 //! One transfer runs at a time; the others wait in order. Listings go
 //! between the packets of a transfer.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -75,6 +76,13 @@ pub enum FileError {
 
 #[derive(Debug)]
 pub enum FileEvent {
+    /// The server has UltraVNC's extension. Whether the session may use it,
+    /// and the home folder, come in `Ready` or `Refused` after the first
+    /// file action: asking at connect time makes an UltraVNC service drop
+    /// the connection while the station is locked or nobody is logged in.
+    Available {
+        channel: Channel,
+    },
     /// The server takes files through `channel`. `home` is where a file
     /// dropped on the screen goes until another folder is chosen: the
     /// desktop of the user UltraVNC runs for, or the public desktop for
@@ -123,6 +131,8 @@ pub enum FileEvent {
 /// What the `Session` asks of the file task.
 #[derive(Debug)]
 pub(crate) enum Command {
+    /// Asks for `Ready` with the home folder, or `Refused`.
+    Home,
     List(Vec<String>),
     Upload {
         id: TransferId,
@@ -161,11 +171,15 @@ pub(crate) struct Files {
     /// The transfer the connection runs now, and the partial file of a
     /// download, deleted when the connection drops.
     running: Option<(TransferId, Option<PathBuf>)>,
+    /// Transfers whose last event went out while they still hold the
+    /// connection (a cancel waiting for the server), so a drop then does
+    /// not end them twice.
+    told: Arc<Mutex<HashSet<TransferId>>>,
 }
 
 impl Files {
     pub(crate) fn new(commands: mpsc::UnboundedReceiver<Command>) -> Self {
-        Self { commands, queue: VecDeque::new(), running: None }
+        Self { commands, queue: VecDeque::new(), running: None, told: Arc::default() }
     }
 
     /// The connection ended: what ran and what waited fails. A transfer
@@ -176,7 +190,9 @@ impl Files {
             if let Some(part) = part {
                 let _ = std::fs::remove_file(part);
             }
-            on_event(Event::Files(FileEvent::Failed { id, error: FileError::Lost }));
+            if !self.told.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
+                on_event(Event::Files(FileEvent::Failed { id, error: FileError::Lost }));
+            }
         }
         for job in self.queue.drain(..) {
             on_event(Event::Files(FileEvent::Failed { id: job.id(), error: FileError::Lost }));
@@ -190,7 +206,7 @@ impl Files {
                 Command::List(path) => {
                     on_event(Event::Files(FileEvent::ListingFailed { path, error: FileError::Lost }));
                 }
-                Command::Cancel(_) => {}
+                Command::Cancel(_) | Command::Home => {}
             }
         }
     }
@@ -289,8 +305,17 @@ fn ultra_path(path: &[String], folder: bool) -> String {
     text
 }
 
+/// The parts of a Windows path; a share keeps its `\\server` as the
+/// first part, which `ultra_path` joins back.
 fn split_windows(path: &str) -> Vec<String> {
-    path.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+    let mut parts: Vec<String> =
+        path.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    if path.starts_with("\\\\")
+        && let Some(server) = parts.first_mut()
+    {
+        server.insert_str(0, "\\\\");
+    }
+    parts
 }
 
 /// UTF-8 from version 4 on; before it the server's ANSI code page, of
@@ -549,7 +574,11 @@ fn public_desktop() -> Vec<String> {
 /// `name`, or "name (2).ext" and up when the folder already has it;
 /// Windows compares names without case.
 pub fn free_name(entries: &[RemoteEntry], name: &str) -> String {
-    let taken = |candidate: &str| entries.iter().any(|entry| entry.name.eq_ignore_ascii_case(candidate));
+    // Windows compares names without case, accents included.
+    let taken = |candidate: &str| {
+        let candidate = candidate.to_lowercase();
+        entries.iter().any(|entry| entry.name.to_lowercase() == candidate)
+    };
     if !taken(name) {
         return name.to_owned();
     }
@@ -622,7 +651,15 @@ pub(crate) struct Link<'a> {
 /// Runs the file side of one connection; it never returns `Ok`, and the
 /// connection ending drops it.
 pub(crate) async fn run(files: &mut Files, tight: bool, link: Link<'_>) -> Result<(), Error> {
-    let emit = |event: FileEvent| (link.on_event)(Event::Files(event));
+    let told = Arc::clone(&files.told);
+    let emit = move |event: FileEvent| {
+        if let FileEvent::Finished { id } | FileEvent::Failed { id, .. } | FileEvent::Cancelled { id } =
+            &event
+        {
+            told.lock().unwrap_or_else(PoisonError::into_inner).insert(*id);
+        }
+        (link.on_event)(Event::Files(event))
+    };
     let out = link.out;
     let mut driver = if tight { Driver::Tight(Tight::default()) } else { Driver::Unknown };
     if let Driver::Tight(tight) = &mut driver {
@@ -712,7 +749,23 @@ impl Driver {
         out: &mpsc::Sender<Vec<u8>>,
         emit: &Emit<'_>,
     ) -> Result<(), Error> {
+        if let Driver::Ultra(ultra) = self
+            && !matches!(command, Command::Cancel(_))
+        {
+            ultra.ask(out).await?;
+        }
         match command {
+            Command::Home => match self {
+                Driver::Ultra(ultra) if ultra.ready => {
+                    emit(FileEvent::Ready { channel: Channel::UltraVnc, home: ultra.home.clone() });
+                }
+                Driver::Tight(tight) if tight.ready => {
+                    emit(FileEvent::Ready { channel: Channel::TightVnc, home: tight.home.clone() });
+                }
+                Driver::Refused => emit(FileEvent::Refused { channel: Channel::UltraVnc }),
+                // `Ready` comes once the server answers.
+                Driver::Ultra(_) | Driver::Tight(_) | Driver::Unknown => {}
+            },
             Command::List(path) => match self {
                 Driver::Ultra(ultra) => ultra.list(out, Purpose::Panel, path).await?,
                 Driver::Tight(tight) => tight.list(out, Purpose::Panel, path).await?,
@@ -751,11 +804,8 @@ impl Driver {
     ) -> Result<(), Error> {
         match (message, &mut *self) {
             (Incoming::Ultra(message), Driver::Unknown) if message.kind == U_PROTOCOL_VERSION => {
-                // Asks for permission the way viewers since 1.0 do: an abort
-                // that carries the version, which the server answers with
-                // its access.
-                out.send(ultra_message(U_ABORT, U_PERMISSION_VERSION, 0, &[])).await.map_err(closed)?;
                 *self = Driver::Ultra(Ultra::new(message.param, message.size));
+                emit(FileEvent::Available { channel: Channel::UltraVnc });
             }
             (Incoming::Ultra(message), Driver::Ultra(ultra)) if !ultra.asked_home => match message.kind {
                 U_FILE_TRANSFER_ACCESS if message.size == 1 => {
@@ -765,6 +815,11 @@ impl Driver {
                     ultra.list_raw(out, Purpose::Home, "Desktop".into(), Vec::new()).await?;
                 }
                 U_FILE_TRANSFER_ACCESS | U_ABORT => {
+                    for (purpose, path) in ultra.waiting_lists.drain(..) {
+                        if let Purpose::Panel = purpose {
+                            emit(FileEvent::ListingFailed { path, error: FileError::Refused });
+                        }
+                    }
                     *self = Driver::Refused;
                     emit(FileEvent::Refused { channel: Channel::UltraVnc });
                 }
@@ -795,7 +850,9 @@ impl Files {
 
     /// The transfer no longer holds the connection.
     fn release(&mut self) {
-        self.running = None;
+        if let Some((id, _)) = self.running.take() {
+            self.told.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
     }
 
     /// Deletes the partial file of the download that runs; its handle must
@@ -889,7 +946,11 @@ enum UltraActive {
 struct Ultra {
     unicode: bool,
     block: usize,
+    /// The permission was asked, with the first file action.
+    asked: bool,
     asked_home: bool,
+    /// Where uploads with no folder go: the user's desktop.
+    home: Vec<String>,
     ready: bool,
     listing: Option<UltraListing>,
     waiting_lists: VecDeque<(Purpose, Vec<String>)>,
@@ -903,7 +964,9 @@ impl Ultra {
         Self {
             unicode: version >= 4,
             block,
+            asked: false,
             asked_home: false,
+            home: Vec::new(),
             ready: false,
             listing: None,
             waiting_lists: VecDeque::new(),
@@ -915,13 +978,24 @@ impl Ultra {
         matches!(self.active, Some(UltraActive::Sending { .. }))
     }
 
+    /// Asks for permission the way viewers since 1.0 do: an abort that
+    /// carries the version, which the server answers with its access.
+    async fn ask(&mut self, out: &mpsc::Sender<Vec<u8>>) -> Result<(), Error> {
+        if !self.asked {
+            self.asked = true;
+            out.send(ultra_message(U_ABORT, U_PERMISSION_VERSION, 0, &[])).await.map_err(closed)?;
+        }
+        Ok(())
+    }
+
     async fn list(
         &mut self,
         out: &mpsc::Sender<Vec<u8>>,
         purpose: Purpose,
         path: Vec<String>,
     ) -> Result<(), Error> {
-        if self.listing.is_some() {
+        // Before the access and the home, listings wait for them.
+        if self.listing.is_some() || !self.ready {
             self.waiting_lists.push_back((purpose, path));
             return Ok(());
         }
@@ -951,6 +1025,7 @@ impl Ultra {
         files.running = Some((job.id(), None));
         match job {
             Job::Upload { id, local, dir } => {
+                let dir = if dir.is_empty() { self.home.clone() } else { dir };
                 self.active = Some(UltraActive::Listing { local, dir: dir.clone() });
                 self.list(out, Purpose::Upload(id), dir).await?;
             }
@@ -1035,8 +1110,8 @@ impl Ultra {
             }),
             Purpose::Home => {
                 self.ready = true;
-                let home = if outcome.is_ok() && !path.is_empty() { path } else { public_desktop() };
-                emit(FileEvent::Ready { channel: Channel::UltraVnc, home });
+                self.home = if outcome.is_ok() && !path.is_empty() { path } else { public_desktop() };
+                emit(FileEvent::Ready { channel: Channel::UltraVnc, home: self.home.clone() });
             }
             Purpose::Upload(id) => {
                 if files.running_id() != Some(id) || !matches!(self.active, Some(UltraActive::Listing { .. }))
@@ -1201,20 +1276,16 @@ impl Ultra {
         match self.active.take() {
             Some(UltraActive::Receiving { local, file, progress }) => {
                 let id = progress.id;
-                let saved = file.sync_all().and_then(|()| {
-                    drop(file);
-                    std::fs::rename(part_path(&local), &local)
-                });
-                match (completed, saved) {
-                    (true, Ok(())) => emit(FileEvent::Finished { id }),
-                    (true, Err(error)) => {
-                        files.drop_part();
-                        emit(FileEvent::Failed { id, error: error.into() });
-                    }
-                    (false, _) => {
-                        files.drop_part();
-                        emit(FileEvent::Failed { id, error: FileError::Rejected });
-                    }
+                // Closed before the rename or the delete.
+                drop(file);
+                if !completed {
+                    files.drop_part();
+                    emit(FileEvent::Failed { id, error: FileError::Rejected });
+                } else if let Err(error) = std::fs::rename(part_path(&local), &local) {
+                    files.drop_part();
+                    emit(FileEvent::Failed { id, error: error.into() });
+                } else {
+                    emit(FileEvent::Finished { id });
                 }
                 files.release();
             }
@@ -1291,6 +1362,8 @@ struct TightUpload {
 #[derive(Default)]
 struct Tight {
     ready: bool,
+    /// Where uploads with no folder go: the public desktop.
+    home: Vec<String>,
     expect: VecDeque<Expect>,
     active: Option<TightActive>,
 }
@@ -1319,6 +1392,7 @@ impl Tight {
         files.running = Some((job.id(), None));
         match job {
             Job::Upload { id, local, dir } => {
+                let dir = if dir.is_empty() { self.home.clone() } else { dir };
                 self.active = Some(TightActive::Listing { local, dir: dir.clone() });
                 self.list(out, Purpose::Upload(id), dir).await?;
             }
@@ -1416,8 +1490,8 @@ impl Tight {
             }),
             Purpose::Home => {
                 self.ready = true;
-                let home = if outcome.is_ok() { path } else { Vec::new() };
-                emit(FileEvent::Ready { channel: Channel::TightVnc, home });
+                self.home = if outcome.is_ok() { path } else { Vec::new() };
+                emit(FileEvent::Ready { channel: Channel::TightVnc, home: self.home.clone() });
             }
             Purpose::Upload(id) => {
                 if files.running_id() != Some(id) || !matches!(self.active, Some(TightActive::Listing { .. }))
@@ -1578,10 +1652,10 @@ impl Tight {
             Some(TightReply::DownloadEnd) => {
                 let local = local.clone();
                 let saved = match file.take() {
-                    Some(file) => file.sync_all().and_then(|()| {
+                    Some(file) => {
                         drop(file);
                         std::fs::rename(part_path(&local), &local)
-                    }),
+                    }
                     None => Ok(()),
                 };
                 if saved.is_err() {
@@ -1657,6 +1731,18 @@ mod tests {
         assert_eq!(free_name(&entries, "relatorio.pdf"), "relatorio (3).pdf");
         assert_eq!(free_name(&entries, "notas"), "notas (2)");
         assert_eq!(free_name(&[entry(".bashrc")], ".bashrc"), ".bashrc (2)");
+    }
+
+    #[test]
+    fn free_name_ignores_case_beyond_ascii() {
+        assert_eq!(free_name(&[entry("ÁREA.txt")], "área.txt"), "área (2).txt");
+    }
+
+    #[test]
+    fn a_share_keeps_its_server() {
+        let path = split_windows("\\\\srv\\perfis\\ana\\Desktop");
+        assert_eq!(path, ["\\\\srv", "perfis", "ana", "Desktop"]);
+        assert_eq!(ultra_path(&path, true), "\\\\srv\\perfis\\ana\\Desktop\\");
     }
 
     #[test]

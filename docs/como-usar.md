@@ -49,6 +49,7 @@ Com servidores UltraVNC e TightVNC 2, a coluna VNC envia e recebe arquivos sem S
 - **Baixar**: o ícone de pasta na barra da coluna VNC abre o painel com as pastas do computador remoto; um clique num arquivo o grava na pasta de downloads. O painel mostra o andamento, e "Cancelar" interrompe sem deixar arquivo pela metade.
 - Só arquivos: pastas vão pelo SFTP. Uma transferência interrompida pela queda da conexão não continua de onde parou.
 - TigerVNC, RealVNC, x11vnc e o VNC do macOS não têm transferência de arquivos num protocolo aberto; soltar um arquivo na tela deles avisa e sugere o SFTP. O UltraVNC recusa quando a transferência está desligada nas opções dele ou quando a sessão entrou com a senha de só ver.
+- Com o UltraVNC rodando como serviço, transferir com a estação bloqueada ou sem usuário logado faz o servidor fechar a conexão, e o Trinect reconecta. Por isso a permissão só é pedida na primeira ação de arquivo, e conectar a uma estação bloqueada não é afetado.
 - Soltar na tela VNC depende de o Windows dizer onde o arquivo caiu. No Linux, use "Enviar arquivos…" no painel.
 - O formato `files` da área de transferência estendida do RFB não é usado: nenhum servidor conhecido o implementa.
 

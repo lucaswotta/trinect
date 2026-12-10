@@ -1977,9 +1977,12 @@ impl SftpColumn {
             )
         });
         let Some(dir) = self.target_dir() else { return };
-        // Where the system tells where the drop is, files over another
-        // column are not this one's: the VNC screen takes its own.
-        if crate::vnc_files::drop_point(ui.ctx()).is_some_and(|point| !column.contains(point)) {
+        // Where the system tells where the drop is, the VNC screen takes
+        // the files dropped on it.
+        let ctx = ui.ctx();
+        if crate::vnc_files::drop_point(ctx)
+            .is_some_and(|point| crate::vnc_files::over_vnc_screen(ctx, point))
+        {
             return;
         }
         if hovering {

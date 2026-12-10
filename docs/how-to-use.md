@@ -49,6 +49,7 @@ With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files wi
 - **Download**: the folder icon in the VNC column bar opens the panel with the folders of the remote computer; a click on a file writes it to the downloads folder. The panel shows the progress, and "Cancel" stops without leaving half a file.
 - Files only: folders go through SFTP. A transfer cut by a dropped connection does not resume.
 - TigerVNC, RealVNC, x11vnc and the macOS VNC have no file transfer in an open protocol; dropping a file on their screen says so and points to SFTP. UltraVNC refuses when transfer is off in its options or when the session logged in with the view-only password.
+- With UltraVNC running as a service, a transfer while the station is locked or nobody is logged in makes the server close the connection, and Trinect reconnects. So the permission is asked only on the first file action, and connecting to a locked station is not affected.
 - Dropping on the VNC screen relies on Windows telling where the file landed. On Linux, use "Send files…" in the panel.
 - The `files` format of the RFB extended clipboard is not used: no known server implements it.
 

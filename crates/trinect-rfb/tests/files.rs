@@ -319,6 +319,8 @@ async fn ultravnc_uploads_without_replacing_and_downloads() {
     )
     .await;
 
+    assert!(matches!(started.next().await, FileEvent::Available { channel: Channel::UltraVnc }));
+    started.session.files_home();
     let FileEvent::Ready { channel, home } = started.next().await else { panic!("not ready") };
     assert_eq!(channel, Channel::UltraVnc);
     assert_eq!(home, path(&["C:", "Users", "Ana", "Desktop"]));
@@ -340,14 +342,22 @@ async fn ultravnc_uploads_without_replacing_and_downloads() {
     started.task.abort();
 }
 
+/// The permission is asked with the first file action, not at connect
+/// time: an UltraVNC service drops the viewer that asks while the station
+/// is locked.
 #[tokio::test]
 async fn ultravnc_with_transfers_off_is_refused() {
+    let (quiet_tx, quiet_rx) = tokio::sync::oneshot::channel::<()>();
     let mut started = start(
         |mut fake| {
             tokio::spawn(async move {
                 plain_handshake(&mut fake).await;
                 fake.send(&ultra(17, 4, 32_768, &[])).await;
-                fake.ultra().await;
+                let early = tokio::time::timeout(Duration::from_millis(300), fake.next()).await;
+                assert!(early.is_err(), "nothing asked before a file action: {early:?}");
+                quiet_tx.send(()).unwrap();
+                let (kind, param, ..) = fake.ultra().await;
+                assert_eq!((kind, param), (7, 3), "permission asked with the version");
                 fake.send(&ultra(14, 0, u32::MAX, &[])).await;
                 loop {
                     fake.next().await;
@@ -357,8 +367,10 @@ async fn ultravnc_with_transfers_off_is_refused() {
         Config::default(),
     )
     .await;
-    assert!(matches!(started.next().await, FileEvent::Refused { channel: Channel::UltraVnc }));
+    assert!(matches!(started.next().await, FileEvent::Available { channel: Channel::UltraVnc }));
+    quiet_rx.await.unwrap();
     let id = started.session.upload_file(PathBuf::from("nada.txt"), path(&["C:"]));
+    assert!(matches!(started.next().await, FileEvent::Refused { channel: Channel::UltraVnc }));
     assert!(
         matches!(started.next().await, FileEvent::Failed { id: failed, error: FileError::Refused } if failed == id)
     );
@@ -423,9 +435,10 @@ async fn ultravnc_download_cancelled_leaves_no_file() {
         Config::default(),
     )
     .await;
-    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
     let target = dir.join("x.bin");
     let id = started.session.download_file(path(&["C:", "x.bin"]), target.clone());
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
     assert!(matches!(started.next().await, FileEvent::Started { .. }));
     assert!(matches!(started.next().await, FileEvent::Progress { done: 32_768, .. }));
     started.session.cancel_transfer(id);
@@ -434,6 +447,49 @@ async fn ultravnc_download_cancelled_leaves_no_file() {
     // The server's last messages are read and dropped before the next one.
     started.session.list_files(Vec::new());
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!target.exists());
+    assert!(!dir.join("x.bin.part").exists());
+    started.task.abort();
+}
+
+/// An abort from the server mid-download leaves nothing under the name.
+#[tokio::test]
+async fn ultravnc_download_aborted_by_the_server_leaves_no_file() {
+    let dir = temp_dir("ultra-abort");
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                plain_handshake(&mut fake).await;
+                fake.send(&ultra(17, 4, 32_768, &[])).await;
+                fake.ultra().await;
+                fake.send(&ultra(14, 0, 1, &[])).await;
+                fake.ultra().await;
+                ultra_listing(&mut fake, "C:\\Users\\Ana\\Desktop\\", &[]).await;
+                fake.ultra().await;
+                let mut header = ultra(4, 0, 100_000, b"C:\\x.bin,12/10/2026 14:07");
+                header.extend_from_slice(&0u32.to_be_bytes());
+                fake.send(&header).await;
+                fake.ultra().await;
+                fake.send(&ultra(5, 0, 0, &[1; 32_768])).await;
+                fake.send(&ultra(7, 0, 0, &[])).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    let target = dir.join("x.bin");
+    let id = started.session.download_file(path(&["C:", "x.bin"]), target.clone());
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    assert!(matches!(started.next().await, FileEvent::Started { .. }));
+    let ended = started.settled().await;
+    assert!(
+        matches!(ended, FileEvent::Failed { id: failed, error: FileError::Rejected } if failed == id),
+        "{ended:?}"
+    );
     assert!(!target.exists());
     assert!(!dir.join("x.bin.part").exists());
     started.task.abort();

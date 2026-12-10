@@ -26,6 +26,9 @@ pub const PANEL_WIDTH: f32 = 300.0;
 enum Offer {
     /// Nothing yet, which after the setup means no extension.
     Unknown,
+    /// UltraVNC, which says whether the session may use it on the first
+    /// file action.
+    Available(Channel),
     Ready(Channel),
     Refused,
 }
@@ -65,8 +68,11 @@ pub struct VncFiles {
     offer: Offer,
     /// The panel is shown beside the screen.
     pub open: bool,
-    /// The folder the panel shows, where dropped and pasted files go.
-    folder: Vec<String>,
+    /// The folder the panel shows, where dropped and pasted files go;
+    /// `None` until the server names its home folder, where they go then.
+    folder: Option<Vec<String>>,
+    /// The home folder was asked for since the connection was made.
+    home_asked: bool,
     listing: Listing,
     transfers: Vec<Transfer>,
     download_dir: PathBuf,
@@ -87,7 +93,8 @@ impl VncFiles {
         Self {
             offer: Offer::Unknown,
             open: false,
-            folder: Vec::new(),
+            folder: None,
+            home_asked: false,
             listing: Listing::NotAsked,
             transfers: Vec::new(),
             download_dir: sftp::download_dir(),
@@ -104,37 +111,48 @@ impl VncFiles {
     /// takes.
     pub fn reconnecting(&mut self) {
         self.offer = Offer::Unknown;
+        self.home_asked = false;
     }
 
     pub fn event(&mut self, session: &Session, event: FileEvent) {
         match event {
+            FileEvent::Available { channel } => {
+                if !matches!(self.offer, Offer::Ready(_)) {
+                    self.offer = Offer::Available(channel);
+                }
+            }
             FileEvent::Ready { channel, home } => {
                 self.offer = Offer::Ready(channel);
-                if self.folder.is_empty() {
-                    self.folder = home;
+                if self.folder.is_none() {
+                    self.folder = Some(home);
                 }
                 if self.open {
                     self.list(session);
                 }
             }
             FileEvent::Refused { .. } => self.offer = Offer::Refused,
-            FileEvent::Listing { path, mut entries } if path == self.folder => {
+            FileEvent::Listing { path, mut entries } if Some(&path) == self.folder.as_ref() => {
                 entries.retain(|entry| entry.name != "." && entry.name != "..");
                 entries.sort_by_cached_key(|entry| (!entry.dir, entry.name.to_lowercase()));
                 self.listing = Listing::Entries(entries);
             }
-            FileEvent::ListingFailed { path, error } if path == self.folder => {
+            FileEvent::ListingFailed { path, error } if Some(&path) == self.folder.as_ref() => {
                 self.listing = Listing::Failed(error_text(&error));
             }
             FileEvent::Listing { .. } | FileEvent::ListingFailed { .. } => {}
             FileEvent::Started { id, name, total } => {
                 if let Some(transfer) = self.transfer(id) {
-                    (transfer.name, transfer.total, transfer.state) = (name, total, State::Running);
+                    (transfer.name, transfer.state) = (name, State::Running);
+                    // TightVNC does not say the size of a download; the
+                    // listing did.
+                    if total > 0 {
+                        transfer.total = total;
+                    }
                 }
             }
             FileEvent::Progress { id, done, total } => {
                 if let Some(transfer) = self.transfer(id) {
-                    (transfer.done, transfer.total) = (done, total);
+                    (transfer.done, transfer.total) = (done, transfer.total.max(total));
                 }
             }
             FileEvent::Finished { id } => {
@@ -144,7 +162,7 @@ impl VncFiles {
                 };
                 transfer.state = State::Done;
                 transfer.done = transfer.total;
-                let relist = transfer.upload && transfer.dir == *folder;
+                let relist = transfer.upload && Some(&transfer.dir) == folder.as_ref();
                 if relist && self.open {
                     self.list(session);
                 }
@@ -166,13 +184,25 @@ impl VncFiles {
         self.transfers.iter_mut().find(|transfer| transfer.id == id)
     }
 
+    /// Lists the folder shown, or asks the server for its home folder
+    /// first.
     fn list(&mut self, session: &Session) {
-        self.listing = Listing::Loading;
-        session.list_files(self.folder.clone());
+        match &self.folder {
+            Some(folder) => {
+                self.listing = Listing::Loading;
+                session.list_files(folder.clone());
+            }
+            None if !self.home_asked => {
+                self.home_asked = true;
+                self.listing = Listing::Loading;
+                session.files_home();
+            }
+            None => {}
+        }
     }
 
     fn go(&mut self, session: &Session, folder: Vec<String>) {
-        self.folder = folder;
+        self.folder = Some(folder);
         self.list(session);
     }
 
@@ -181,7 +211,7 @@ impl VncFiles {
         match self.offer {
             Offer::Unknown => return self.notices.push((Kind::Warn, t!("vnc-files-unsupported"))),
             Offer::Refused => return self.notices.push((Kind::Warn, t!("vnc-files-refused"))),
-            Offer::Ready(_) => {}
+            Offer::Available(_) | Offer::Ready(_) => {}
         }
         let (files, folders): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| !path.is_dir());
@@ -189,14 +219,16 @@ impl VncFiles {
             let name = file_name(folder);
             self.notices.push((Kind::Warn, t!("vnc-files-no-folders", name = name, count = folders.len())));
         }
+        // No folder yet: the server's home folder.
+        let dir = self.folder.clone().unwrap_or_default();
         for local in files {
             let name = file_name(&local);
-            let id = session.upload_file(local, self.folder.clone());
+            let id = session.upload_file(local, dir.clone());
             self.transfers.push(Transfer {
                 id,
                 name,
                 upload: true,
-                dir: self.folder.clone(),
+                dir: dir.clone(),
                 local: None,
                 done: 0,
                 total: 0,
@@ -218,14 +250,15 @@ impl VncFiles {
             .filter_map(|transfer| transfer.local.clone())
             .collect();
         let local = sftp::unique_local(&self.download_dir, &name, &queued);
-        let mut remote = self.folder.clone();
+        let dir = self.folder.clone().unwrap_or_default();
+        let mut remote = dir.clone();
         remote.push(entry.name.clone());
         let id = session.download_file(remote, local.clone());
         self.transfers.push(Transfer {
             id,
             name: entry.name.clone(),
             upload: false,
-            dir: self.folder.clone(),
+            dir,
             local: Some(local),
             done: 0,
             total: entry.size,
@@ -238,7 +271,7 @@ impl VncFiles {
         let picked = Picked::default();
         self.picking = Some(Arc::clone(&picked));
         let ctx = ctx.clone();
-        let title = t!("vnc-files-send-title", folder = remote_path(&self.folder));
+        let title = t!("vnc-files-send-title", folder = self.folder_label());
         std::thread::spawn(move || {
             let files = rfd::FileDialog::new().set_title(title).pick_files().unwrap_or_default();
             *picked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(files);
@@ -267,6 +300,8 @@ impl VncFiles {
                 input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect::<Vec<_>>(),
             )
         });
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|data| data.insert_temp(drop_zone_id(ui.ctx()), DropZone { rect: zone, pass }));
         if !hovering && dropped.is_empty() {
             return;
         }
@@ -281,7 +316,7 @@ impl VncFiles {
         if hovering {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
             let text = match self.offer {
-                Offer::Ready(_) => t!("vnc-files-drop", folder = remote_path(&self.folder)),
+                Offer::Available(_) | Offer::Ready(_) => t!("vnc-files-drop", folder = self.folder_label()),
                 Offer::Refused => t!("vnc-files-refused"),
                 Offer::Unknown => t!("vnc-files-unsupported"),
             };
@@ -309,14 +344,18 @@ impl VncFiles {
     /// download, "Enviar arquivos…" and the transfers.
     pub fn ui(&mut self, ui: &mut egui::Ui, session: &Session) {
         self.take_picked(session);
-        if matches!(self.listing, Listing::NotAsked) && matches!(self.offer, Offer::Ready(_)) {
+        if matches!(self.listing, Listing::NotAsked)
+            && matches!(self.offer, Offer::Available(_) | Offer::Ready(_))
+        {
             self.list(session);
         }
         let theme = theme::current(ui.ctx());
         ui.spacing_mut().item_spacing.y = style::SPACE_2;
         ui.horizontal(|ui| {
             let title = match self.offer {
-                Offer::Ready(channel) => t!("vnc-files-title-via", channel = channel.name()),
+                Offer::Available(channel) | Offer::Ready(channel) => {
+                    t!("vnc-files-title-via", channel = channel.name())
+                }
                 _ => t!("vnc-files-title"),
             };
             ui.label(egui::RichText::new(title).strong());
@@ -335,21 +374,26 @@ impl VncFiles {
                 components::note_box(ui, Icon::Info, &t!("vnc-files-refused"));
                 return;
             }
-            Offer::Ready(_) => {}
+            Offer::Available(_) | Offer::Ready(_) => {}
         }
         ui.horizontal(|ui| {
-            let up = ui.add_enabled_ui(!self.folder.is_empty(), |ui| {
+            let parent = self.folder.as_ref().filter(|folder| !folder.is_empty()).map(|folder| {
+                let mut parent = folder.clone();
+                parent.pop();
+                parent
+            });
+            let up = ui.add_enabled_ui(parent.is_some(), |ui| {
                 components::icon_button(ui, Icon::Up, t!("vnc-files-up"))
             });
-            if up.inner.clicked() {
-                let mut parent = self.folder.clone();
-                parent.pop();
+            if up.inner.clicked()
+                && let Some(parent) = parent
+            {
                 self.go(session, parent);
             }
             if components::icon_button(ui, Icon::Refresh, t!("vnc-files-refresh")).clicked() {
                 self.list(session);
             }
-            let path = egui::RichText::new(remote_path(&self.folder))
+            let path = egui::RichText::new(self.folder_label())
                 .monospace()
                 .size(style::TEXT_CAPTION)
                 .color(theme.text_strong.color32());
@@ -425,7 +469,7 @@ impl VncFiles {
             let hint = if entry.dir { t!("vnc-files-open-hint") } else { t!("vnc-files-download-hint") };
             if response.on_hover_text(hint).clicked() {
                 if entry.dir {
-                    let mut folder = self.folder.clone();
+                    let mut folder = self.folder.clone().unwrap_or_default();
                     folder.push(entry.name.clone());
                     self.go(session, folder);
                 } else {
@@ -498,7 +542,12 @@ impl VncFiles {
                         total = sftp::human_size(transfer.total)
                     ),
                     State::Done if transfer.upload => {
-                        t!("vnc-files-sent", folder = remote_path(&transfer.dir))
+                        let folder = if transfer.dir.is_empty() {
+                            t!("vnc-files-home")
+                        } else {
+                            remote_path(&transfer.dir)
+                        };
+                        t!("vnc-files-sent", folder = folder)
                     }
                     State::Done => t!("vnc-files-received", size = sftp::human_size(transfer.total)),
                     State::Failed(error) => t!("sftp-job-failed", error = error.as_str()),
@@ -521,6 +570,15 @@ impl VncFiles {
             && let Err(error) = sftp::open_with_system(&folder)
         {
             self.notices.push((Kind::Error, error));
+        }
+    }
+}
+
+impl VncFiles {
+    fn folder_label(&self) -> String {
+        match &self.folder {
+            Some(folder) => remote_path(folder),
+            None => t!("vnc-files-home"),
         }
     }
 }
@@ -555,6 +613,26 @@ fn error_text(error: &FileError) -> String {
         FileError::Local(error) => error.to_string(),
         FileError::Lost => t!("vnc-files-lost"),
     }
+}
+
+/// The VNC screen of a window and the pass that drew it, for the SFTP
+/// column to leave the files dropped there.
+#[derive(Clone, Copy)]
+struct DropZone {
+    rect: egui::Rect,
+    pass: u64,
+}
+
+fn drop_zone_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("vnc-drop-zone", ctx.viewport_id()))
+}
+
+/// `point` falls on the VNC screen drawn in this window in the last pass
+/// or this one.
+pub fn over_vnc_screen(ctx: &egui::Context, point: egui::Pos2) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let zone = ctx.data(|data| data.get_temp::<DropZone>(drop_zone_id(ctx)));
+    zone.is_some_and(|zone| zone.pass + 1 >= pass && zone.rect.contains(point))
 }
 
 /// Where the pointer is in the window, in points, while files from

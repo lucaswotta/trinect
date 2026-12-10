@@ -146,6 +146,7 @@ vnc-files-send-hint = Também dá para arrastar arquivos para a tela ou colar co
 vnc-files-send-title = Enviar para { $folder }
 vnc-files-up = Pasta acima
 vnc-files-refresh = Atualizar
+vnc-files-home = Área de Trabalho do servidor
 vnc-files-drives = Unidades
 vnc-files-empty = Pasta vazia
 vnc-files-list-failed = Não foi possível abrir a pasta: { $error }
