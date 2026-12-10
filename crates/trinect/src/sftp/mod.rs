@@ -250,6 +250,9 @@ struct DragOut {
     remote: String,
     local: PathBuf,
     job: u64,
+    /// The download failed: nothing is tried again until the button is
+    /// let go.
+    failed: bool,
 }
 
 /// A file shown read-only, as "Ver" reads it.
@@ -1822,13 +1825,13 @@ impl SftpColumn {
         }
         response.dnd_set_drag_payload(RemotePath(entry.path.clone()));
         if response.dragged() {
-            let waiting = self.drag_out.as_ref().is_some_and(|drag| drag.remote == entry.path);
-            if waiting {
+            let drag = self.drag_out.as_ref().filter(|drag| drag.remote == entry.path);
+            if drag.is_some_and(|drag| !drag.failed) {
                 drag_label(ui.ctx(), &t!("sftp-drag-out-waiting", name = entry.name.as_str()));
             } else {
                 drag_label(ui.ctx(), &entry.name);
             }
-            if cfg!(windows) && entry.kind != EntryKind::Dir && !waiting && left_window(ui.ctx()) {
+            if cfg!(windows) && entry.kind == EntryKind::File && drag.is_none() && left_window(ui.ctx()) {
                 actions.push(Action::DragOut(entry.clone()));
             }
         }
@@ -2016,14 +2019,14 @@ impl SftpColumn {
             local: local.clone(),
             remote: entry.path.clone(),
         });
-        self.drag_out = Some(DragOut { remote: entry.path, local, job });
+        self.drag_out = Some(DragOut { remote: entry.path, local, job, failed: false });
     }
 
     /// Hands the downloaded file to the system's drag while the button is
     /// still down; a release before the download ends drops the drag and
     /// leaves the copy in the queue.
     fn poll_drag_out(&mut self, ctx: &egui::Context) {
-        let Some(drag) = &self.drag_out else { return };
+        let Some(drag) = &mut self.drag_out else { return };
         let held = ctx.input(|input| input.pointer.primary_down())
             && egui::DragAndDrop::has_payload_of_type::<RemotePath>(ctx);
         if !held {
@@ -2032,7 +2035,7 @@ impl SftpColumn {
         }
         let state = self.transfers.jobs().into_iter().find(|job| job.id == drag.job).map(|job| job.state);
         match state {
-            Some(JobState::Done) => {
+            Some(JobState::Done) if !drag.failed => {
                 let local = drag.local.clone();
                 self.drag_out = None;
                 #[cfg(windows)]
@@ -2046,7 +2049,8 @@ impl SftpColumn {
                 ctx.stop_dragging();
                 egui::DragAndDrop::clear_payload(ctx);
             }
-            Some(JobState::Failed(_) | JobState::Cancelled) | None => self.drag_out = None,
+            Some(JobState::Failed(_) | JobState::Cancelled) | None => drag.failed = true,
+            Some(_) if drag.failed => {}
             Some(_) => ctx.request_repaint_after(Duration::from_millis(100)),
         }
     }
@@ -2059,6 +2063,10 @@ impl SftpColumn {
                 input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect::<Vec<_>>(),
             )
         });
+        // A copy dragged out and let go over this window again goes nowhere,
+        // rather than over the file it came from.
+        let dropped: Vec<PathBuf> =
+            dropped.into_iter().filter(|path| !path.starts_with(&self.edit_dir)).collect();
         let Some(dir) = self.target_dir() else { return };
         if hovering {
             let painter = ui
