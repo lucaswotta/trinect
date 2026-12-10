@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::prefs::HostKeys;
+
 /// Layout version written at the top of every catalog file. A file of a
 /// later version is refused instead of read without what it added.
 pub const FORMAT: u32 = 1;
@@ -119,6 +121,10 @@ pub struct GroupCredential {
     /// or not, besides the connection's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    /// "Chave de host nova" of the group and its subgroups, over the
+    /// preference, so a catalog handed to a team comes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_keys: Option<HostKeys>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +174,10 @@ pub struct Connection {
     /// `Catalog::sync_inherited`, never saved.
     #[serde(skip)]
     pub group_forwards: Vec<Forward>,
+    /// "Chave de host nova" of the nearest group that sets it; kept by
+    /// `Catalog::sync_inherited`, never saved.
+    #[serde(skip)]
+    pub group_host_keys: Option<HostKeys>,
     /// Folder the SFTP tree opens in instead of the home folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sftp_start: Option<SftpStart>,
@@ -312,6 +322,7 @@ impl Connection {
             notes: String::new(),
             inherit: false,
             inherited_vaults: Vec::new(),
+            group_host_keys: None,
             group_forwards: Vec::new(),
             sftp_start: None,
         }
@@ -665,6 +676,7 @@ impl Catalog {
                     .collect();
             connection.group_forwards =
                 found.iter().flat_map(|credential| credential.forwards.iter().cloned()).collect();
+            connection.group_host_keys = found.iter().find_map(|credential| credential.host_keys);
             if !connection.inherit {
                 continue;
             }
@@ -1476,6 +1488,7 @@ mod tests {
             key_file: Some("~/.ssh/filial117".into()),
             jump: catalog.connections[0].id.clone(),
             forwards: Vec::new(),
+            host_keys: None,
         };
         catalog.folder_credentials.insert("Filiais".into(), credential.clone());
         catalog.normalize();
@@ -1539,6 +1552,42 @@ mod tests {
         assert!(catalog.connections[1].forwards().is_empty());
         let text = catalog.to_toml();
         assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
+    }
+
+    #[test]
+    fn the_nearest_group_that_sets_host_keys_decides() {
+        let text = r#"
+            [folder_credential.Filiais]
+            host_keys = "accept-new"
+
+            [folder_credential."Filiais/Matriz"]
+            host_keys = "ask"
+
+            [[connection]]
+            id = "a"
+            name = "Estação 301"
+            host = "192.0.2.1"
+            folder = "Filiais/Filial 117"
+
+            [[connection]]
+            id = "b"
+            name = "Servidor"
+            host = "192.0.2.2"
+            folder = "Filiais/Matriz/Rack"
+
+            [[connection]]
+            id = "c"
+            name = "Fora"
+            host = "192.0.2.3"
+        "#;
+        let catalog = Catalog::from_toml(text).unwrap();
+        let of = |id: &str| catalog.get(id).unwrap().group_host_keys;
+        assert_eq!(of("a"), Some(HostKeys::AcceptNew), "without inherit too");
+        assert_eq!(of("b"), Some(HostKeys::Ask));
+        assert_eq!(of("c"), None);
+        let saved = catalog.to_toml();
+        assert!(saved.contains("host_keys = \"accept-new\""), "{saved}");
+        assert_eq!(Catalog::from_toml(&saved).unwrap(), catalog);
     }
 
     #[test]

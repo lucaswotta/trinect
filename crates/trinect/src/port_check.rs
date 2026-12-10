@@ -51,7 +51,8 @@ pub struct Probe {
     pub ssh_port: Option<u16>,
     pub other_port: Option<u16>,
     /// Tested through this jump, logging in with its saved secrets; an
-    /// unknown jump host key counts as not answering, since nobody is asked.
+    /// unknown jump host key counts as not answering, since nobody is asked,
+    /// unless "Chave de host nova" accepts it.
     pub jump: Option<(Jump, Preferences)>,
     /// The VNC screen to take a picture of once the ports answer.
     pub screen: Option<Screen>,
@@ -135,8 +136,9 @@ pub async fn tcp_probe(probe: Probe, port: u16) -> bool {
 
 /// Opens a VNC session only to read one picture of the screen and closes
 /// it. Nothing goes to the server: no key, pointer or clipboard. Unknown
-/// host keys are refused, since nobody is there to be asked, and any
-/// failure gives `None`, which keeps the picture the grid had.
+/// host keys are refused, since nobody is there to be asked, unless
+/// "Chave de host nova" records them; any failure gives `None`, which
+/// keeps the picture the grid had.
 pub async fn grab_screen(screen: Screen) -> Option<Snapshot> {
     let Screen { connection, jump, prefs } = screen;
     let loaded = tokio::task::spawn_blocking(move || {
@@ -576,6 +578,41 @@ mod tests {
         let kinds = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         assert!(kinds.contains(&3), "{kinds:?}");
         assert!(kinds.iter().all(|kind| ![4, 5, 6].contains(kind)), "{kinds:?}");
+    }
+
+    /// The round with pictures logs in to SSH with a prompt that refuses:
+    /// with "Perguntar" a machine never reached gives no picture; with
+    /// "Aceitar e gravar" its key is recorded and the login goes on. The
+    /// test server echoes what a tunnel carries, so the VNC part of the
+    /// picture is left to `grab_reads_one_picture_and_sends_no_input`.
+    #[tokio::test]
+    async fn the_tunnel_of_a_picture_records_a_new_key_with_accept_new() {
+        use crate::ports::ssh_server::{ALL_METHODS, PASSWORD, USER, start_server};
+        let ssh_port = start_server("host_a", ALL_METHODS).await;
+        let mut connection = named("tela", "127.0.0.1");
+        connection.services = crate::catalog::Services { sftp: false, vnc: true, ssh: true };
+        connection.vnc.tunnel = true;
+        connection.ssh.port = ssh_port;
+        connection.ssh.user = USER.into();
+        let dir = std::env::temp_dir().join(format!("trinect-grab-accept-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let known_hosts = dir.join("known_hosts");
+        let secrets = || Secrets { ssh_password: Some(PASSWORD.into()), ..Secrets::default() };
+
+        let ask = Preferences { known_hosts: Some(known_hosts.clone()), ..Preferences::default() };
+        let target = Target::from_connection(&connection, &ask, secrets(), None).unwrap();
+        assert!(grab_target(&target, &ask).await.is_none());
+        assert!(!known_hosts.exists());
+
+        let accept = Preferences { host_keys: crate::prefs::HostKeys::AcceptNew, ..ask };
+        let target = Target::from_connection(&connection, &accept, secrets(), None).unwrap();
+        let refuse: trinect_ssh::HostKeyPrompt = Arc::new(|_| Box::pin(async { false }));
+        let link = trinect_ssh::Link::new(target.ssh.clone().unwrap(), refuse);
+        link.connection().await.unwrap();
+        let recorded = std::fs::read_to_string(&known_hosts).unwrap();
+        assert!(recorded.contains(&format!("[127.0.0.1]:{ssh_port} ")), "{recorded}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A screen that does not answer gives no picture, so the grid keeps

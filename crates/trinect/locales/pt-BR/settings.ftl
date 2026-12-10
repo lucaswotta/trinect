@@ -54,6 +54,10 @@ quality-medium = Média
 quality-high = Alta
 
 settings-known-hosts = Arquivo known_hosts
+settings-new-host-key = Chave de host nova
+settings-new-host-key-hint = Com "Aceitar e gravar", a chave de uma máquina nunca acessada vai para o known_hosts sem perguntar, e a impressão digital fica no log. Uma chave diferente da gravada sempre bloqueia a conexão. Um grupo do catálogo pode definir o próprio valor.
+host-keys-ask = Perguntar
+host-keys-accept-new = Aceitar e gravar
 settings-keys-dir = Pasta das chaves
 settings-keys-dir-hint = Chaves com caminho relativo nas conexões são procuradas na pasta das chaves.
 
