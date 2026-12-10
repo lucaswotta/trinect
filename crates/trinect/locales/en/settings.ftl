@@ -112,7 +112,6 @@ settings-theme-contrast-ok = Every pair is above its minimum.
 settings-theme-contrast-fail = { $pair }: { $ratio } (minimum { $minimum })
 settings-theme-export = Export TOML
 settings-theme-exported = Theme saved to { $path }.
-settings-theme-no-home = No home folder to save the theme in.
 settings-theme-import = Import theme
 settings-theme-import-hint = ~/theme.{ -app-name }-theme.toml
 settings-theme-import-button = Import

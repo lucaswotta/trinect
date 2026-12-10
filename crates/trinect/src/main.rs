@@ -2520,7 +2520,9 @@ impl Trinect {
         if let Some(settings) = &mut self.settings {
             settings.team_syncing = self.team_syncing.clone();
             let commands = self.catalog.commands.clone();
-            let mut open = settings.show(ctx, &mut self.prefs, self.fonts.as_deref(), &mut self.catalog);
+            let runtime = self.runtime.handle();
+            let mut open =
+                settings.show(ctx, runtime, &mut self.prefs, self.fonts.as_deref(), &mut self.catalog);
             let team_request = settings.take_team_request();
             let catalog_request = settings.take_catalog_request();
             let (changed, deleted) = settings.take_command_changes();
@@ -2573,7 +2575,7 @@ impl Trinect {
                 .filter(|folder| !self.catalog.read_only(folder) || *folder == editor.folder())
                 .map(|folder| (folder.clone(), self.catalog.folder_label(folder)))
                 .collect();
-            match editor.show(ctx, &folders, &self.catalog.folder_credentials) {
+            match editor.show(ctx, self.runtime.handle(), &folders, &self.catalog.folder_credentials) {
                 FormResult::Open => {}
                 FormResult::Cancel => self.editor = None,
                 FormResult::Save { connection, changes, connect } => {
@@ -2594,7 +2596,7 @@ impl Trinect {
             }
         }
         if let Some(form) = &mut self.group_credential {
-            match form.show(ctx) {
+            match form.show(ctx, self.runtime.handle()) {
                 connection_form::GroupCredentialResult::Open => {}
                 connection_form::GroupCredentialResult::Cancel => self.group_credential = None,
                 connection_form::GroupCredentialResult::Save { credential, ssh_password, vnc_password } => {
@@ -2793,7 +2795,12 @@ impl Trinect {
     }
 
     fn file_dialog_ui(&mut self, ctx: &egui::Context) {
+        let runtime = self.runtime.handle().clone();
         let Some(dialog) = &mut self.file_dialog else { return };
+        let pick = match dialog {
+            FileDialog::Import(_) => components::PathPick::File(&["toml"]),
+            FileDialog::Export(..) => components::PathPick::Save(&["toml"]),
+        };
         let (title, action, icon, path, existing) = match dialog {
             FileDialog::Import(path) => (t!("app-import-title"), t!("app-import"), Icon::Import, path, None),
             FileDialog::Export(path, existing) => {
@@ -2813,10 +2820,7 @@ impl Trinect {
             let mut enter = false;
             components::dialog_body(ui, |ui| {
                 ui.label(t!("app-catalog-file"));
-                let field = egui::TextEdit::singleline(path)
-                    .font(style::monospace(style::TEXT_BODY))
-                    .desired_width(f32::INFINITY);
-                let field = components::field(ui, field, None);
+                let field = components::path_field(ui, &runtime, "catalog-file", path, pick, None, false);
                 if ui.memory(|memory| memory.focused().is_none()) {
                     field.request_focus();
                 }
@@ -2913,7 +2917,7 @@ impl Trinect {
 
     fn import_ui(&mut self, ctx: &egui::Context) {
         let Some(wizard) = &mut self.import else { return };
-        match wizard.ui(ctx, &self.catalog) {
+        match wizard.ui(ctx, self.runtime.handle(), &self.catalog) {
             None => {}
             Some(import_view::WizardAction::Close) => self.import = None,
             Some(import_view::WizardAction::Apply) => {
@@ -3025,7 +3029,7 @@ impl Trinect {
             matches!(self.sessions.get(id), Some(Tab { state: TabState::Connecting(_), .. }))
         });
         let Some(form) = &mut self.quick else { return };
-        match form.show(ctx, connecting) {
+        match form.show(ctx, self.runtime.handle(), connecting) {
             form::Asked::Nothing => {}
             form::Asked::Close => self.close_quick(),
             form::Asked::Connect => self.start_quick_connect(ctx),

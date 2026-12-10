@@ -6,11 +6,12 @@
 use std::path::PathBuf;
 
 use eframe::egui;
+use tokio::runtime::Handle;
 
 use crate::address::parse_vnc_address;
 use crate::catalog::{DEFAULT_SSH_PORT, DEFAULT_VNC_PORT, Services};
 use crate::catalog_list::QuickTarget;
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::detect::{Detect, Found};
 use crate::i18n::t;
 use crate::icons::Icon;
@@ -278,7 +279,7 @@ impl ConnectForm {
 
     /// `quickPrompt` of the mockup. `connecting` holds the dialog while
     /// its session opens, so a refused login comes back to it.
-    pub fn show(&mut self, ctx: &egui::Context, connecting: bool) -> Asked {
+    pub fn show(&mut self, ctx: &egui::Context, runtime: &Handle, connecting: bool) -> Asked {
         self.detect_services(ctx);
         let title = match self.host.trim() {
             "" => t!("app-quick-connect"),
@@ -291,7 +292,7 @@ impl ConnectForm {
             }
             let mut left_field = false;
             components::dialog_body(ui, |ui| {
-                components::form_grid(ui, "quick-form", |ui| left_field = self.rows(ui));
+                components::form_grid(ui, "quick-form", |ui| left_field = self.rows(ui, runtime));
                 // The agent has no secret to put the refusal under.
                 if let Some(refused) = self.refused.as_deref().filter(|_| self.auth == Auth::Agent) {
                     components::field_error(ui, refused);
@@ -325,7 +326,7 @@ impl ConnectForm {
 
     /// The rows of the form; returns whether a field lost the focus, which
     /// with Enter submits.
-    fn rows(&mut self, ui: &mut egui::Ui) -> bool {
+    fn rows(&mut self, ui: &mut egui::Ui, runtime: &Handle) -> bool {
         let mut left = false;
         let mut focus = std::mem::take(&mut self.focus);
         let mono = style::monospace(style::TEXT_BODY);
@@ -411,9 +412,15 @@ impl ConnectForm {
                 Auth::Key => {
                     components::form_label(ui, &t!("quick-key"));
                     let hint = t!("catalog-form-key-file-hint");
-                    let key =
-                        egui::TextEdit::singleline(&mut self.ssh_key).font(mono.clone()).hint_text(hint);
-                    let key = components::form_field(ui, key.desired_width(wide), refused.is_some());
+                    let key = components::path_field(
+                        ui,
+                        runtime,
+                        "quick-key",
+                        &mut self.ssh_key,
+                        PathPick::File(&[]),
+                        Some(&hint),
+                        refused.is_some(),
+                    );
                     if focus && self.ssh_key.trim().is_empty() {
                         key.request_focus();
                         focus = false;

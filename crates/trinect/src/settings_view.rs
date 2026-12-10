@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, KeyboardShortcut};
+use tokio::runtime::Handle;
 use trinect_ssh::known_hosts;
 
 use crate::catalog::{Catalog, SavedCommand};
 use crate::catalog_view::CatalogAction;
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::fonts::MonoFont;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
@@ -170,12 +171,13 @@ impl SettingsView {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
+        runtime: &Handle,
         prefs: &mut Preferences,
         fonts: Option<&[MonoFont]>,
         catalog: &mut Catalog,
     ) -> bool {
         if let Some(editor) = &mut self.editor {
-            match editor.show(ctx, prefs) {
+            match editor.show(ctx, runtime, prefs) {
                 Outcome::Open => {}
                 Outcome::Close => self.editor = None,
                 Outcome::Saved(message) => {
@@ -218,7 +220,7 @@ impl SettingsView {
                             .show(ui, |ui| {
                                 ui.set_width(pane.width() - 2.0 * style::SPACE_6);
                                 ui.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, style::SPACE_4);
-                                self.pane_ui(ui, prefs, fonts, catalog);
+                                self.pane_ui(ui, runtime, prefs, fonts, catalog);
                             });
                     });
                 ui.allocate_rect(body, egui::Sense::hover());
@@ -343,6 +345,7 @@ impl SettingsView {
     fn pane_ui(
         &mut self,
         ui: &mut egui::Ui,
+        runtime: &Handle,
         prefs: &mut Preferences,
         fonts: Option<&[MonoFont]>,
         catalog: &mut Catalog,
@@ -352,9 +355,9 @@ impl SettingsView {
             Pane::Session => self.layout_ui(ui, prefs),
             Pane::Terminal => self.terminal_ui(ui, prefs, fonts),
             Pane::Keyboard => self.keyboard_ui(ui, prefs),
-            Pane::Commands => self.commands_ui(ui, catalog),
+            Pane::Commands => self.commands_ui(ui, runtime, catalog),
             Pane::Connection => {
-                self.connection_ui(ui, prefs, catalog);
+                self.connection_ui(ui, runtime, prefs, catalog);
                 self.local_vault_ui(ui);
                 self.host_keys_ui(ui, prefs);
             }
@@ -544,7 +547,13 @@ impl SettingsView {
 
     /// The `conexao` pane: what happens to a connection and the machine
     /// state test, then the VNC picture and the SSH files.
-    fn connection_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences, catalog: &Catalog) {
+    fn connection_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        runtime: &Handle,
+        prefs: &mut Preferences,
+        catalog: &Catalog,
+    ) {
         components::form_grid(ui, "connection", |ui| {
             components::form_label(ui, &t!("settings-reconnect"));
             components::checkbox(ui, &mut prefs.auto_reconnect, t!("settings-auto-reconnect-hint"));
@@ -622,7 +631,7 @@ impl SettingsView {
                 thumbnail_rows(ui, prefs);
             });
         });
-        self.ssh_ui(ui, prefs);
+        self.ssh_ui(ui, runtime, prefs);
     }
 
     /// "Cofre local de senhas": created, unlocked or locked here, for
@@ -701,7 +710,7 @@ impl SettingsView {
         self.vault_confirm.clear();
     }
 
-    fn ssh_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
+    fn ssh_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, prefs: &mut Preferences) {
         let default_known_hosts = known_hosts::default_path().map(|path| path.display().to_string());
         let default_keys = std::env::home_dir().map(|home| home.join(".ssh").display().to_string());
         ui.vertical(|ui| {
@@ -724,14 +733,14 @@ impl SettingsView {
                 }
                 ui.end_row();
                 components::form_label(ui, &t!("settings-keys-dir"));
-                let field = components::field(
+                let field = components::path_field(
                     ui,
-                    egui::TextEdit::singleline(&mut self.keys_dir_text)
-                        .hint_text(default_keys.unwrap_or_default())
-                        .font(egui::TextStyle::Monospace)
-                        .clip_text(true)
-                        .desired_width(f32::INFINITY),
-                    None,
+                    runtime,
+                    "settings-keys-dir",
+                    &mut self.keys_dir_text,
+                    PathPick::Folder,
+                    default_keys.as_deref(),
+                    false,
                 );
                 if field.changed() {
                     prefs.ssh_keys_dir = path_or_none(&self.keys_dir_text);
@@ -1070,7 +1079,7 @@ impl SettingsView {
     /// `commandsPane` of the mockup, as a list that keeps its height with
     /// any number of commands: a filter, a row per command grouped by
     /// scope, and the card of the one picked under it.
-    fn commands_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) {
+    fn commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
         let theme = theme::current(ui.ctx());
         components::note(ui, &t!("settings-commands-note"));
         let scopes: Vec<String> = std::iter::once(String::new())
@@ -1210,13 +1219,13 @@ impl SettingsView {
                 self.command_file = Some(CommandFile { export: true, path: default_library_path() });
             }
         });
-        changed |= self.command_file_ui(ui, catalog);
+        changed |= self.command_file_ui(ui, runtime, catalog);
         self.commands_changed |= changed;
     }
 
     /// The path of the library being imported or exported, under the
     /// buttons; whether the import added commands.
-    fn command_file_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) -> bool {
+    fn command_file_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) -> bool {
         let mut added = false;
         if let Some(file) = &mut self.command_file {
             let mut run = false;
@@ -1228,6 +1237,13 @@ impl SettingsView {
                 let room = ui.available_width() - 2.0 * SCOPE_WIDTH;
                 let field = components::small_field(ui, field, room.max(SCOPE_WIDTH));
                 run = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let browse = components::button(t!("browse")).icon(Icon::FolderOpen).small();
+                let pick = if file.export { PathPick::Save(&["toml"]) } else { PathPick::File(&["toml"]) };
+                if let Some(picked) =
+                    components::browse(ui, browse, runtime, "settings-commands-file", pick, &file.path)
+                {
+                    file.path = picked.display().to_string();
+                }
                 let label =
                     if file.export { t!("settings-commands-export") } else { t!("settings-commands-import") };
                 run |= ui.add(components::primary(label).small()).clicked();
@@ -2396,13 +2412,9 @@ fn number_field(
     changed
 }
 
-/// Writes the theme to the home folder, under `AppTheme::file_name`.
-pub(crate) fn export_theme(edited: &AppTheme) -> (bool, String) {
-    let Some(home) = std::env::home_dir() else {
-        return (false, t!("settings-theme-no-home"));
-    };
-    let path = home.join(edited.file_name());
-    match crate::catalog::write_atomically(&path, &edited.to_toml()) {
+/// Writes the theme to `path`, chosen in the system window.
+pub(crate) fn export_theme(edited: &AppTheme, path: &std::path::Path) -> (bool, String) {
+    match crate::catalog::write_atomically(path, &edited.to_toml()) {
         Ok(()) => (true, t!("settings-theme-exported", path = path.display().to_string())),
         Err(error) => (false, error),
     }
@@ -2629,6 +2641,7 @@ mod tests {
     /// the pane grew with the list.
     #[test]
     fn commands_pane_keeps_its_height_with_many_commands() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let height = |count: usize| {
             let commands = (0..count).map(|index| saved(&format!("Comando {index}"), "uptime", "")).collect();
             let mut catalog = Catalog { commands, ..Catalog::default() };
@@ -2636,7 +2649,11 @@ mod tests {
             let ctx = egui::Context::default();
             let mut height = 0.0;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                height = ui.scope(|ui| view.commands_ui(ui, &mut catalog)).response.rect.height();
+                height = ui
+                    .scope(|ui| view.commands_ui(ui, runtime.handle(), &mut catalog))
+                    .response
+                    .rect
+                    .height();
             });
             output.textures_delta.clear();
             height

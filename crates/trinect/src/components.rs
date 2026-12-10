@@ -2,10 +2,14 @@
 //! the tokens of `theme::current`: buttons, fields, tabs and sidebar items,
 //! the focus ring and the dashed outline of a disabled control.
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, Role, Sense, Shape,
     Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, Vec2, Widget, WidgetInfo, WidgetText, vec2,
 };
+use tokio::runtime::Handle;
 
 use crate::icons::{self, Icon};
 use crate::style;
@@ -93,29 +97,52 @@ impl Button {
     }
 }
 
-impl Widget for Button {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let theme = theme::current(ui.ctx());
+impl Button {
+    /// Height, side padding and font of the label.
+    fn metrics(&self) -> (f32, f32, FontId) {
         let (height, padding, size) = if self.small {
             (style::CONTROL_HEIGHT_SMALL, style::SPACE_2, style::TEXT_CAPTION)
         } else {
             (style::CONTROL_HEIGHT, style::BUTTON_PADDING, style::TEXT_BODY)
         };
-        let height = self.height.unwrap_or(height);
         let font = match self.kind {
             Kind::Primary => style::strong(size),
             Kind::Normal | Kind::Ghost | Kind::Danger => FontId::new(size, style::medium()),
         };
-        let galley = self.text.map(|text| {
+        (self.height.unwrap_or(height), padding, font)
+    }
+
+    /// Width around a label `label_width` wide.
+    fn width_around(&self, label_width: f32) -> f32 {
+        let (_, padding, _) = self.metrics();
+        let icon = if self.icon.is_some() { style::ICON_SIZE + style::BUTTON_GAP } else { 0.0 };
+        2.0 * (padding + style::STROKE_THIN) + icon + label_width
+    }
+
+    /// Width the button takes, for laying out what comes before it.
+    fn width(&self, ui: &Ui) -> f32 {
+        let (height, _, font) = self.metrics();
+        match &self.text {
+            Some(text) => {
+                let galley = text.clone().into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, font);
+                self.width_around(galley.size().x)
+            }
+            None => height,
+        }
+    }
+}
+
+impl Widget for Button {
+    fn ui(mut self, ui: &mut Ui) -> Response {
+        let theme = theme::current(ui.ctx());
+        let (height, padding, font) = self.metrics();
+        let galley = self.text.take().map(|text| {
             let label = text.text().to_string();
             (label, text.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, font))
         });
         let icon_width = if self.icon.is_some() { style::ICON_SIZE } else { 0.0 };
         let width = match &galley {
-            Some((_, galley)) => {
-                let gap = if self.icon.is_some() { style::BUTTON_GAP } else { 0.0 };
-                2.0 * (padding + style::STROKE_THIN) + icon_width + gap + galley.size().x
-            }
+            Some((_, galley)) => self.width_around(galley.size().x),
             None => height,
         };
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -426,6 +453,116 @@ pub fn form_field(ui: &mut Ui, edit: TextEdit<'_>, invalid: bool) -> Response {
 pub fn field_error(ui: &mut Ui, error: &str) {
     let color = theme::current(ui.ctx()).danger.color32();
     ui.label(egui::RichText::new(error).size(style::TEXT_CAPTION).color(color));
+}
+
+/// What a `browse` button asks the system window for. The extensions,
+/// without the dot, are the files offered; none offers every file.
+#[derive(Debug, Clone, Copy)]
+pub enum PathPick {
+    File(&'static [&'static str]),
+    /// A file to write, suggested under the name the field holds.
+    Save(&'static [&'static str]),
+    Folder,
+}
+
+/// A system window of a `browse` button: `None` while it is open, then
+/// the path chosen, or `None` again when it was cancelled.
+type Picked = Arc<Mutex<Option<Option<PathBuf>>>>;
+
+/// `button`, which opens the system window for `pick` where `current`
+/// points, on `runtime` so the frame does not wait; the path chosen, on
+/// the frame it arrives. `id` keeps the windows of several buttons apart.
+pub fn browse(
+    ui: &mut Ui,
+    button: Button,
+    runtime: &Handle,
+    id: &str,
+    pick: PathPick,
+    current: &str,
+) -> Option<PathBuf> {
+    let id = egui::Id::unique(("browse", id));
+    let window: Option<Picked> = ui.data(|data| data.get_temp(id));
+    let open = window.as_ref().is_some_and(|window| window.lock().expect("browse lock poisoned").is_none());
+    let mut picked = None;
+    if let Some(window) = window.filter(|_| !open) {
+        ui.data_mut(|data| data.remove::<Picked>(id));
+        picked = window.lock().expect("browse lock poisoned").take().flatten();
+    }
+    if ui.add_enabled(!open, button).clicked() {
+        let window = Picked::default();
+        ui.data_mut(|data| data.insert_temp(id, Arc::clone(&window)));
+        let dialog = system_dialog(pick, current);
+        let ctx = ui.ctx().clone();
+        runtime.spawn(async move {
+            let chosen = match pick {
+                PathPick::File(_) => dialog.pick_file().await,
+                PathPick::Save(_) => dialog.save_file().await,
+                PathPick::Folder => dialog.pick_folder().await,
+            };
+            *window.lock().expect("browse lock poisoned") =
+                Some(chosen.map(|file| file.path().to_path_buf()));
+            ctx.request_repaint();
+        });
+    }
+    picked
+}
+
+/// The window of `browse`, in the folder of `current` and, to save,
+/// suggesting its name.
+fn system_dialog(pick: PathPick, current: &str) -> rfd::AsyncFileDialog {
+    let title = match pick {
+        PathPick::File(_) => crate::i18n::t!("browse-file-title"),
+        PathPick::Save(_) => crate::i18n::t!("browse-save-title"),
+        PathPick::Folder => crate::i18n::t!("browse-folder-title"),
+    };
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    let path = crate::catalog::expand_home(current);
+    let folder = if path.is_dir() { Some(path.as_path()) } else { path.parent() };
+    if let Some(folder) = folder.filter(|folder| !current.trim().is_empty() && folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    match pick {
+        PathPick::File(extensions) | PathPick::Save(extensions) if !extensions.is_empty() => {
+            dialog = dialog.add_filter(extensions.join(", ").to_uppercase(), extensions);
+        }
+        _ => {}
+    }
+    if let PathPick::Save(_) = pick
+        && let Some(name) = path.file_name()
+    {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+    dialog
+}
+
+/// A one line `form_field` for a path with "Procurar…" after it: the path
+/// chosen in the system window replaces the text and marks the field
+/// changed; cancelling leaves it. Typing or pasting a path still works.
+pub fn path_field(
+    ui: &mut Ui,
+    runtime: &Handle,
+    id: &str,
+    path: &mut String,
+    pick: PathPick,
+    hint: Option<&str>,
+    invalid: bool,
+) -> Response {
+    ui.horizontal(|ui| {
+        let button = button(crate::i18n::t!("browse")).icon(Icon::FolderOpen);
+        let room = ui.available_width() - button.width(ui) - ui.spacing().item_spacing.x;
+        let mut edit =
+            TextEdit::singleline(path).font(style::monospace(style::TEXT_BODY)).desired_width(room.max(0.0));
+        if let Some(hint) = hint {
+            edit = edit.hint_text(egui::RichText::new(hint).font(style::monospace(style::TEXT_BODY)));
+        }
+        let mut response = form_field(ui, edit, invalid);
+        if let Some(picked) = browse(ui, button, runtime, id, pick, path) {
+            *path = picked.display().to_string();
+            response.mark_changed();
+        }
+        response
+    })
+    .inner
 }
 
 /// A search field: a magnifier on the left and `key`, the shortcut that
@@ -1267,6 +1404,31 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system window answers from another thread: the field takes the
+    /// path on the next frame and keeps its text when it was cancelled.
+    #[test]
+    fn path_field_takes_the_chosen_path_and_keeps_its_text_on_cancel() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let answer = |path: &mut String, chosen: Option<PathBuf>| {
+            let window = Picked::new(Mutex::new(Some(chosen)));
+            ctx.data_mut(|data| data.insert_temp(egui::Id::unique(("browse", "test")), window));
+            let mut changed = false;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let pick = PathPick::File(&["toml"]);
+                changed = path_field(ui, runtime.handle(), "test", path, pick, None, false).changed();
+            });
+            output.textures_delta.clear();
+            changed
+        };
+        let mut path = String::from("~/a.toml");
+        assert!(!answer(&mut path, None));
+        assert_eq!(path, "~/a.toml");
+        let chosen = PathBuf::from("b.toml");
+        assert!(answer(&mut path, Some(chosen.clone())));
+        assert_eq!(path, chosen.display().to_string());
+    }
 
     #[test]
     fn notice_hugs_its_content_and_is_cut_only_by_the_bar() {
