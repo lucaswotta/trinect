@@ -5321,6 +5321,7 @@ dependencies = [
  "rfd",
  "ring",
  "russh",
+ "russh-sftp",
  "rustls",
  "serde",
  "serde_json",

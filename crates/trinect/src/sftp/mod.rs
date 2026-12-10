@@ -137,6 +137,19 @@ impl Dialog {
 
 /// The error in the user's language, with the server's reason when it
 /// refused.
+/// An error that a new channel may fix, such as the channel the server
+/// closed, goes back to `task` to reopen it; the server's answer, such as
+/// permission denied, stays on the row of the folder.
+fn listed(
+    path: String,
+    entries: Result<Vec<Entry>, trinect_ssh::Error>,
+) -> Result<Reply, trinect_ssh::Error> {
+    match entries {
+        Err(error) if error.is_retryable() => Err(error),
+        entries => Ok(Reply::Listed(path, entries.map_err(|error| readable(&error)))),
+    }
+}
+
 fn readable(error: &trinect_ssh::Error) -> String {
     match error.sftp_refusal() {
         Some(refusal) => refused(refusal),
@@ -457,10 +470,7 @@ impl SftpColumn {
             move |error| Reply::Listed(failed, Err(error)),
             move |sftp| {
                 let path = path.clone();
-                async move {
-                    let entries = sftp.list(&path).await;
-                    Ok(Reply::Listed(path, entries.map_err(|error| readable(&error))))
-                }
+                async move { listed(path.clone(), sftp.list(&path).await) }
             },
         );
     }
@@ -3178,6 +3188,25 @@ mod tests {
             uid: None,
             gid: None,
         }
+    }
+
+    #[test]
+    fn a_channel_closed_by_the_server_is_reopened_and_a_refusal_shown() {
+        use russh_sftp::{client::error::Error as SftpError, protocol};
+        let closed = trinect_ssh::Error::Sftp(SftpError::UnexpectedBehavior("session closed".into()));
+        assert!(listed("/srv".into(), Err(closed)).is_err());
+
+        let denied = trinect_ssh::Error::Sftp(SftpError::Status(protocol::Status {
+            id: 1,
+            status_code: protocol::StatusCode::PermissionDenied,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }));
+        let reply = listed("/root".into(), Err(denied));
+        assert!(matches!(reply, Ok(Reply::Listed(path, Err(_))) if path == "/root"));
+
+        let reply = listed("/srv".into(), Ok(vec![file("/srv/a.txt")]));
+        assert!(matches!(reply, Ok(Reply::Listed(_, Ok(entries))) if entries.len() == 1));
     }
 
     #[test]
