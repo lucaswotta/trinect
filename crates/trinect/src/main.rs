@@ -4377,7 +4377,7 @@ impl eframe::App for Trinect {
     }
 
     /// Connections deleted and still undoable leave the vault now.
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.prefs != self.saved_prefs
             && let Err(error) = self.save_prefs()
         {
