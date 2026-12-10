@@ -43,7 +43,8 @@ Para ver duas máquinas lado a lado ou deixar uma tela noutro monitor, segure a 
 
 ## 3. SFTP
 
-- **Enviar**: arraste arquivos do gerenciador de arquivos para a árvore (X11 e Windows), ou use "Enviar arquivos para esta pasta…" no menu de uma pasta. A fila mostra o andamento, e uma transferência interrompida continua de onde parou.
+- **Enviar**: arraste arquivos do gerenciador de arquivos para a árvore (X11 e Windows), use "Enviar arquivos para esta pasta…" no menu de uma pasta ou "Enviar arquivos…" na fila vazia. A fila mostra o andamento, e uma transferência interrompida continua de onde parou.
+- **Wayland**: numa sessão Wayland, arquivos soltos do gerenciador de arquivos não chegam à janela. Use "Enviar arquivos…", ou abra o Trinect com `WAYLAND_DISPLAY=` (vazio) para que ele use o XWayland, onde soltar arquivos funciona: `WAYLAND_DISPLAY= trinect`.
 - **Baixar**: "Baixar" grava na pasta de downloads, "Baixar para…" pergunta a pasta, e "Abrir pasta" na fila mostra o arquivo.
 - **Abrir no editor**: duplo clique num arquivo o abre no programa do sistema; ao salvar, o Trinect reenvia para o servidor.
 - **Arrastar para o terminal**: um item da árvore solto na coluna SSH cola o caminho completo.
