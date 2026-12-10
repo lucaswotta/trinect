@@ -829,6 +829,12 @@ impl Catalog {
         personal
     }
 
+    /// The catalog "Exportar catálogo" writes: the personal one, without
+    /// where its groups are published for a team, which is of this person.
+    pub fn exported(&self) -> Catalog {
+        Catalog { publish: BTreeMap::new(), ..self.personal() }
+    }
+
     /// `folder` or one of its parents opens its sessions in "Só ver".
     pub fn folder_view_only(&self, folder: &str) -> bool {
         self.view_only_folders.iter().any(|group| is_within(folder, group))
@@ -1582,6 +1588,14 @@ mod tests {
         let text = catalog.to_toml();
         assert!(text.starts_with(&format!("format = {FORMAT}\n")));
         assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
+    }
+
+    #[test]
+    fn the_exported_catalog_leaves_out_where_groups_are_published() {
+        let mut catalog = Catalog::default();
+        catalog.publish.insert("Filiais".into(), crate::team_publish::Publish::default());
+        assert!(catalog.exported().publish.is_empty());
+        assert!(!catalog.exported().to_toml().contains("publish"));
     }
 
     #[test]

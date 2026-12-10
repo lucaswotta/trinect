@@ -10,6 +10,7 @@ use crate::catalog::Catalog;
 use crate::components::{self, PathPick};
 use crate::i18n::t;
 use crate::icons::Icon;
+use crate::local_vault::MIN_PASSWORD;
 use crate::style;
 use crate::team_publish::{self, Publish};
 
@@ -21,14 +22,23 @@ pub struct PublishForm {
     connection: String,
     remote_path: String,
     commands: Vec<(String, bool)>,
-    /// The group or one of its subgroups has a credential, whose passwords
-    /// are sealed under the team password.
-    sealed: bool,
+    /// Key of the team password kept for this publish.
+    id: String,
     typed: String,
-    /// A team password is kept for this group; `None` until the vault says.
-    kept: Arc<Mutex<Option<bool>>>,
+    confirm: String,
+    /// What the vault says, once it answers.
+    vault: Arc<Mutex<Option<Kept>>>,
     error: Option<String>,
     publishing: bool,
+}
+
+/// What the vault holds for a publish.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// A team password is kept for it.
+    password: bool,
+    /// The group credentials have passwords, which go only sealed.
+    sealed: bool,
 }
 
 pub enum PublishResult {
@@ -48,10 +58,17 @@ impl PublishForm {
                 (name, on)
             })
             .collect();
-        let kept = Arc::new(Mutex::new(None));
-        let (answer, account) = (kept.clone(), group.to_string());
+        let id = if saved.id.is_empty() { crate::catalog::new_id() } else { saved.id.clone() };
+        let vault = Arc::new(Mutex::new(None));
+        let (answer, account) = (vault.clone(), id.clone());
+        let part = team_publish::team_catalog(catalog, group, &[]);
         runtime.spawn_blocking(move || {
-            let found = team_publish::has_password(&account).unwrap_or(false);
+            // A vault that does not answer asks for the password: the
+            // publish says what went wrong.
+            let found = Kept {
+                password: team_publish::has_password(&account).unwrap_or(false),
+                sealed: team_publish::group_passwords(&part).map_or(true, |found| !found.is_empty()),
+            };
             *answer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(found);
         });
         let to_machine = !saved.connection.is_empty();
@@ -63,9 +80,10 @@ impl PublishForm {
             remote_path: if to_machine { saved.path } else { String::new() },
             connection: saved.connection,
             commands,
-            sealed: catalog.folder_credentials.keys().any(|folder| crate::catalog::is_within(folder, group)),
+            id,
             typed: String::new(),
-            kept,
+            confirm: String::new(),
+            vault,
             error: None,
             publishing: false,
         }
@@ -82,6 +100,7 @@ impl PublishForm {
 
     pub fn publish(&self) -> Publish {
         Publish {
+            id: self.id.clone(),
             path: if self.to_machine { self.remote_path.trim() } else { self.path.trim() }.to_string(),
             connection: if self.to_machine { self.connection.clone() } else { String::new() },
             commands: self.commands.iter().filter(|(_, on)| *on).map(|(name, _)| name.clone()).collect(),
@@ -94,8 +113,24 @@ impl PublishForm {
         self.error = Some(error);
     }
 
-    fn kept(&self) -> Option<bool> {
-        *self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn kept(&self) -> Option<Kept> {
+        *self.vault.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Why the dialog cannot publish yet, if it cannot.
+    fn refused(&self, target: &Publish, kept: Option<Kept>) -> Option<String> {
+        let kept_password = kept.is_some_and(|kept| kept.password);
+        if target.path.is_empty() || (self.to_machine && target.connection.is_empty()) {
+            Some(t!("publish-needs-target"))
+        } else if !self.typed.is_empty() && self.typed.chars().count() < MIN_PASSWORD {
+            Some(t!("team-seal-short", min = MIN_PASSWORD))
+        } else if self.typed != self.confirm && !self.typed.is_empty() {
+            Some(t!("publish-password-mismatch"))
+        } else if self.typed.is_empty() && !kept_password && kept.is_none_or(|kept| kept.sealed) {
+            Some(t!("publish-needs-password"))
+        } else {
+            None
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, runtime: &Handle, catalog: &Catalog) -> PublishResult {
@@ -145,7 +180,7 @@ impl PublishForm {
                             "publish-path",
                             &mut self.path,
                             PathPick::Save(&["toml"]),
-                            Some("\\\\servidor\\equipe\\equipe.toml"),
+                            Some(&t!("publish-path-hint")),
                             false,
                         );
                     }
@@ -155,20 +190,25 @@ impl PublishForm {
                             ui.checkbox(on, name.as_str());
                         }
                     }
-                    if self.sealed {
-                        ui.label(egui::RichText::new(t!("publish-password")).strong());
-                        let hint = if kept == Some(true) {
-                            t!("publish-password-kept")
-                        } else {
-                            t!("publish-password-hint")
-                        };
-                        let edit = egui::TextEdit::singleline(&mut self.typed)
+                    ui.label(egui::RichText::new(t!("publish-password")).strong());
+                    let hint = if kept.is_some_and(|kept| kept.password) {
+                        t!("publish-password-kept")
+                    } else {
+                        t!("publish-password-hint")
+                    };
+                    let edit = egui::TextEdit::singleline(&mut self.typed)
+                        .password(true)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY);
+                    components::field(ui, edit, None);
+                    if !self.typed.is_empty() {
+                        let edit = egui::TextEdit::singleline(&mut self.confirm)
                             .password(true)
-                            .hint_text(hint)
+                            .hint_text(t!("publish-password-confirm"))
                             .desired_width(f32::INFINITY);
                         components::field(ui, edit, None);
-                        components::note(ui, &t!("publish-password-note"));
                     }
+                    components::note(ui, &t!("publish-password-note"));
                 });
                 if let Some(error) = &self.error {
                     let color = crate::theme::current(ui.ctx()).danger.color32();
@@ -193,13 +233,7 @@ impl PublishForm {
             return PublishResult::Open;
         }
         let target = self.publish();
-        self.error = if target.path.is_empty() || (self.to_machine && target.connection.is_empty()) {
-            Some(t!("publish-needs-target"))
-        } else if self.sealed && self.typed.is_empty() && kept != Some(true) {
-            Some(t!("publish-needs-password"))
-        } else {
-            None
-        };
+        self.error = self.refused(&target, kept);
         if self.error.is_some() {
             return PublishResult::Open;
         }
