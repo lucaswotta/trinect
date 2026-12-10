@@ -2710,6 +2710,7 @@ mod tests {
     fn every_pane_fits_the_window_width() {
         use crate::style;
         let width = style::DIALOG_WIDE.x - style::SETTINGS_NAV_WIDTH - 2.0 * style::SPACE_6;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         for pane in super::Pane::ALL {
             let mut prefs = Preferences::default();
             let mut catalog = Catalog::default();
@@ -2727,7 +2728,7 @@ mod tests {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     child.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, style::SPACE_4);
-                    view.pane_ui(&mut child, &mut prefs, Some(&[]), &mut catalog);
+                    view.pane_ui(&mut child, runtime.handle(), &mut prefs, Some(&[]), &mut catalog);
                     right = child.min_rect().right();
                 });
                 output.textures_delta.clear();
