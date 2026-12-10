@@ -135,8 +135,6 @@ impl Dialog {
     }
 }
 
-/// The error in the user's language, with the server's reason when it
-/// refused.
 /// An error that a new channel may fix, such as the channel the server
 /// closed, goes back to `task` to reopen it; the server's answer, such as
 /// permission denied, stays on the row of the folder.
@@ -150,6 +148,8 @@ fn listed(
     }
 }
 
+/// The error in the user's language, with the server's reason when it
+/// refused.
 fn readable(error: &trinect_ssh::Error) -> String {
     match error.sftp_refusal() {
         Some(refusal) => refused(refusal),
