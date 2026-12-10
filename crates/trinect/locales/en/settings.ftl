@@ -343,15 +343,15 @@ team-ro-left-out = { $count ->
     [one] 1 from the team (read-only) was left out.
    *[other] { $count } from the team (read-only) were left out.
 }
-team-ro-connection = Read-only: copy it to your catalog to change it.
+team-ro-connection = The group of a team connection is the team's: to change the group, copy it to your catalog.
 team-ro-group = Read-only: renaming, moving and deleting are up to who keeps the catalog.
 team-copied-note = Copied from the team catalog { $team }.
 team-copy-to-mine = Copy to my catalog
-team-menu-head = { $team }, read-only
+team-menu-head = { $team }, of the team
 team-copy-host = Copy host
 team-copied-host = Copied: { $host }
-team-view-data = View the data…
-team-ro-menu-hint = To change it, copy it to your catalog.
+team-view-data = Edit on this computer…
+team-ro-menu-hint = Moving and deleting stay with whoever keeps the catalog; for that, copy it to your catalog.
 team-copied-to-mine = { $name } copied to your catalog, in No group.
 team-open-all = Open all ({ $count })
 team-check-group = Check the group state ({ $count })
@@ -360,7 +360,23 @@ team-ro-short = Read-only.
 team-ro-group-hint = Renaming, moving and deleting are up to who keeps the catalog
 team-group-ro-hint = Read-only: comes from the team catalog
 team-form-title = Team connection
-team-form-ro = Read-only: comes from the team catalog { $team }. To change it, copy it to your catalog.
+team-form-local = Comes from the team catalog { $team }. What you change here holds on this computer only and stays at the next syncs; the rest follows the team. The group is the team's.
+team-form-adjusted = Adjusted locally: a field differs from the team catalog { $team } and holds on this computer only. The rest follows the team.
+team-form-revert = Back to the team's
+team-reverted = { $name } is back to the team catalog.
+team-migrate-title = Repeated connections in { $team }
+team-migrate-text = { $count ->
+    [one] 1 connection of yours has the host of one of the team.
+   *[other] { $count } connections of yours have the host of one of the team.
+} Remove yours? The favorite, the picture and the layout go to the team one, and groups of yours left empty go too. Ctrl+Z undoes it.
+team-migrate-row = { $mine } ({ $group }) → { $theirs }
+team-migrate-more = and { $count } more
+team-migrate-keep = Keep mine
+team-migrate-remove = Remove mine
+team-migrated = { $count ->
+    [one] 1 connection of yours left
+   *[other] { $count } connections of yours left
+} for those of the team { $team }.
 settings-pane-connection = Connection
 settings-reconnect = When the connection drops
 settings-check-title = Machine state

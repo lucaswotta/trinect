@@ -289,6 +289,21 @@ impl Gallery {
         }
     }
 
+    /// The picture of `from` becomes also that of `to`, which keeps its
+    /// own if it has one.
+    pub fn copy(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let (Some(source), Some(target)) = (path(dir, from), path(dir, to)) else { return Ok(()) };
+        if target.exists() || !source.exists() {
+            return Ok(());
+        }
+        let partial = target.with_extension("png.part");
+        fs::copy(&source, &partial)?;
+        fs::rename(partial, target)?;
+        self.slots.remove(to);
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: &str) -> io::Result<()> {
         self.slots.remove(id);
         match &self.dir {

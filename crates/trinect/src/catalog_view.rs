@@ -2709,7 +2709,7 @@ fn read_only_menu(
     if ui.add(menu_item(t!("team-copy-host")).icon(Icon::Copy)).clicked() {
         *action = Some(CatalogAction::CopyHost(connection.host.clone()));
     }
-    if ui.add(menu_item(t!("team-view-data")).icon(Icon::Info)).clicked() {
+    if ui.add(menu_item(t!("team-view-data")).icon(Icon::Edit)).clicked() {
         *action = Some(CatalogAction::Edit(id.clone()));
     }
     let favorite = if connection.favorite { t!("catalog-unfavorite") } else { t!("catalog-favorite") };
