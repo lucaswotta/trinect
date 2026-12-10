@@ -810,15 +810,6 @@ pub fn apply(
     outcome
 }
 
-/// A new connection with the address, services and login of `row`.
-pub fn row_connection(row: &Row) -> Connection {
-    let mut connection = Connection::new();
-    connection.name = row.name.clone();
-    connection.tags = row.tags.clone();
-    fill(&mut connection, row);
-    connection
-}
-
 fn fill(connection: &mut Connection, row: &Row) {
     connection.host = row.host.clone();
     connection.services = row.services;
@@ -1174,17 +1165,9 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_team_is_never_where_an_import_lands() {
+    fn a_team_is_never_where_an_import_lands() {
         let mut catalog = existing();
-        catalog.teams.push(team::Source {
-            id: s("eq"),
-            name: s("Equipe"),
-            kind: team::Kind::Folder,
-            source: s("equipe.toml"),
-            mode: team::Mode::Ro,
-            synced: None,
-            unloaded: false,
-        });
+        catalog.teams.push(team::Source::new(s("eq"), s("Equipe"), s("equipe.toml")));
         catalog.folders = vec![s("@eq/Sala 204")];
         catalog.connections[0].folder = s("@eq/Sala 204");
         catalog.normalize();

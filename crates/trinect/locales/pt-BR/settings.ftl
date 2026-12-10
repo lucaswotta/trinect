@@ -257,60 +257,25 @@ settings-vault-mismatch = As duas senhas não são iguais.
 settings-vault-created = Cofre local criado e desbloqueado.
 settings-vault-opened = Cofre local desbloqueado.
 settings-vault-closed = Cofre local bloqueado.
-team-file-missing = arquivo não encontrado
-team-file-busy = o arquivo da equipe mudou durante a sincronização várias vezes seguidas; sincronize de novo
-team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.
-team-local-not-synced = { $team } não foi sincronizada: { $path } não carregou, e sincronizar uma cópia vazia apagaria as conexões da equipe. Corrija o arquivo, ou remova-o para recriá-lo a partir da última sincronização, e abra o Trinect de novo.
-team-git-missing = O git não está instalado: o catálogo da equipe vindo de repositório usa o git do sistema.
-team-drop-group = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas.
+team-file-missing = arquivo não encontrado (a pasta de rede está montada?)
+team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem atualizadas até o arquivo carregar.
+team-local-not-synced = { $team } não foi atualizado: { $path } não carregou, e atualizar uma cópia vazia perderia o que você mudou nela. Corrija o arquivo, ou remova-o para recriá-lo a partir da última atualização, e abra o Trinect de novo.
 team-drop-group-ro = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas, para um grupo seu.
 team-drop-ro = { $group } é somente leitura: vem do catálogo da equipe { $team }. Solte num grupo seu, ou peça a quem cuida desse catálogo para incluir a conexão.
-settings-team-note = Um arquivo TOML numa pasta compartilhada ou num repositório git. Aparece na lateral em seção própria. Senhas nunca vão nem vêm: cada pessoa guarda a sua no cofre do sistema. Só sincroniza quando você pede.
+settings-team-note = O catálogo que alguém da equipe publica pelo Trinect, lido de um endereço http(s) ou de um caminho (local ou de rede). Aparece na lateral em seção própria, somente leitura, e sincroniza ao abrir o app ou quando você pede.
 team-none = Nenhum catálogo da equipe.
-team-kind-git = Repositório git
-team-kind-folder = Pasta compartilhada
-team-kind-git-long = Repositório git
-team-kind-folder-long = Arquivo TOML numa pasta compartilhada
-team-kind-csv = Planilha CSV
-team-kind-csv-long = Planilha CSV de inventário (somente leitura)
-team-kind-url = Endereço web
-team-kind-url-long = Lista CSV ou JSON num endereço HTTPS (somente leitura)
-team-kind-command = Comando
-team-kind-command-long = Lista CSV ou JSON impressa por um comando ou script (somente leitura)
-team-json-no-list = o JSON não traz uma lista de máquinas (uma lista, ou "connections", "hosts" ou "machines")
-team-command-timeout = o comando passou de { $seconds } s e foi interrompido
-team-command-failed = o comando terminou com o código { $code }: { $error }
-team-command-not-utf8 = a saída do comando não é texto UTF-8
-team-preview-title = Atualizar { $team }?
-team-preview-added = { $count ->
-    [one] 1 conexão nova
-   *[other] { $count } conexões novas
-}
-team-preview-changed = { $count ->
-    [one] 1 conexão alterada
-   *[other] { $count } conexões alteradas
-}
-team-preview-removed = { $count ->
-    [one] 1 conexão sai do catálogo
-   *[other] { $count } conexões saem do catálogo
-}
-team-preview-apply = Aplicar
-team-preview-skipped = Atualização da equipe não aplicada; o catálogo ficou como estava.
-team-csv-no-host = nenhuma coluna da planilha parece ser o endereço (host, IP)
-team-mode-ro = Somente leitura
-team-mode-rw = Pode editar
-team-syncing = Sincronizando…
-team-syncing-short = sincronizando…
-team-synced-at = Sincronizado às { $at }
-team-never-synced = Ainda não sincronizado
+team-syncing = Atualizando…
+team-syncing-short = atualizando…
+team-synced-at = Atualizado às { $at }
+team-never-synced = Ainda não atualizado
 team-state = { $state } · { $count ->
     [0] 0 conexões
     [one] 1 conexão
    *[other] { $count } conexões
 }
-team-sync = Sincronizar
-team-sync-now = Sincronizar { $team } agora
-team-last-sync = Última sincronização
+team-sync = Atualizar agora
+team-sync-now = Atualizar { $team } agora
+team-last-sync = Última atualização
 team-head = Equipe: { $team }
 team-remove-hint = Remover { $team } (as conexões dele somem daqui; nada muda na origem)
 team-remove-text = { $count ->
@@ -318,25 +283,26 @@ team-remove-text = { $count ->
     [one] O catálogo e a conexão dele saem da lateral.
    *[other] O catálogo e as { $count } conexões dele saem da lateral.
 } Nada muda na origem; dá para adicionar de novo.
+team-legacy-removed = A equipe { $team } usava uma fonte que o Trinect não lê mais (git, planilha, comando ou lista CSV/JSON) e saiu da lateral. Peça a quem cuida do catálogo o endereço do arquivo da equipe e adicione de novo.
 team-remove = Remover
 team-add = Adicionar catálogo da equipe…
 team-add-legend = Adicionar catálogo da equipe
 team-name = Nome
 team-name-hint = Ex.: Suporte N1
-team-source = Fonte
-team-path = Caminho ou URL
-team-permission = Permissão
-team-add-sync = Adicionar e sincronizar
-team-sync-failed = { $team } não sincronizou: { $error }
-team-synced-none = { $team } sincronizado às { $at }: nenhuma mudança.
-team-synced = { $team } sincronizado às { $at }: { $received ->
-    [0] nada recebido
-    [one] 1 conexão recebida
-   *[other] { $received } conexões recebidas
-}{ $sent ->
-    [yes] , suas mudanças enviadas.
-   *[no] .
-}
+team-path = Endereço ou caminho
+team-add-sync = Adicionar e atualizar
+team-sync-failed = { $team } não atualizou: { $error }. A cópia da última atualização continua valendo.
+team-synced-none = { $team } atualizado às { $at }: nenhuma mudança.
+team-synced = { $team } atualizado às { $at }: { $added ->
+    [one] 1 conexão nova
+   *[other] { $added } conexões novas
+}, { $changed ->
+    [one] 1 alterada
+   *[other] { $changed } alteradas
+}, { $removed ->
+    [one] 1 removida
+   *[other] { $removed } removidas
+}.
 team-ro-left-out = { $count ->
     [one] 1 da equipe (somente leitura) ficou de fora.
    *[other] { $count } da equipe (somente leitura) ficaram de fora.
@@ -344,14 +310,7 @@ team-ro-left-out = { $count ->
 team-ro-connection = Somente leitura: copie para o seu catálogo para mudar.
 team-ro-group = Somente leitura: renomear, mover e excluir ficam com quem cuida do catálogo.
 team-copied-note = Copiada do catálogo da equipe { $team }.
-team-conflict-title = Conflito em { $name }
-team-conflict-text = Você mudou esta conexão e alguém da equipe { $team } também, desde a última sincronização.
-team-conflict-mine = Sua versão
-team-conflict-theirs = Da equipe
-team-conflict-deleted = excluída
 team-copy-to-mine = Copiar para o meu catálogo
-team-use-theirs = Usar a da equipe
-team-keep-mine = Manter a minha
 team-menu-head = { $team }, somente leitura
 team-copy-host = Copiar host
 team-copied-host = Copiado: { $host }
@@ -362,14 +321,10 @@ team-open-all = Abrir todas ({ $count })
 team-check-group = Verificar estado do grupo ({ $count })
 team-wall-group = Abrir mural do grupo
 team-ro-short = Somente leitura.
-team-rw-short = Pode editar.
 team-ro-group-hint = Renomear, mover e excluir ficam com quem cuida do catálogo
-team-rw-group-hint = As mudanças vão para a equipe na próxima sincronização
 team-group-ro-hint = Somente leitura: vem do catálogo da equipe
-team-group-rw-hint = Catálogo da equipe: mudanças vão para todos ao sincronizar
 team-form-title = Conexão da equipe
 team-form-ro = Somente leitura: vem do catálogo da equipe { $team }. Para mudar, copie para o seu catálogo.
-team-form-rw = Catálogo da equipe { $team }: o que você salvar vai para todos na próxima sincronização. A senha fica só no seu cofre.
 settings-pane-connection = Conexão
 settings-reconnect = Ao perder a conexão
 settings-check-title = Estado das máquinas

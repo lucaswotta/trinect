@@ -59,7 +59,8 @@ To see two machines side by side, or keep a screen on another monitor, hold the 
 ## 5. Import and team catalogs
 
 - **From other programs**: catalog "…" menu > "Import from another program…" reads Remmina, mRemoteNG, PuTTY, MobaXterm and CSV; "Import from ~/.ssh/config…" reads the OpenSSH file. A preview shows what comes in and what already exists.
-- **Team catalog**: Settings > Catalog > Team catalogs. The source can be a TOML file in a shared folder, a `git` repository, a CSV sheet, a CSV or JSON list at an HTTPS address, or the output of a command. Folder and `git` can be edited by everyone; sheet, address and command are read-only, and each update first shows what enters, changes and leaves. The team shows in the sidebar, in a section of its own.
+- **Team catalog**: Settings > Catalog > Team catalogs > "Add team catalog…", with a name and the address of the team file: `http://` or `https://`, or a local or network path. The file is the Trinect TOML, the same "Export catalog" writes. The team shows in the sidebar, in a section of its own with a lock: only whoever publishes the file changes connections and groups. Trinect updates each team when it opens and when you click "Update now"; with the server down, the copy of the last update still holds.
+- Teams from `git`, a CSV sheet, a command or a CSV/JSON list at an address, of earlier versions, leave the sidebar when 1.1.0 opens, with a notice. Ask whoever keeps the catalog for the address of the team file. CSV stays in Import, as a one-off copy.
 
 ## 6. Shortcuts, themes, updates and files
 

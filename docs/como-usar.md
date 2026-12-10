@@ -59,7 +59,8 @@ Para ver duas máquinas lado a lado ou deixar uma tela noutro monitor, segure a 
 ## 5. Importar e catálogo de equipe
 
 - **De outros programas**: menu "…" do catálogo > "Importar de outro programa…" lê Remmina, mRemoteNG, PuTTY, MobaXterm e CSV; "Importar do ~/.ssh/config…" lê o arquivo do OpenSSH. Uma prévia mostra o que entra e o que já existe.
-- **Catálogo de equipe**: Configurações > Catálogo > Catálogos da equipe. A fonte pode ser um arquivo TOML numa pasta compartilhada, um repositório `git`, uma planilha CSV, uma lista CSV ou JSON num endereço HTTPS, ou a saída de um comando. Pasta e `git` podem ser editados por todos; planilha, endereço e comando são somente leitura, e cada atualização mostra antes o que entra, muda e sai. A equipe aparece na lateral, numa seção própria.
+- **Catálogo de equipe**: Configurações > Catálogo > Catálogos da equipe > "Adicionar catálogo da equipe…", com um nome e o endereço do arquivo da equipe: `http://` ou `https://`, ou um caminho local ou de rede. O arquivo é o TOML do Trinect, o mesmo que "Exportar catálogo" grava. A equipe aparece na lateral, numa seção própria com cadeado: só quem publica o arquivo muda conexões e grupos. O Trinect atualiza cada equipe ao abrir e quando você clica em "Atualizar agora"; com o servidor fora do ar, a cópia da última atualização continua valendo.
+- Equipes de `git`, planilha CSV, comando ou lista CSV/JSON por endereço, das versões anteriores, saem da lateral ao abrir a 1.1.0, com um aviso. Peça a quem cuida do catálogo o endereço do arquivo da equipe. CSV continua em Importar, como cópia avulsa.
 
 ## 6. Atalhos, temas, atualizações e arquivos
 

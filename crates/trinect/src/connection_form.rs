@@ -363,9 +363,8 @@ pub struct ConnectionForm {
     test: Option<ConnectionTest>,
     /// Focus goes to the first field of the pane on the next frame.
     focus_pane: bool,
-    /// The team catalog the connection comes from, and whether it is
-    /// read-only there.
-    team: Option<(String, bool)>,
+    /// The team catalog the connection comes from.
+    team: Option<String>,
     /// The connection was just duplicated: the title says so.
     copy: bool,
     /// The group credentials of the catalog, as the app last gave them.
@@ -495,15 +494,15 @@ impl ConnectionForm {
         self
     }
 
-    /// A connection of the team catalog `name`: the editor says so and,
-    /// when `read_only`, only shows the data.
-    pub fn with_team(mut self, name: String, read_only: bool) -> Self {
-        self.team = Some((name, read_only));
+    /// A connection of the team catalog `name`: the editor says so and
+    /// only shows the data.
+    pub fn with_team(mut self, name: String) -> Self {
+        self.team = Some(name);
         self
     }
 
     fn read_only(&self) -> bool {
-        self.team.as_ref().is_some_and(|(_, read_only)| *read_only)
+        self.team.is_some()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -696,13 +695,8 @@ impl ConnectionForm {
                     .show(ui, |ui| {
                         ui.set_width(rect.width() - 2.0 * style::SPACE_6);
                         ui.spacing_mut().item_spacing = vec2(style::SPACE_2, style::SPACE_4);
-                        if let Some((team, read_only)) = &self.team {
-                            let (icon, text) = if *read_only {
-                                (Icon::Lock, t!("team-form-ro", team = team.as_str()))
-                            } else {
-                                (Icon::Users, t!("team-form-rw", team = team.as_str()))
-                            };
-                            components::note_box(ui, icon, &text);
+                        if let Some(team) = &self.team {
+                            components::note_box(ui, Icon::Lock, &t!("team-form-ro", team = team.as_str()));
                         }
                         // The `fieldset disabled` of the mockup: the data shows, nothing edits.
                         ui.add_enabled_ui(!self.read_only(), |ui| match self.pane {

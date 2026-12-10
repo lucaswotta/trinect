@@ -378,30 +378,7 @@ enum Message {
     Fonts(Vec<MonoFont>),
     /// A team sync ended: the team id, its part of the catalog when the
     /// sync started, and what came of it.
-    TeamSynced(String, Box<Catalog>, Result<Box<team::Synced>, String>),
-}
-
-/// A sync of a list kept elsewhere, waiting for the user to look at what
-/// it changes before it applies.
-struct TeamPreview {
-    team: String,
-    before: Catalog,
-    synced: Box<team::Synced>,
-    changes: team::Changes,
-}
-
-/// Conflicts of a team sync, answered one at a time.
-struct TeamConflicts {
-    team: String,
-    list: Vec<team::Conflict>,
-    next: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConflictChoice {
-    Mine,
-    Theirs,
-    Copy,
+    TeamSynced(String, bool, Box<Catalog>, Result<Box<team::Synced>, String>),
 }
 
 fn team_copy_notes(notes: &str, team: &str) -> String {
@@ -638,8 +615,9 @@ struct Trinect {
     /// `local.toml` of each team that loaded; a team missing here is
     /// `unloaded` and is not written.
     team_files: HashMap<String, catalog::Store<Catalog>>,
-    team_conflicts: Option<TeamConflicts>,
-    team_preview: Option<TeamPreview>,
+    /// Teams waiting for their sync, run one after the other; `true` when
+    /// the user asked, so a sync that changed nothing still says so.
+    team_queue: std::collections::VecDeque<(String, bool)>,
     file_dialog: Option<FileDialog>,
     import: Option<import_view::ImportWizard>,
     bulk: Option<import_view::BulkForm>,
@@ -708,6 +686,7 @@ impl Trinect {
         let (tx, rx) = mpsc::channel();
         let mut problems = Vec::new();
         let mut team_files = HashMap::new();
+        let mut legacy_removed = false;
         let (prefs, catalog, prefs_file, catalog_file) = match &config_dir {
             Some(dir) => {
                 let (prefs_file, prefs, error) =
@@ -716,6 +695,18 @@ impl Trinect {
                 let (catalog_file, mut catalog, error) =
                     catalog::Store::<Catalog>::open(dir.join(CATALOG_FILE));
                 problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
+                // Trinect 1.0 also read teams from git, sheets, lists at an
+                // address and commands; only the team TOML is read now.
+                for source in catalog.teams.iter().filter(|source| source.is_legacy()) {
+                    problems.push(t!("team-legacy-removed", team = source.name.as_str()));
+                    if let Err(error) = std::fs::remove_dir_all(team::dir(dir, &source.id))
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        problems.push(error.to_string());
+                    }
+                    legacy_removed = true;
+                }
+                catalog.teams.retain(|source| !source.is_legacy());
                 for index in 0..catalog.teams.len() {
                     let id = catalog.teams[index].id.clone();
                     match team::open_local(&team::dir(dir, &id)) {
@@ -742,7 +733,13 @@ impl Trinect {
         if !problems.is_empty() {
             notices.error(problems.join("; "), Instant::now());
         }
-        Self {
+        let team_queue = catalog
+            .teams
+            .iter()
+            .filter(|source| !source.unloaded)
+            .map(|source| (source.id.clone(), false))
+            .collect();
+        let mut app = Self {
             runtime,
             checker: port_check::Checker::default(),
             deferred_input: Vec::new(),
@@ -785,8 +782,7 @@ impl Trinect {
             undo: UndoStack::default(),
             team_syncing: None,
             team_files,
-            team_conflicts: None,
-            team_preview: None,
+            team_queue,
             file_dialog: None,
             import: None,
             bulk: None,
@@ -808,7 +804,11 @@ impl Trinect {
             grab: None,
             fonts: None,
             installed_font: None,
+        };
+        if legacy_removed {
+            app.save_catalog();
         }
+        app
     }
 
     /// Tells once that the folders of the former name were copied, or why
@@ -1548,8 +1548,8 @@ impl Trinect {
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::TeamSynced(id, before, result) => {
-                    self.team_synced(ctx, id, *before, result.map(|synced| *synced))
+                Message::TeamSynced(id, asked, before, result) => {
+                    self.team_synced(ctx, id, asked, *before, result.map(|synced| *synced))
                 }
                 Message::Connected(id, session) => {
                     // A tab closed while connecting drops the session here.
@@ -1902,7 +1902,7 @@ impl Trinect {
                 if let Some(connection) = self.catalog.get(&id) {
                     let mut form = ConnectionForm::new(connection.clone(), false, &self.catalog.connections);
                     if let Some(team) = self.catalog.team_of(&connection.folder) {
-                        form = form.with_team(team.name.clone(), team.read_only());
+                        form = form.with_team(team.name.clone());
                     }
                     self.editor = Some(form);
                 }
@@ -1917,7 +1917,7 @@ impl Trinect {
                     ..original.clone()
                 };
                 // A copy of a read-only team connection is the user's own.
-                if let Some(source) = self.catalog.team_of(&original.folder).filter(|s| s.read_only()) {
+                if let Some(source) = self.catalog.team_of(&original.folder) {
                     copy.name = original.name.clone();
                     copy.notes = team_copy_notes(&original.notes, &source.name);
                     copy.folder.clear();
@@ -2149,13 +2149,28 @@ impl Trinect {
         }
     }
 
-    /// Syncing is always the user's call: there is no periodic sync.
+    /// Puts team `id` in line for a sync the user asked for.
     fn sync_team(&mut self, ctx: &egui::Context, id: &str) {
+        if self.team_syncing.as_deref() != Some(id) && !self.team_queue.iter().any(|(queued, _)| queued == id)
+        {
+            self.team_queue.push_back((id.to_string(), true));
+        }
+        self.next_team_sync(ctx);
+    }
+
+    /// Starts the next sync in line once the one running ended. The teams
+    /// sync when the app opens and when the user asks, never on a timer.
+    fn next_team_sync(&mut self, ctx: &egui::Context) {
+        while self.team_syncing.is_none()
+            && let Some((id, asked)) = self.team_queue.pop_front()
+        {
+            self.start_team_sync(ctx, &id, asked);
+        }
+    }
+
+    fn start_team_sync(&mut self, ctx: &egui::Context, id: &str, asked: bool) {
         let Some(dir) = &self.config_dir else { return };
         let Some(source) = self.catalog.teams.iter().find(|source| source.id == id).cloned() else { return };
-        if self.team_syncing.is_some() {
-            return;
-        }
         let team_dir = team::dir(dir, id);
         if source.unloaded {
             let path = team::local_path(&team_dir).display().to_string();
@@ -2164,8 +2179,8 @@ impl Trinect {
             self.notices.push(NoticeKind::Error, text, Some(copy), Instant::now());
             return;
         }
-        // What another window synced or edited since joins the copy here
-        // first, or the sync would read its absence as a deletion.
+        // What another window changed since joins the copy here first, or
+        // the sync would drop it.
         match self.save_team(id) {
             Ok(kept) => self.notify_kept(kept),
             Err(error) => {
@@ -2179,7 +2194,7 @@ impl Trinect {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
             let result = team::sync(&source, &team_dir, &local);
-            let _ = tx.send(Message::TeamSynced(source.id, Box::new(local), result.map(Box::new)));
+            let _ = tx.send(Message::TeamSynced(source.id, asked, Box::new(local), result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -2188,128 +2203,53 @@ impl Trinect {
         &mut self,
         ctx: &egui::Context,
         id: String,
+        asked: bool,
         before: Catalog,
         result: Result<team::Synced, String>,
     ) {
         self.team_syncing = None;
-        let now = Instant::now();
-        let Some(index) = self.catalog.teams.iter().position(|source| source.id == id) else { return };
-        let name = self.catalog.teams[index].name.clone();
-        let synced = match result {
-            Ok(synced) => synced,
+        let Some(source) = self.catalog.teams.iter().find(|source| source.id == id) else { return };
+        match result {
+            Ok(synced) => self.apply_team_sync(ctx, id, asked, before, synced),
             Err(error) => {
+                let text = t!("team-sync-failed", team = source.name.as_str(), error = error.as_str());
                 if let Some(settings) = &mut self.settings {
                     settings.team_failed(&id, &error);
                 }
-                self.notices.error(t!("team-sync-failed", team = name, error = error), now);
-                return;
-            }
-        };
-        if self.catalog.teams[index].kind.is_sheet() {
-            let changes = team::changes(&team::part(&self.catalog, &id), &synced.merge.merged);
-            if !changes.is_empty() {
-                self.team_preview = Some(TeamPreview { team: id, before, synced: Box::new(synced), changes });
-                return;
+                self.notices.error(text, Instant::now());
             }
         }
-        self.apply_team_sync(ctx, id, before, synced);
+        self.next_team_sync(ctx);
     }
 
-    /// The preview of a sync from a list kept elsewhere: what enters,
-    /// changes and leaves, applied only on "Apply".
-    fn team_preview_ui(&mut self, ctx: &egui::Context) {
-        let Some(preview) = &self.team_preview else { return };
-        let Some(source) = self.catalog.teams.iter().find(|source| source.id == preview.team) else {
-            self.team_preview = None;
-            return;
-        };
-        let theme = theme::current(ctx);
-        let title = t!("team-preview-title", team = source.name.as_str());
-        let changes = &preview.changes;
-        let mut answer = None;
-        let modal = components::dialog(ctx, egui::Id::unique("team-preview"), style::DIALOG_M, |ui| {
-            if components::dialog_header(ui, Icon::Refresh, &title, None, true) {
-                answer = Some(false);
-            }
-            components::dialog_body(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    let sections = [
-                        (t!("team-preview-added", count = changes.added.len()), &changes.added, theme.ok),
-                        (
-                            t!("team-preview-changed", count = changes.changed.len()),
-                            &changes.changed,
-                            theme.warn,
-                        ),
-                        (
-                            t!("team-preview-removed", count = changes.removed.len()),
-                            &changes.removed,
-                            theme.danger,
-                        ),
-                    ];
-                    for (head, names, color) in sections {
-                        if names.is_empty() {
-                            continue;
-                        }
-                        ui.label(egui::RichText::new(head).strong().color(color.color32()));
-                        for name in names {
-                            ui.label(format!("• {name}"));
-                        }
-                        ui.add_space(style::SPACE_2);
-                    }
-                });
-            });
-            components::dialog_footer(
-                ui,
-                |_| {},
-                |ui| {
-                    if ui.add(components::button(t!("app-cancel"))).clicked() {
-                        answer = Some(false);
-                    }
-                    let apply = ui.add(components::primary(t!("team-preview-apply")));
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        apply.request_focus();
-                    }
-                    if apply.clicked() {
-                        answer = Some(true);
-                    }
-                },
-            );
-        });
-        if modal.should_close() && answer.is_none() {
-            answer = Some(false);
-        }
-        let Some(apply) = answer else { return };
-        let preview = self.team_preview.take().expect("shown");
-        if apply {
-            self.apply_team_sync(ctx, preview.team, preview.before, *preview.synced);
-        } else {
-            self.notices.push(NoticeKind::Info, t!("team-preview-skipped"), None, Instant::now());
-        }
-    }
-
-    fn apply_team_sync(&mut self, ctx: &egui::Context, id: String, before: Catalog, synced: team::Synced) {
+    fn apply_team_sync(
+        &mut self,
+        ctx: &egui::Context,
+        id: String,
+        asked: bool,
+        before: Catalog,
+        synced: team::Synced,
+    ) {
         let now = Instant::now();
         let Some(index) = self.catalog.teams.iter().position(|source| source.id == id) else { return };
         let name = self.catalog.teams[index].name.clone();
-        // An edit made here while the sync ran joins its result; the sync
+        // A change made here while the sync ran joins its result; the sync
         // itself wrote neither `local.toml` nor `base.toml`.
         let current = team::part(&self.catalog, &id);
         let merged = if current == before {
-            synced.merge.merged.clone()
+            synced.merged.clone()
         } else {
-            Catalog::rebase(&before, &current, &synced.merge.merged)
+            Catalog::rebase(&before, &current, &synced.merged)
         };
-        team::attach(&mut self.catalog, &id, &merged);
-        if !synced.merge.conflicts.is_empty() {
-            self.save_catalog();
-            self.team_conflicts = Some(TeamConflicts { team: id, list: synced.merge.conflicts, next: 0 });
-            return;
+        let changes = team::changes(&current, &merged);
+        if merged != current {
+            team::attach(&mut self.catalog, &id, &merged);
+            // The steps before the sync would bring back what it replaced.
+            let pending = self.undo.pending_deletes();
+            self.purge(ctx, pending);
+            self.undo = UndoStack::default();
         }
         self.catalog.teams[index].synced = Some(port_check::unix_now());
-        // The steps before the sync would bring back what it replaced.
-        let pending = self.undo.pending_deletes();
-        self.purge(ctx, pending);
-        self.undo = UndoStack::default();
         let unsaved = self.save_catalog();
         // Only after `local.toml` holds the result: see `team::save_base`.
         // A failed write was already reported; the base stays where it was.
@@ -2323,17 +2263,20 @@ impl Trinect {
             return;
         }
         let at = chrono::Local::now().format("%H:%M").to_string();
-        let text = match (synced.received, synced.published) {
-            (0, false) => t!("team-synced-none", team = name, at = at),
-            (received, published) => {
-                t!(
-                    "team-synced",
-                    team = name,
-                    at = at,
-                    received = received,
-                    sent = if published { "yes" } else { "no" }
-                )
+        let text = if changes.is_empty() {
+            if !asked {
+                return;
             }
+            t!("team-synced-none", team = name, at = at)
+        } else {
+            t!(
+                "team-synced",
+                team = name,
+                at = at,
+                added = changes.added.len(),
+                changed = changes.changed.len(),
+                removed = changes.removed.len()
+            )
         };
         self.notices.push(NoticeKind::Ok, text, None, now);
     }
@@ -2348,6 +2291,7 @@ impl Trinect {
     /// The team connections leave the app; nothing changes at the source.
     fn remove_team(&mut self, id: &str) {
         self.team_files.remove(id);
+        self.team_queue.retain(|(queued, _)| queued != id);
         team::detach(&mut self.catalog, id);
         self.catalog.teams.retain(|source| source.id != id);
         if let catalog_list::Filter::Group(folder) = &self.catalog_view.filter
@@ -2363,99 +2307,6 @@ impl Trinect {
         {
             self.notices.error(error.to_string(), Instant::now());
         }
-    }
-
-    /// `conflictDialog` of the mockup, one conflict at a time; once all are
-    /// settled, the sync runs again and sends the result.
-    fn team_conflict_ui(&mut self, ctx: &egui::Context) {
-        let Some(pending) = &self.team_conflicts else { return };
-        let conflict = &pending.list[pending.next];
-        let Some(source) = self.catalog.teams.iter().find(|source| source.id == pending.team) else {
-            self.team_conflicts = None;
-            return;
-        };
-        let either = conflict.mine.as_ref().or(conflict.theirs.as_ref()).expect("a conflict has a side");
-        let address = |side: &Option<Connection>| match side {
-            Some(c) => format!("{}@{}:{}", c.ssh.user, c.host, c.ssh.port),
-            None => t!("team-conflict-deleted"),
-        };
-        let (mut choice, mut copy) = (None, false);
-        components::dialog(ctx, egui::Id::unique("team-conflict"), style::DIALOG_M, |ui| {
-            components::dialog_header(
-                ui,
-                Icon::Alert,
-                &t!("team-conflict-title", name = either.name.as_str()),
-                None,
-                false,
-            );
-            components::dialog_body(ui, |ui| {
-                ui.add(egui::Label::new(t!("team-conflict-text", team = source.name.as_str())).wrap());
-                // `.info-box`: 12 px rows, the label in a 104 px column.
-                egui::Grid::new("team-conflict-sides")
-                    .num_columns(2)
-                    .min_col_width(104.0)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        let caption =
-                            |text: String| egui::RichText::new(text).size(style::TEXT_CAPTION).weak();
-                        ui.label(caption(t!("team-conflict-mine")));
-                        mono_strong(ui, &address(&conflict.mine));
-                        ui.end_row();
-                        ui.label(caption(t!("team-conflict-theirs")));
-                        mono_strong(ui, &address(&conflict.theirs));
-                        ui.end_row();
-                    });
-            });
-            // The three buttons do not fit in 480 px: "Manter a minha" wraps
-            // to a row of its own, as the mockup's `flex-wrap`.
-            components::dialog_footer(
-                ui,
-                |_| {},
-                |ui| {
-                    copy = ui.add(components::button(t!("team-copy-to-mine")).icon(Icon::Copy)).clicked();
-                    if ui.add(components::button(t!("team-use-theirs"))).clicked() {
-                        choice = Some(ConflictChoice::Theirs);
-                    }
-                },
-            );
-            let keep =
-                components::dialog_footer_row(ui, |ui| ui.add(components::primary(t!("team-keep-mine"))));
-            if keep.clicked() {
-                choice = Some(ConflictChoice::Mine);
-            }
-        });
-        let Some(choice) = choice.or(copy.then_some(ConflictChoice::Copy)) else { return };
-        let (team_id, team_name) = (pending.team.clone(), source.name.clone());
-        let conflict = conflict.clone();
-        let mut part = team::part(&self.catalog, &team_id);
-        if choice != ConflictChoice::Mine {
-            if choice == ConflictChoice::Copy {
-                let copy = Connection {
-                    id: catalog::new_id(),
-                    folder: String::new(),
-                    notes: team_copy_notes(&either.notes, &team_name),
-                    ..either.clone()
-                };
-                self.catalog.upsert(copy);
-            }
-            part.remove(&conflict.id);
-            part.connections.extend(conflict.theirs.clone());
-            team::attach(&mut self.catalog, &team_id, &part);
-        }
-        let pending = self.team_conflicts.as_mut().expect("shown");
-        pending.next += 1;
-        if pending.next < pending.list.len() {
-            return;
-        }
-        let pending = self.team_conflicts.take().expect("shown");
-        self.save_catalog();
-        if let Some(dir) = &self.config_dir
-            && let Err(error) = team::settle(&team::dir(dir, &team_id), &pending.list)
-        {
-            self.notices.error(error, Instant::now());
-            return;
-        }
-        self.sync_team(ctx, &team_id);
     }
 
     /// Keeps the catalog before a change for `Ctrl+Z`; `deleted` connections
@@ -2518,8 +2369,7 @@ impl Trinect {
         self.wall_ask_ui(ctx);
         self.multi_ui(ctx);
         self.confirm_command_ui(ctx);
-        self.team_conflict_ui(ctx);
-        self.team_preview_ui(ctx);
+        self.next_team_sync(ctx);
         if let Some(settings) = &mut self.settings {
             settings.team_syncing = self.team_syncing.clone();
             let commands = self.catalog.commands.clone();
@@ -3184,8 +3034,6 @@ impl Trinect {
             || self.key_changed.is_some()
             || self.login_prompt.is_some()
             || self.wall_ask.is_some()
-            || self.team_conflicts.is_some()
-            || self.team_preview.is_some()
     }
 
     /// Gives the focus back to the widget that had it when the first dialog
@@ -7634,21 +7482,14 @@ mod tests {
         }
     }
 
-    /// A configuration folder with an editable team `n2` whose shared file,
+    /// A configuration folder with a team `n2` whose team file,
     /// `base.toml` and `local.toml` hold connection `a`.
     fn team_config(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("trinect-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = dir.join("shared.toml");
-        let source = team::Source {
-            id: "n2".into(),
-            name: "N2".into(),
-            kind: team::Kind::Folder,
-            source: shared.to_string_lossy().into_owned(),
-            mode: team::Mode::Rw,
-            synced: Some(1),
-            unloaded: false,
-        };
+        let mut source = team::Source::new("n2".into(), "N2".into(), shared.to_string_lossy().into_owned());
+        source.synced = Some(1);
         Catalog { teams: vec![source], ..Catalog::default() }.save(&dir.join(CATALOG_FILE)).unwrap();
         let mut a = Connection::new();
         a.id = "a".into();
@@ -7679,7 +7520,7 @@ mod tests {
         let local = team::local_path(&team_dir);
         std::fs::remove_file(&local).unwrap();
         std::fs::create_dir(&local).unwrap();
-        app.team_synced(&egui::Context::default(), "n2".into(), before, Ok(synced));
+        app.team_synced(&egui::Context::default(), "n2".into(), false, before, Ok(synced));
         let base = Catalog::load(&team_dir.join("base.toml")).unwrap();
         assert!(base.get("b").is_none(), "the base does not get ahead of `local.toml`");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -7744,26 +7585,30 @@ mod tests {
         let mut first = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
         let mut second = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
         let mut stale = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
-        // The first window adds `x` to the team, as a sync there would.
-        let mut x = first.catalog.get("a").unwrap().clone();
-        x.id = "x".into();
-        first.catalog.upsert(x);
+        let port = |catalog: &Catalog| catalog.get("a").unwrap().ssh.port;
+        // The first window changes a field of `a` here.
+        first.catalog.connections.iter_mut().find(|c| c.id == "a").unwrap().ssh.port = 2201;
         first.save_catalog();
-        // The second window, which never saw `x`, saves its own change.
-        second.catalog.connections.iter_mut().find(|c| c.id == "a").unwrap().favorite = true;
+        // The second window, which never saw it, saves its own change.
+        let credential = GroupCredential { user: "suporte".into(), ..Default::default() };
+        second.catalog.set_group_credential("@n2/Rede", Some(credential));
         second.save_catalog();
         let local = team::load_local(&team_dir).unwrap();
-        assert!(local.get("x").is_some(), "the second window keeps `x`");
-        assert!(local.get("a").unwrap().favorite && second.catalog.get("x").is_some());
+        assert_eq!(port(&local), 2201, "the second window keeps the port");
+        assert!(local.folder_credentials.contains_key("Rede") && port(&second.catalog) == 2201);
         // A window that saved nothing since reads the file before a sync,
-        // or `x` would go to the team as deleted here.
+        // or the port would go back to the team value.
+        let shared = std::fs::read_to_string(dir.join("shared.toml")).unwrap();
         stale.sync_team(&egui::Context::default(), "n2");
-        assert!(stale.catalog.get("x").is_some());
-        assert!(matches!(
-            stale.rx.recv_timeout(Duration::from_secs(10)),
-            Ok(Message::TeamSynced(_, _, Ok(_)))
-        ));
-        assert!(Catalog::load(&dir.join("shared.toml")).unwrap().get("x").is_some());
+        assert_eq!(port(&stale.catalog), 2201);
+        let Ok(Message::TeamSynced(id, asked, before, Ok(synced))) =
+            stale.rx.recv_timeout(Duration::from_secs(10))
+        else {
+            panic!("the sync ends");
+        };
+        stale.team_synced(&egui::Context::default(), id, asked, *before, Ok(*synced));
+        assert_eq!(port(&stale.catalog), 2201);
+        assert_eq!(std::fs::read_to_string(dir.join("shared.toml")).unwrap(), shared, "the team file stays");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

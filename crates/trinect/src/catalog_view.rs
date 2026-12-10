@@ -1045,20 +1045,12 @@ impl CatalogView {
     ) {
         let syncing = self.team_syncing.as_deref() == Some(source.id.as_str());
         ui.add_space(style::SPACE_2 - ROW_GAP);
-        let where_from = match source.kind {
-            crate::team::Kind::Git => t!("team-kind-git"),
-            crate::team::Kind::Folder => t!("team-kind-folder"),
-            crate::team::Kind::Csv => t!("team-kind-csv"),
-            crate::team::Kind::Url => t!("team-kind-url"),
-            crate::team::Kind::Command => t!("team-kind-command"),
-        };
         let head = ui.horizontal(|ui| {
             ui.set_height(style::ROW_HEIGHT);
             ui.spacing_mut().item_spacing.x = TREE_GAP;
             ui.add_space(style::SPACE_2);
             let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            let icon = if source.read_only() { Icon::Lock } else { Icon::Users };
-            crate::icons::paint(ui.painter(), rect, icon, theme.text_weak.color32());
+            crate::icons::paint(ui.painter(), rect, Icon::Lock, theme.text_weak.color32());
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(t!("team-head", team = source.name.as_str()))
@@ -1087,7 +1079,7 @@ impl CatalogView {
                 .on_hover_text(t!("team-last-sync"));
             });
         });
-        head.response.on_hover_text(format!("{where_from}: {}", source.source));
+        head.response.on_hover_text(source.source.as_str());
         let root = source.root();
         let groups: Vec<String> = catalog
             .folders
@@ -1163,7 +1155,7 @@ impl CatalogView {
             Lead::Swatch(color_of(folder)),
             name,
             Some(count),
-            team.is_some_and(|team| team.read_only()),
+            team.is_some(),
             current,
             tree_indent(depth),
         );
@@ -1226,8 +1218,7 @@ impl CatalogView {
             self.filter = Filter::Group(folder.to_string());
         }
         if let Some(team) = team {
-            let hint = if team.read_only() { t!("team-group-ro-hint") } else { t!("team-group-rw-hint") };
-            let response = response.on_hover_text(hint);
+            let response = response.on_hover_text(t!("team-group-ro-hint"));
             self.drop_target(ui, &response, catalog, folder, action);
             response.context_menu(|ui| team_group_menu(ui, catalog, team, folder, action));
             return;
@@ -2193,7 +2184,7 @@ impl CatalogView {
         action: &mut Option<CatalogAction>,
     ) {
         let id = &connection.id;
-        if let Some(team) = catalog.team_of(&connection.folder).filter(|team| team.read_only()) {
+        if let Some(team) = catalog.team_of(&connection.folder) {
             read_only_menu(ui, team, connection, action);
             return;
         }
@@ -2749,13 +2740,9 @@ fn team_group_menu(
     if ui.add(sync).clicked() {
         *action = Some(CatalogAction::SyncTeam(team.id.clone()));
     }
-    let (text, hint) = if team.read_only() {
-        (t!("team-ro-short"), t!("team-ro-group-hint"))
-    } else {
-        (t!("team-rw-short"), t!("team-rw-group-hint"))
-    };
     egui::Frame::NONE.inner_margin(egui::Margin { left: 30, right: 8, top: 0, bottom: 6 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(text).size(style::TEXT_CAPTION).weak()).on_hover_text(hint)
+        ui.label(egui::RichText::new(t!("team-ro-short")).size(style::TEXT_CAPTION).weak())
+            .on_hover_text(t!("team-ro-group-hint"))
     });
 }
 

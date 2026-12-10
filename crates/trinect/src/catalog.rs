@@ -400,7 +400,7 @@ pub fn group_credentials<'a>(
     credentials: &'a BTreeMap<String, GroupCredential>,
     folder: &str,
 ) -> Vec<(&'a str, &'a GroupCredential)> {
-    std::iter::successors(Some(folder), |path| path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent))
+    ancestors(folder)
         .filter_map(|path| credentials.get_key_value(path))
         .map(|(group, credential)| (group.as_str(), credential))
         .collect()
@@ -430,6 +430,16 @@ impl GroupCredential {
         };
         connection.ssh.jump = if self.jump == connection.id { String::new() } else { self.jump.clone() };
     }
+}
+
+/// `folder` and its parents, nearest first. A team file ends at its root,
+/// the empty path, whose settings are those of the published group; in the
+/// app catalog a team ends at `@id`, and the personal groups never reach
+/// the empty path, which no setting of theirs uses.
+fn ancestors(folder: &str) -> impl Iterator<Item = &str> {
+    let root = (!folder.is_empty() && !folder.starts_with('@')).then_some("");
+    std::iter::successors(Some(folder), |path| path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent))
+        .chain(root)
 }
 
 /// `folder` is `parent` or below it; the empty parent holds everything.
@@ -650,7 +660,12 @@ impl Catalog {
         folders.sort_by_key(|folder| folder.to_lowercase());
         folders.dedup();
         self.folders = folders;
-        self.folder_credentials.retain(|folder, _| self.folders.contains(folder));
+        // The root of a team file, and `@id` of a team in the app catalog,
+        // hold the credential of the published group without being groups.
+        let root = |folder: &str| {
+            !folder.contains(FOLDER_SEPARATOR) && (folder.is_empty() || folder.starts_with('@'))
+        };
+        self.folder_credentials.retain(|folder, _| root(folder) || self.folders.contains(folder));
         self.sync_inherited();
     }
 
@@ -736,9 +751,9 @@ impl Catalog {
         }
     }
 
-    /// A group of a read-only team catalog: nothing in it changes here.
+    /// A group of a team catalog: its structure is of whoever publishes it.
     pub fn read_only(&self, folder: &str) -> bool {
-        self.team_of(folder).is_some_and(crate::team::Source::read_only)
+        self.team_of(folder).is_some()
     }
 
     /// The catalog of this person alone, as `catalog.toml` keeps it.
@@ -764,12 +779,10 @@ impl Catalog {
     /// Where the SFTP tree of `connection` opens: its own folder or,
     /// without one, that of its nearest group.
     pub fn sftp_start<'a>(&'a self, connection: &'a Connection) -> Option<&'a SftpStart> {
-        connection.sftp_start.as_ref().or_else(|| {
-            std::iter::successors(Some(connection.folder.as_str()), |path| {
-                path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent)
-            })
-            .find_map(|path| self.folder_sftp.get(path))
-        })
+        connection
+            .sftp_start
+            .as_ref()
+            .or_else(|| ancestors(&connection.folder).find_map(|path| self.folder_sftp.get(path)))
     }
 
     pub fn get(&self, id: &str) -> Option<&Connection> {
@@ -1399,15 +1412,7 @@ mod tests {
 
     #[test]
     fn rebase_merges_each_team_and_saved_command() {
-        let team = |id: &str| crate::team::Source {
-            id: id.into(),
-            name: id.to_uppercase(),
-            kind: crate::team::Kind::Folder,
-            source: String::new(),
-            mode: crate::team::Mode::Rw,
-            synced: None,
-            unloaded: false,
-        };
+        let team = |id: &str| crate::team::Source::new(id.into(), id.to_uppercase(), String::new());
         let command =
             |name: &str| SavedCommand { name: name.into(), command: "uptime".into(), ..Default::default() };
         let base = Catalog {
@@ -1431,10 +1436,8 @@ mod tests {
             merged.commands.iter().map(|c| (c.name.as_str(), c.command.as_str())).collect();
         assert_eq!(commands, [("a", "df -h")]);
         // The flag of this process alone is no change to the file.
-        let flagged = Catalog {
-            teams: vec![crate::team::Source { unloaded: true, ..team("t1") }],
-            ..Catalog::default()
-        };
+        let mut flagged = Catalog { teams: vec![team("t1")], ..Catalog::default() };
+        flagged.teams[0].unloaded = true;
         assert_eq!(flagged.teams, vec![team("t1")]);
     }
 
