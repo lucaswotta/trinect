@@ -54,6 +54,9 @@ pub struct Catalog {
     /// under groups prefixed with `@<id>/`.
     #[serde(default, rename = "team", skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<crate::team::Source>,
+    /// Where each group was last published for a team.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publish: BTreeMap<String, crate::team_publish::Publish>,
 }
 
 /// A command saved for every connection (`scope` empty) or for a group and
@@ -688,6 +691,7 @@ impl Catalog {
                 .collect(),
             commands: by_item(&base.commands, &mine.commands, &theirs.commands),
             teams: by_id(&base.teams, &mine.teams, &theirs.teams, |team| &team.id),
+            publish: by_group(&base.publish, &mine.publish, &theirs.publish),
         };
         merged.normalize();
         merged
@@ -884,6 +888,10 @@ impl Catalog {
             .into_iter()
             .map(|(folder, start)| (rename(&folder), start))
             .collect();
+        self.publish = std::mem::take(&mut self.publish)
+            .into_iter()
+            .map(|(folder, publish)| (rename(&folder), publish))
+            .collect();
         self.view_only_folders =
             std::mem::take(&mut self.view_only_folders).iter().map(|folder| rename(folder)).collect();
         self.normalize();
@@ -916,6 +924,7 @@ impl Catalog {
         self.folder_colors.retain(|current, _| !is_within(current, folder));
         self.folder_credentials.retain(|current, _| !is_within(current, folder));
         self.folder_sftp.retain(|current, _| !is_within(current, folder));
+        self.publish.retain(|current, _| !is_within(current, folder));
         self.view_only_folders.retain(|current| !is_within(current, folder));
         self.normalize();
         moved
@@ -1163,6 +1172,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Vazia".into()],
             folder_colors: BTreeMap::from([("Filiais".into(), "#3b82f6".into())]),
             connections: vec![
@@ -1200,6 +1210,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Filiais/Filial 117".into(), "Filiais 2".into()],
             folder_colors: BTreeMap::from([("Filiais/Filial 117".into(), "#ff0000".into())]),
             connections: vec![machine("A", "Filiais/Filial 117", &[]), machine("B", "Filiais 2", &[])],
@@ -1248,6 +1259,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![
@@ -1317,6 +1329,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![first.clone()],
@@ -1330,6 +1343,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![command.clone()],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Vazia".into()],
             folder_colors: BTreeMap::from([
                 ("Filial 117".into(), "#ffffff".into()),
@@ -1365,6 +1379,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![machine("Estação 301", "Filial 117", &[])],

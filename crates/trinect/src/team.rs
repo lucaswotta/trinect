@@ -95,6 +95,19 @@ fn scoped(id: &str, folder: &str) -> String {
     if folder.is_empty() { format!("@{id}") } else { format!("@{id}{FOLDER_SEPARATOR}{folder}") }
 }
 
+/// Start of the vault id of a group credential a person set on a group of
+/// a team, apart from the ids the team file brings.
+const OWN_CREDENTIAL: &str = "own-";
+
+pub fn own_credential_id() -> String {
+    format!("{OWN_CREDENTIAL}{}", catalog::new_id())
+}
+
+/// A group credential set here, not one of the team file.
+pub fn is_own_credential(credential: &catalog::GroupCredential) -> bool {
+    credential.id.starts_with(OWN_CREDENTIAL)
+}
+
 /// The connection as the team file has it: the favorite and the last use
 /// are of each person.
 pub fn shared(connection: &Connection) -> Connection {
@@ -238,6 +251,10 @@ pub struct Synced {
     pub merged: Catalog,
     /// The team file as read, the new `base.toml`, for `save_base`.
     pub base: Catalog,
+    /// The sealed group passwords of the team file.
+    pub locked: Option<crate::team_seal::Locked>,
+    /// What became of them, once the caller tried the vault.
+    pub unlock: Option<crate::team_seal::Unlock>,
 }
 
 /// Reads the team file and merges it with `local`. `local.toml` and
@@ -245,8 +262,8 @@ pub struct Synced {
 /// change the team copy, and a write here would drop that change.
 pub fn sync(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
     let base = Catalog::load(&team_dir.join("base.toml"))?;
-    let remote = fetch(&source.source)?;
-    Ok(Synced { merged: merge(&base, local, &remote), base: remote })
+    let (remote, locked) = fetch(&source.source)?;
+    Ok(Synced { merged: merge(&base, local, &remote), base: remote, locked, unlock: None })
 }
 
 /// The source is read over HTTP, not as a path.
@@ -255,10 +272,10 @@ fn is_address(source: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// The team file at `source`, without what is of each person. A file that
-/// is not there is an error, never an empty team: a share not mounted
-/// would read as every team connection gone.
-fn fetch(source: &str) -> Result<Catalog, String> {
+/// The team file at `source`, without what is of each person, and its
+/// sealed passwords. A file that is not there is an error, never an empty
+/// team: a share not mounted would read as every team connection gone.
+fn fetch(source: &str) -> Result<(Catalog, Option<crate::team_seal::Locked>), String> {
     let text = if is_address(source) {
         crate::http::get_text(source.trim())?
     } else {
@@ -274,6 +291,8 @@ fn fetch(source: &str) -> Result<Catalog, String> {
         return Err(format!("{}: {}", source.trim(), t!("team-file-empty")));
     }
     let mut remote = Catalog::from_toml(text).map_err(|error| format!("{}: {error}", source.trim()))?;
+    let locked =
+        crate::team_seal::Locked::read(text).map_err(|error| format!("{}: {error}", source.trim()))?;
     remote.teams.clear();
     remote.view_only_folders.clear();
     remote.connections = remote.connections.iter().map(shared).collect();
@@ -285,7 +304,7 @@ fn fetch(source: &str) -> Result<Catalog, String> {
         }
     }
     remote.normalize();
-    Ok(remote)
+    Ok((remote, locked))
 }
 
 /// What a sync changed here, by connection name, for the notice after it.

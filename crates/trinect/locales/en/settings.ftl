@@ -285,6 +285,38 @@ team-remove-text = { $count ->
    *[other] The catalog and its { $count } connections leave the sidebar.
 } Nothing changes at the source; you can add it again.
 team-legacy-removed = Team { $team } used a source Trinect no longer reads (git, sheet, command or CSV/JSON list) and left the sidebar. Ask whoever keeps the catalog for the address of the team file and add it again.
+team-password-title = Team password of { $team }
+team-password-text = The team file brings the group password sealed. Type the team password, which whoever keeps the catalog passes on apart. It stays in the vault and is asked again only if it changes.
+team-password-changed = The team password kept in the vault no longer opens the file: whoever keeps the catalog changed it. Type the new one.
+team-password-hint = Team password
+team-password-later = Not now
+team-password-open = Open
+team-password-opening = Opening…
+team-password-wrong = Wrong team password. Nothing was saved.
+team-password-stored = Team password kept in the vault: the machines of { $team } use the group credential.
+team-seal-wrong-password = wrong team password
+team-seal-damaged = the password sealed in the team file is damaged or was changed
+publish-menu = Publish for the team…
+publish-title = Publish { $group } for the team
+publish-note = The group becomes the team catalog: its subgroups show right under the team, and its credential holds for every machine. Whoever adds the address of the file in Settings > Catalog > Team catalogs only reads it; the app of the others never writes to it.
+publish-where = Where to write
+publish-to-path = A file on this computer or in a network folder
+publish-to-machine = A file on a machine of the catalog, over SFTP (e.g. the web server that serves the file)
+publish-pick-machine = Pick the machine
+publish-remote-hint = /var/www/html/trinect/team.toml
+publish-commands = Saved commands that go with it
+publish-password = Team password
+publish-password-hint = Pass it on to the others apart (in person or by message)
+publish-password-kept = Kept in the vault; type to change it
+publish-password-note = Seals the passwords of the group credentials in the file. Without it, whoever downloads the file does not see the passwords.
+publish-go = Publish
+publish-running = Publishing…
+publish-needs-target = Pick where to write the file.
+publish-needs-password = Type the team password: the group passwords only go sealed.
+publish-done = { $count ->
+    [one] 1 connection
+   *[other] { $count } connections
+} of { $group } published to { $path }.
 team-remove = Remove
 team-add = Add team catalog…
 team-add-legend = Add team catalog

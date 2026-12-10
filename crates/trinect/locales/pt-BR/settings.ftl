@@ -285,6 +285,38 @@ team-remove-text = { $count ->
    *[other] O catálogo e as { $count } conexões dele saem da lateral.
 } Nada muda na origem; dá para adicionar de novo.
 team-legacy-removed = A equipe { $team } usava uma fonte que o Trinect não lê mais (git, planilha, comando ou lista CSV/JSON) e saiu da lateral. Peça a quem cuida do catálogo o endereço do arquivo da equipe e adicione de novo.
+team-password-title = Senha da equipe { $team }
+team-password-text = O arquivo da equipe traz a senha do grupo selada. Digite a senha da equipe, que quem cuida do catálogo passa por fora. Ela fica no cofre e só é pedida de novo se mudar.
+team-password-changed = A senha da equipe guardada no cofre não abre mais o arquivo: quem cuida do catálogo trocou a senha. Digite a nova.
+team-password-hint = Senha da equipe
+team-password-later = Agora não
+team-password-open = Abrir
+team-password-opening = Abrindo…
+team-password-wrong = Senha da equipe errada. Nada foi gravado.
+team-password-stored = Senha da equipe guardada no cofre: as máquinas de { $team } usam a credencial do grupo.
+team-seal-wrong-password = senha da equipe errada
+team-seal-damaged = a senha selada no arquivo da equipe está danificada ou foi alterada
+publish-menu = Publicar para a equipe…
+publish-title = Publicar { $group } para a equipe
+publish-note = O grupo vira o catálogo da equipe: os subgrupos dele aparecem direto sob a equipe, e a credencial dele vale para todas as máquinas. Quem adiciona o endereço do arquivo em Configurações > Catálogo > Catálogos da equipe só lê; o app dos colegas nunca escreve nele.
+publish-where = Onde gravar
+publish-to-path = Arquivo neste computador ou numa pasta de rede
+publish-to-machine = Arquivo numa máquina do catálogo, por SFTP (ex.: o servidor web que serve o arquivo)
+publish-pick-machine = Escolha a máquina
+publish-remote-hint = /var/www/html/trinect/equipe.toml
+publish-commands = Comandos salvos que vão junto
+publish-password = Senha da equipe
+publish-password-hint = Passe aos colegas por fora (pessoalmente ou por mensagem)
+publish-password-kept = Guardada no cofre; digite para trocar
+publish-password-note = Sela no arquivo as senhas das credenciais do grupo. Sem ela, quem baixar o arquivo não vê as senhas.
+publish-go = Publicar
+publish-running = Publicando…
+publish-needs-target = Escolha onde gravar o arquivo.
+publish-needs-password = Digite a senha da equipe: as senhas do grupo só vão seladas.
+publish-done = { $count ->
+    [one] 1 conexão
+   *[other] { $count } conexões
+} de { $group } publicadas em { $path }.
 team-remove = Remover
 team-add = Adicionar catálogo da equipe…
 team-add-legend = Adicionar catálogo da equipe

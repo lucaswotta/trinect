@@ -35,6 +35,7 @@ mod opener;
 mod port_check;
 mod ports;
 mod prefs;
+mod publish_view;
 mod renderer;
 mod screens;
 mod service_help;
@@ -50,6 +51,8 @@ mod tab_drag;
 mod tabs;
 mod target;
 mod team;
+mod team_publish;
+mod team_seal;
 mod terminal;
 mod theme;
 mod theme_editor;
@@ -90,7 +93,7 @@ use crate::prefs::{Language, Preferences};
 use crate::settings_view::SettingsView;
 use crate::sftp::{SftpColumn, StartPin};
 use crate::tabs::{CtrlHold, TabId, Tabs};
-use crate::target::{Secrets, Target};
+use crate::target::{Jump, Secrets, Target};
 use crate::terminal::{TerminalColumn, TerminalSettings};
 use crate::vault::{Change, Secret};
 use crate::vnc_view::VncView;
@@ -379,6 +382,24 @@ enum Message {
     /// A team sync ended: the team id, its part of the catalog when the
     /// sync started, and what came of it.
     TeamSynced(String, bool, Box<Catalog>, Result<Box<team::Synced>, String>),
+    /// The team password typed for a team opened its sealed passwords, or
+    /// not.
+    TeamUnlocked(String, team_seal::Unlock),
+    /// A group was published for a team: how many connections went.
+    TeamPublished(String, Result<usize, String>),
+}
+
+/// The team password asked for a team file with sealed group passwords.
+struct TeamPasswordAsk {
+    team: String,
+    locked: team_seal::Locked,
+    /// The password kept in the vault no longer opens the file.
+    changed: bool,
+    typed: String,
+    error: Option<String>,
+    /// Opening it runs in the background: PBKDF2 takes a moment.
+    opening: bool,
+    focus: bool,
 }
 
 fn team_copy_notes(notes: &str, team: &str) -> String {
@@ -598,6 +619,8 @@ struct Trinect {
     gallery: snapshot::Gallery,
     editor: Option<ConnectionForm>,
     group_credential: Option<connection_form::GroupCredentialForm>,
+    team_password: Option<TeamPasswordAsk>,
+    publish: Option<publish_view::PublishForm>,
     /// Open while the quick connection dialog is shown.
     quick: Option<ConnectForm>,
     /// "Open a connection", the "+" of the tab bar.
@@ -769,6 +792,8 @@ impl Trinect {
             gallery: snapshot::Gallery::new(snapshot::default_dir()),
             editor: None,
             group_credential: None,
+            team_password: None,
+            publish: None,
             quick: None,
             opener: None,
             service_help: None,
@@ -1551,6 +1576,8 @@ impl Trinect {
                 Message::TeamSynced(id, asked, before, result) => {
                     self.team_synced(ctx, id, asked, *before, result.map(|synced| *synced))
                 }
+                Message::TeamUnlocked(id, unlock) => self.team_unlocked(id, unlock),
+                Message::TeamPublished(group, result) => self.team_published(group, result),
                 Message::Connected(id, session) => {
                     // A tab closed while connecting drops the session here.
                     let Some(tab) = self.sessions.get_mut(id) else { continue };
@@ -2121,6 +2148,10 @@ impl Trinect {
             }
             CatalogAction::Export => self.file_dialog = Some(FileDialog::Export(default_export_path(), None)),
             CatalogAction::Settings => self.settings = Some(SettingsView::new(&self.prefs)),
+            CatalogAction::Publish(group) => {
+                self.publish =
+                    Some(publish_view::PublishForm::new(&self.catalog, &group, self.runtime.handle()));
+            }
             CatalogAction::GroupCredential(group) => {
                 self.group_credential =
                     Some(connection_form::GroupCredentialForm::new(&self.catalog, &group));
@@ -2193,7 +2224,11 @@ impl Trinect {
         self.team_syncing = Some(id.to_string());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
-            let result = team::sync(&source, &team_dir, &local);
+            let result = team::sync(&source, &team_dir, &local).map(|mut synced| {
+                synced.unlock =
+                    synced.locked.as_ref().map(|locked| team_seal::unlock(&source.id, locked, None));
+                synced
+            });
             let _ = tx.send(Message::TeamSynced(source.id, asked, Box::new(local), result.map(Box::new)));
             ctx.request_repaint();
         });
@@ -2273,6 +2308,25 @@ impl Trinect {
             self.notices.error(t!("team-sync-failed", team = name, error = error), now);
             return;
         }
+        match (synced.unlock, synced.locked) {
+            (Some(team_seal::Unlock::Failed(error)), _) => self.notices.error(error, now),
+            (
+                Some(unlock @ (team_seal::Unlock::NoPassword | team_seal::Unlock::WrongPassword)),
+                Some(locked),
+            ) => {
+                let changed = unlock == team_seal::Unlock::WrongPassword;
+                self.team_password = Some(TeamPasswordAsk {
+                    team: id.clone(),
+                    locked,
+                    changed,
+                    typed: String::new(),
+                    error: None,
+                    opening: false,
+                    focus: true,
+                });
+            }
+            _ => {}
+        }
         let at = chrono::Local::now().format("%H:%M").to_string();
         let text = if changes.is_empty() {
             if !asked {
@@ -2299,8 +2353,146 @@ impl Trinect {
         self.sync_team(ctx, &id);
     }
 
+    /// "Senha da equipe": asked once, when a team file brings sealed group
+    /// passwords; kept in the vault and asked again only when it changes.
+    fn team_password_ui(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &mut self.team_password else { return };
+        let Some(source) = self.catalog.teams.iter().find(|source| source.id == ask.team) else {
+            self.team_password = None;
+            return;
+        };
+        let title = t!("team-password-title", team = source.name.as_str());
+        let (mut submit, mut later) = (false, false);
+        let modal = components::dialog(ctx, egui::Id::unique("team-password"), style::DIALOG_S, |ui| {
+            later = components::dialog_header(ui, Icon::Key, &title, None, true);
+            components::dialog_body(ui, |ui| {
+                let text = if ask.changed { t!("team-password-changed") } else { t!("team-password-text") };
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(style::SPACE_2);
+                let edit = egui::TextEdit::singleline(&mut ask.typed)
+                    .password(true)
+                    .hint_text(t!("team-password-hint"))
+                    .desired_width(f32::INFINITY);
+                let field =
+                    ui.add_enabled_ui(!ask.opening, |ui| components::field(ui, edit, ask.error.as_deref()));
+                if std::mem::take(&mut ask.focus) {
+                    field.inner.request_focus();
+                }
+                submit = field.inner.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            components::dialog_footer(
+                ui,
+                |_| {},
+                |ui| {
+                    later |= ui.add(components::button(t!("team-password-later"))).clicked();
+                    let open = components::primary(if ask.opening {
+                        t!("team-password-opening")
+                    } else {
+                        t!("team-password-open")
+                    });
+                    submit |= ui.add_enabled(!ask.opening, open).clicked();
+                },
+            );
+        });
+        if later || (modal.should_close() && !submit && !ask.opening) {
+            self.team_password = None;
+            return;
+        }
+        if !submit || ask.opening || ask.typed.is_empty() {
+            return;
+        }
+        ask.opening = true;
+        ask.error = None;
+        let (team, locked, typed) = (ask.team.clone(), ask.locked.clone(), ask.typed.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.runtime.spawn_blocking(move || {
+            let unlock = team_seal::unlock(&team, &locked, Some(&typed));
+            let _ = tx.send(Message::TeamUnlocked(team, unlock));
+            ctx.request_repaint();
+        });
+    }
+
+    fn team_unlocked(&mut self, id: String, unlock: team_seal::Unlock) {
+        let Some(ask) = self.team_password.as_mut().filter(|ask| ask.team == id) else { return };
+        ask.opening = false;
+        ask.focus = true;
+        match unlock {
+            team_seal::Unlock::Stored => {
+                self.team_password = None;
+                let name = self
+                    .catalog
+                    .teams
+                    .iter()
+                    .find(|source| source.id == id)
+                    .map(|source| source.name.clone());
+                let text = t!("team-password-stored", team = name.unwrap_or_default());
+                self.notices.push(NoticeKind::Ok, text, None, Instant::now());
+            }
+            team_seal::Unlock::NoPassword | team_seal::Unlock::WrongPassword => {
+                ask.typed.clear();
+                ask.error = Some(t!("team-password-wrong"));
+            }
+            team_seal::Unlock::Failed(error) => ask.error = Some(error),
+        }
+    }
+
+    fn publish_ui(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.publish else { return };
+        match form.show(ctx, self.runtime.handle(), &self.catalog) {
+            publish_view::PublishResult::Open => return,
+            publish_view::PublishResult::Cancel => {
+                self.publish = None;
+                return;
+            }
+            publish_view::PublishResult::Publish => {}
+        }
+        let (group, publish, typed) = (form.group().to_string(), form.publish(), form.typed().to_string());
+        let machine = self.catalog.get(&publish.connection).cloned().map(|connection| {
+            let jump = Jump::resolve(&connection.ssh.jump, &self.catalog.connections);
+            (connection, jump)
+        });
+        if !publish.connection.is_empty() && machine.is_none() {
+            form.failed(t!("publish-needs-target"));
+            return;
+        }
+        let part = team_publish::team_catalog(&self.catalog, &group, &publish.commands);
+        self.catalog.publish.insert(group.clone(), publish.clone());
+        self.save_catalog();
+        let job = team_publish::Job {
+            group: group.clone(),
+            publish,
+            part,
+            machine,
+            prefs: self.prefs.clone(),
+            typed,
+        };
+        let prompt = self.host_key_prompt(ctx);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.runtime.spawn(async move {
+            let result = team_publish::run(job, prompt).await;
+            let _ = tx.send(Message::TeamPublished(group, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn team_published(&mut self, group: String, result: Result<usize, String>) {
+        let Some(form) = self.publish.as_mut().filter(|form| form.group() == group) else { return };
+        match result {
+            Ok(count) => {
+                let path = form.publish().path;
+                self.publish = None;
+                let text =
+                    t!("publish-done", count = count, group = self.catalog.folder_label(&group), path = path);
+                self.notices.push(NoticeKind::Ok, text, None, Instant::now());
+            }
+            Err(error) => form.failed(error),
+        }
+    }
+
     /// The team connections leave the app; nothing changes at the source.
-    fn remove_team(&mut self, id: &str) {
+    fn remove_team(&mut self, ctx: &egui::Context, id: &str) {
+        let team = id.to_string();
+        self.vault_task(ctx, move || team_seal::forget(&team));
         self.team_files.remove(id);
         self.team_queue.retain(|(queued, _)| queued != id);
         team::detach(&mut self.catalog, id);
@@ -2381,6 +2573,8 @@ impl Trinect {
         self.multi_ui(ctx);
         self.confirm_command_ui(ctx);
         self.next_team_sync(ctx);
+        self.team_password_ui(ctx);
+        self.publish_ui(ctx);
         if let Some(settings) = &mut self.settings {
             settings.team_syncing = self.team_syncing.clone();
             let commands = self.catalog.commands.clone();
@@ -2425,7 +2619,7 @@ impl Trinect {
             match team_request {
                 Some(settings_view::TeamRequest::Add(source)) => self.add_team(ctx, source),
                 Some(settings_view::TeamRequest::Sync(id)) => self.sync_team(ctx, &id),
-                Some(settings_view::TeamRequest::Remove(id)) => self.remove_team(&id),
+                Some(settings_view::TeamRequest::Remove(id)) => self.remove_team(ctx, &id),
                 None => {}
             }
         }
@@ -2467,9 +2661,33 @@ impl Trinect {
                     let group = form.group().to_string();
                     self.group_credential = None;
                     let removed = credential.is_none();
-                    let before = self.catalog.folder_credentials.get(&group).map(GroupCredential::vault_id);
+                    let saved = self.catalog.folder_credentials.get(&group);
+                    let mut before = saved.map(GroupCredential::vault_id);
+                    let mut credential = credential;
+                    let team = team::team_id(&group).map(str::to_string);
+                    if team.is_some() {
+                        // The credential of the team file and its passwords
+                        // are the team's: one set here is this person's own,
+                        // under a vault id of its own.
+                        let own = saved.is_some_and(team::is_own_credential);
+                        if !own {
+                            before = None;
+                        }
+                        if let Some(credential) = &mut credential {
+                            credential.id = match saved {
+                                Some(saved) if own => saved.id.clone(),
+                                _ => team::own_credential_id(),
+                            };
+                            self.catalog.folder_credentials.remove(&group);
+                        }
+                    }
                     let ids = self.catalog.set_group_credential(&group, credential);
                     self.save_catalog();
+                    // Without one of its own, the group takes the team's
+                    // again at the sync.
+                    if let Some(team) = team.filter(|_| removed) {
+                        self.team_queue.push_back((team, false));
+                    }
                     let text = if removed {
                         t!("group-credential-removed")
                     } else {
@@ -3036,6 +3254,8 @@ impl Trinect {
             || self.multi.is_some()
             || self.editor.is_some()
             || self.group_credential.is_some()
+            || self.team_password.is_some()
+            || self.publish.is_some()
             || self.quick.is_some()
             || self.opener.is_some()
             || self.service_help.is_some()

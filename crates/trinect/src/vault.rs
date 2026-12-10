@@ -19,6 +19,9 @@ pub enum Secret {
     /// login, for that connection only. Apart from `SshPassword`, which may
     /// hold an old copy of the group's password.
     SshOwnPassword,
+    /// The password that opens the sealed group passwords of a team file;
+    /// never shown nor copied with a connection.
+    TeamPassword,
 }
 
 impl Secret {
@@ -32,6 +35,7 @@ impl Secret {
             Secret::SshPassword => "ssh",
             Secret::SshKeyPassphrase => "ssh-key",
             Secret::SshOwnPassword => "ssh-own",
+            Secret::TeamPassword => "team",
         }
     }
 }
