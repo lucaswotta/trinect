@@ -54,6 +54,9 @@ pub struct Catalog {
     /// under groups prefixed with `@<id>/`.
     #[serde(default, rename = "team", skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<crate::team::Source>,
+    /// Where each group was last published for a team.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publish: BTreeMap<String, crate::team_publish::Publish>,
 }
 
 /// A command saved for every connection (`scope` empty) or for a group and
@@ -400,7 +403,7 @@ pub fn group_credentials<'a>(
     credentials: &'a BTreeMap<String, GroupCredential>,
     folder: &str,
 ) -> Vec<(&'a str, &'a GroupCredential)> {
-    std::iter::successors(Some(folder), |path| path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent))
+    ancestors(folder)
         .filter_map(|path| credentials.get_key_value(path))
         .map(|(group, credential)| (group.as_str(), credential))
         .collect()
@@ -429,6 +432,58 @@ impl GroupCredential {
             CredentialAuth::Password | CredentialAuth::Agent => None,
         };
         connection.ssh.jump = if self.jump == connection.id { String::new() } else { self.jump.clone() };
+    }
+}
+
+/// `folder` and its parents, nearest first. A team file ends at its root,
+/// the empty path, whose settings are those of the published group; in the
+/// app catalog a team ends at `@id`. `Catalog::import` keeps settings of
+/// the empty path out of the personal catalog, where they would hold for
+/// every group without a way to change them.
+fn ancestors(folder: &str) -> impl Iterator<Item = &str> {
+    let root = (!folder.is_empty() && !folder.starts_with('@')).then_some("");
+    std::iter::successors(Some(folder), |path| path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent))
+        .chain(root)
+}
+
+/// Field by field, down into the SSH and VNC settings: what `mine` changed
+/// since `base`, the rest from `theirs`. Two windows that changed different
+/// fields of one connection keep both changes.
+pub fn merge_connection(base: &Connection, mine: &Connection, theirs: &Connection) -> Connection {
+    let value = |connection: &Connection| toml::Value::try_from(connection).ok();
+    let (Some(base), Some(mine), Some(their_value)) = (value(base), value(mine), value(theirs)) else {
+        return theirs.clone();
+    };
+    merge_value(Some(&base), Some(&mine), Some(&their_value))
+        .and_then(|merged| merged.try_into().ok())
+        .unwrap_or_else(|| theirs.clone())
+}
+
+fn merge_value(
+    base: Option<&toml::Value>,
+    mine: Option<&toml::Value>,
+    theirs: Option<&toml::Value>,
+) -> Option<toml::Value> {
+    if mine == base {
+        return theirs.cloned();
+    }
+    match (base, mine, theirs) {
+        (
+            Some(toml::Value::Table(base)),
+            Some(toml::Value::Table(mine)),
+            Some(toml::Value::Table(theirs)),
+        ) => {
+            let keys: BTreeSet<&String> = base.keys().chain(mine.keys()).chain(theirs.keys()).collect();
+            let table = keys
+                .into_iter()
+                .filter_map(|key| {
+                    merge_value(base.get(key), mine.get(key), theirs.get(key))
+                        .map(|value| (key.clone(), value))
+                })
+                .collect();
+            Some(toml::Value::Table(table))
+        }
+        _ => mine.cloned(),
     }
 }
 
@@ -516,34 +571,75 @@ impl Catalog {
         write_atomically(path, &self.to_toml())
     }
 
-    /// Adds the imported connections; one whose id is already here is
-    /// replaced by the file's version, and counted so the user is told.
-    /// Group colors, group credentials and saved commands come too where
-    /// this catalog has none of its own.
+    /// Adds the imported connections. One with an id already here, or else
+    /// one that was here before with the same host and ports in the same
+    /// group, takes the file's version and is counted so the user is told;
+    /// favorite and last use stay of this person. Group colors, group
+    /// credentials and SFTP folders come where this catalog has none of
+    /// its own; a personal saved command of the same name takes the file's
+    /// version. Groups of a team stay with the team.
     pub fn import(&mut self, other: Catalog) -> Imported {
-        let mut imported = Imported { count: other.connections.len(), replaced: 0 };
-        self.folders.extend(other.folders);
-        for (folder, color) in other.folder_colors {
+        let personal = |folder: &str| crate::team::team_id(folder).is_none();
+        let connections: Vec<Connection> =
+            other.connections.into_iter().filter(|connection| personal(&connection.folder)).collect();
+        let mut imported = Imported { count: connections.len(), replaced: 0 };
+        self.folders.extend(other.folders.into_iter().filter(|folder| personal(folder)));
+        for (folder, color) in other.folder_colors.into_iter().filter(|(folder, _)| personal(folder)) {
             self.folder_colors.entry(folder).or_insert(color);
         }
-        for (folder, credential) in other.folder_credentials {
+        for (folder, credential) in
+            other.folder_credentials.into_iter().filter(|(folder, _)| !folder.is_empty() && personal(folder))
+        {
             self.folder_credentials.entry(folder).or_insert(credential);
         }
-        for (folder, start) in other.folder_sftp {
+        for (folder, start) in
+            other.folder_sftp.into_iter().filter(|(folder, _)| !folder.is_empty() && personal(folder))
+        {
             self.folder_sftp.entry(folder).or_insert(start);
         }
-        for command in other.commands {
-            if !self.commands.iter().any(|current| current.name == command.name) {
-                self.commands.push(command);
+        for command in other.commands.into_iter().filter(|command| personal(&command.scope)) {
+            let same = |current: &SavedCommand| personal(&current.scope) && current.name == command.name;
+            match self.commands.iter_mut().find(|current| same(current)) {
+                Some(current) => *current = command,
+                None => self.commands.push(command),
             }
         }
-        for connection in other.connections {
-            match self.connections.iter_mut().find(|current| current.id == connection.id) {
+        // The host match looks only at what was here before the import and
+        // was not matched yet: two machines of the file on one host (two
+        // containers, say) would otherwise end as one.
+        let before = self.connections.len();
+        let mut matched = std::collections::HashSet::new();
+        for mut connection in connections {
+            let by_id = self
+                .connections
+                .iter()
+                .position(|current| personal(&current.folder) && current.id == connection.id);
+            let same_machine = |current: &Connection| {
+                personal(&current.folder)
+                    && !matched.contains(&current.id)
+                    && !connection.host.trim().is_empty()
+                    && current.host.trim().eq_ignore_ascii_case(connection.host.trim())
+                    && (current.ssh.port, current.vnc.port) == (connection.ssh.port, connection.vnc.port)
+                    && clean_folder(&current.folder) == clean_folder(&connection.folder)
+            };
+            let found = by_id.or_else(|| self.connections[..before].iter().position(same_machine));
+            match found.map(|index| &mut self.connections[index]) {
                 Some(current) => {
+                    matched.insert(current.id.clone());
+                    connection.id = current.id.clone();
+                    connection.favorite = current.favorite;
+                    connection.last_used = current.last_used;
                     imported.replaced += usize::from(*current != connection);
                     *current = connection;
                 }
-                None => self.connections.push(connection),
+                None => {
+                    connection.favorite = false;
+                    connection.last_used = None;
+                    if self.connections.iter().any(|current| current.id == connection.id) {
+                        connection.id = new_id();
+                    }
+                    self.connections.push(connection);
+                }
             }
         }
         self.normalize();
@@ -615,9 +711,26 @@ impl Catalog {
                 );
                 by_item(&base, &mine, &theirs).into_iter().collect()
             },
-            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id),
+            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id)
+                .into_iter()
+                .map(|chosen| {
+                    fn find<'a>(list: &'a [Connection], id: &str) -> Option<&'a Connection> {
+                        list.iter().find(|c| c.id == id)
+                    }
+                    let id = chosen.id.as_str();
+                    match (
+                        find(&base.connections, id),
+                        find(&mine.connections, id),
+                        find(&theirs.connections, id),
+                    ) {
+                        (Some(base), Some(mine), Some(theirs)) => merge_connection(base, mine, theirs),
+                        _ => chosen,
+                    }
+                })
+                .collect(),
             commands: by_item(&base.commands, &mine.commands, &theirs.commands),
             teams: by_id(&base.teams, &mine.teams, &theirs.teams, |team| &team.id),
+            publish: by_group(&base.publish, &mine.publish, &theirs.publish),
         };
         merged.normalize();
         merged
@@ -650,7 +763,12 @@ impl Catalog {
         folders.sort_by_key(|folder| folder.to_lowercase());
         folders.dedup();
         self.folders = folders;
-        self.folder_credentials.retain(|folder, _| self.folders.contains(folder));
+        // The root of a team file, and `@id` of a team in the app catalog,
+        // hold the credential of the published group without being groups.
+        let root = |folder: &str| {
+            !folder.contains(FOLDER_SEPARATOR) && (folder.is_empty() || folder.starts_with('@'))
+        };
+        self.folder_credentials.retain(|folder, _| root(folder) || self.folders.contains(folder));
         self.sync_inherited();
     }
 
@@ -736,9 +854,9 @@ impl Catalog {
         }
     }
 
-    /// A group of a read-only team catalog: nothing in it changes here.
+    /// A group of a team catalog: its structure is of whoever publishes it.
     pub fn read_only(&self, folder: &str) -> bool {
-        self.team_of(folder).is_some_and(crate::team::Source::read_only)
+        self.team_of(folder).is_some()
     }
 
     /// The catalog of this person alone, as `catalog.toml` keeps it.
@@ -748,6 +866,12 @@ impl Catalog {
             crate::team::detach(&mut personal, &team.id);
         }
         personal
+    }
+
+    /// The catalog "Exportar catálogo" writes: the personal one, without
+    /// where its groups are published for a team, which is of this person.
+    pub fn exported(&self) -> Catalog {
+        Catalog { publish: BTreeMap::new(), ..self.personal() }
     }
 
     /// `folder` or one of its parents opens its sessions in "Só ver".
@@ -764,12 +888,10 @@ impl Catalog {
     /// Where the SFTP tree of `connection` opens: its own folder or,
     /// without one, that of its nearest group.
     pub fn sftp_start<'a>(&'a self, connection: &'a Connection) -> Option<&'a SftpStart> {
-        connection.sftp_start.as_ref().or_else(|| {
-            std::iter::successors(Some(connection.folder.as_str()), |path| {
-                path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent)
-            })
-            .find_map(|path| self.folder_sftp.get(path))
-        })
+        connection
+            .sftp_start
+            .as_ref()
+            .or_else(|| ancestors(&connection.folder).find_map(|path| self.folder_sftp.get(path)))
     }
 
     pub fn get(&self, id: &str) -> Option<&Connection> {
@@ -811,6 +933,10 @@ impl Catalog {
             .into_iter()
             .map(|(folder, start)| (rename(&folder), start))
             .collect();
+        self.publish = std::mem::take(&mut self.publish)
+            .into_iter()
+            .map(|(folder, publish)| (rename(&folder), publish))
+            .collect();
         self.view_only_folders =
             std::mem::take(&mut self.view_only_folders).iter().map(|folder| rename(folder)).collect();
         self.normalize();
@@ -843,6 +969,7 @@ impl Catalog {
         self.folder_colors.retain(|current, _| !is_within(current, folder));
         self.folder_credentials.retain(|current, _| !is_within(current, folder));
         self.folder_sftp.retain(|current, _| !is_within(current, folder));
+        self.publish.retain(|current, _| !is_within(current, folder));
         self.view_only_folders.retain(|current| !is_within(current, folder));
         self.normalize();
         moved
@@ -1090,6 +1217,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Vazia".into()],
             folder_colors: BTreeMap::from([("Filiais".into(), "#3b82f6".into())]),
             connections: vec![
@@ -1127,6 +1255,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Filiais/Filial 117".into(), "Filiais 2".into()],
             folder_colors: BTreeMap::from([("Filiais/Filial 117".into(), "#ff0000".into())]),
             connections: vec![machine("A", "Filiais/Filial 117", &[]), machine("B", "Filiais 2", &[])],
@@ -1175,6 +1304,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![
@@ -1244,6 +1374,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![first.clone()],
@@ -1257,12 +1388,16 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![command.clone()],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec!["Vazia".into()],
             folder_colors: BTreeMap::from([
                 ("Filial 117".into(), "#ffffff".into()),
                 ("Vazia".into(), "#3b82f6".into()),
             ]),
-            connections: vec![renamed, machine("Estação 302", "Filial 117", &[])],
+            connections: vec![
+                renamed,
+                Connection { host: "192.0.2.11".into(), ..machine("Estação 302", "Filial 117", &[]) },
+            ],
         };
         assert_eq!(catalog.import(other), Imported { count: 2, replaced: 1 });
         let names: Vec<_> = catalog.connections.iter().map(|c| c.name.as_str()).collect();
@@ -1272,6 +1407,76 @@ mod tests {
         assert_eq!(catalog.commands, [command]);
         let same = catalog.clone();
         assert_eq!(catalog.import(same).replaced, 0, "an identical connection is no replacement");
+    }
+
+    #[test]
+    fn an_import_matches_the_host_in_the_group_and_keeps_what_is_of_this_person() {
+        let mut mine = machine("PDV 1", "Loja 2", &[]);
+        mine.favorite = true;
+        mine.last_used = Some(5);
+        let mut catalog = Catalog { connections: vec![mine.clone()], ..Catalog::default() };
+        catalog.commands.push(SavedCommand {
+            name: "Disco".into(),
+            command: "df".into(),
+            ..Default::default()
+        });
+        let mut file = machine("Caixa 1", "Loja 2", &[]);
+        file.id = new_id();
+        file.favorite = false;
+        file.last_used = Some(99);
+        let elsewhere = machine("Caixa 1", "Loja 3", &[]);
+        let team = Connection { folder: "@n2/Rede".into(), ..machine("Sensor", "", &[]) };
+        let other = Catalog {
+            connections: vec![file, elsewhere, team],
+            commands: vec![SavedCommand {
+                name: "Disco".into(),
+                command: "df -h".into(),
+                ..Default::default()
+            }],
+            ..Catalog::default()
+        };
+        assert_eq!(catalog.import(other.clone()), Imported { count: 2, replaced: 1 });
+        let again = catalog.clone();
+        assert_eq!(catalog.import(other), Imported { count: 2, replaced: 0 }, "a second import adds nothing");
+        assert_eq!(catalog, again);
+        let names: Vec<_> =
+            catalog.connections.iter().map(|c| (c.name.as_str(), c.folder.as_str())).collect();
+        assert_eq!(names, [("Caixa 1", "Loja 2"), ("Caixa 1", "Loja 3")]);
+        let first = &catalog.connections[0];
+        assert_eq!((first.id.as_str(), first.favorite, first.last_used), (mine.id.as_str(), true, Some(5)));
+        assert_eq!(catalog.connections[1].last_used, None);
+        assert_eq!(catalog.commands[0].command, "df -h");
+    }
+
+    #[test]
+    fn two_machines_of_a_file_on_one_host_stay_two() {
+        let mut first = machine("Container A", "Docker", &[]);
+        first.ssh.port = 2201;
+        let mut second = machine("Container B", "Docker", &[]);
+        second.ssh.port = 2202;
+        let file = Catalog { connections: vec![first, second], ..Catalog::default() };
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.import(file.clone()), Imported { count: 2, replaced: 0 });
+        assert_eq!(catalog.connections.len(), 2);
+        // Again, as the export of this very catalog: nothing new.
+        let exported = Catalog { connections: catalog.connections.clone(), ..Catalog::default() };
+        assert_eq!(catalog.import(exported), Imported { count: 2, replaced: 0 });
+        let names: Vec<_> = catalog.connections.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Container A", "Container B"]);
+    }
+
+    #[test]
+    fn an_imported_command_leaves_a_team_command_of_the_same_name_alone() {
+        let team = SavedCommand {
+            name: "Disco".into(),
+            command: "df".into(),
+            scope: "@n2".into(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog { commands: vec![team.clone()], ..Catalog::default() };
+        let mine = SavedCommand { name: "Disco".into(), command: "df -h".into(), ..Default::default() };
+        catalog.import(Catalog { commands: vec![mine.clone()], ..Catalog::default() });
+        assert_eq!(catalog.commands, [team, mine]);
     }
 
     #[test]
@@ -1292,6 +1497,7 @@ mod tests {
             view_only_folders: BTreeSet::new(),
             commands: vec![],
             teams: vec![],
+            publish: BTreeMap::new(),
             folders: vec![],
             folder_colors: BTreeMap::new(),
             connections: vec![machine("Estação 301", "Filial 117", &[])],
@@ -1398,16 +1604,35 @@ mod tests {
     }
 
     #[test]
-    fn rebase_merges_each_team_and_saved_command() {
-        let team = |id: &str| crate::team::Source {
-            id: id.into(),
-            name: id.to_uppercase(),
-            kind: crate::team::Kind::Folder,
-            source: String::new(),
-            mode: crate::team::Mode::Rw,
-            synced: None,
-            unloaded: false,
+    fn rebase_keeps_the_fields_each_window_changed_in_one_connection() {
+        let mut base = Catalog {
+            connections: vec![Connection { id: "a".into(), ..Connection::new() }],
+            ..Catalog::default()
         };
+        base.normalize();
+        let mut mine = base.clone();
+        mine.connections[0].last_used = Some(7);
+        let mut theirs = base.clone();
+        theirs.connections[0].ssh.port = 2222;
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        let a = merged.get("a").unwrap();
+        assert_eq!((a.last_used, a.ssh.port), (Some(7), 2222));
+    }
+
+    #[test]
+    fn an_import_keeps_settings_of_the_empty_path_out() {
+        let mut catalog = Catalog::default();
+        let mut other = Catalog::default();
+        other
+            .folder_credentials
+            .insert(String::new(), GroupCredential { user: "root".into(), ..Default::default() });
+        catalog.import(other);
+        assert!(catalog.folder_credentials.is_empty());
+    }
+
+    #[test]
+    fn rebase_merges_each_team_and_saved_command() {
+        let team = |id: &str| crate::team::Source::new(id.into(), id.to_uppercase(), String::new());
         let command =
             |name: &str| SavedCommand { name: name.into(), command: "uptime".into(), ..Default::default() };
         let base = Catalog {
@@ -1431,10 +1656,8 @@ mod tests {
             merged.commands.iter().map(|c| (c.name.as_str(), c.command.as_str())).collect();
         assert_eq!(commands, [("a", "df -h")]);
         // The flag of this process alone is no change to the file.
-        let flagged = Catalog {
-            teams: vec![crate::team::Source { unloaded: true, ..team("t1") }],
-            ..Catalog::default()
-        };
+        let mut flagged = Catalog { teams: vec![team("t1")], ..Catalog::default() };
+        flagged.teams[0].unloaded = true;
         assert_eq!(flagged.teams, vec![team("t1")]);
     }
 
@@ -1477,6 +1700,14 @@ mod tests {
         let text = catalog.to_toml();
         assert!(text.starts_with(&format!("format = {FORMAT}\n")));
         assert_eq!(Catalog::from_toml(&text).unwrap(), catalog);
+    }
+
+    #[test]
+    fn the_exported_catalog_leaves_out_where_groups_are_published() {
+        let mut catalog = Catalog::default();
+        catalog.publish.insert("Filiais".into(), crate::team_publish::Publish::default());
+        assert!(catalog.exported().publish.is_empty());
+        assert!(!catalog.exported().to_toml().contains("publish"));
     }
 
     #[test]

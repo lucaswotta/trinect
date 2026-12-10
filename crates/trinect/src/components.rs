@@ -1169,22 +1169,6 @@ pub fn dialog_footer<R>(ui: &mut Ui, left: impl FnOnce(&mut Ui), mut right: impl
     right(&mut row(ui, start))
 }
 
-/// A second row of `dialog_footer`, under the first and without its line,
-/// for the button that wraps in a narrow dialog.
-pub fn dialog_footer_row<R>(ui: &mut Ui, mut right: impl FnMut(&mut Ui) -> R) -> R {
-    let width = ui.max_rect().width();
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(width, style::CONTROL_HEIGHT + style::SPACE_2), Sense::hover());
-    let inner = Rect::from_min_max(
-        rect.min + vec2(style::SPACE_4, 0.0),
-        rect.max - vec2(style::SPACE_4, style::SPACE_2),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    right(&mut child)
-}
-
 /// `.note-box` with an icon: 12 px text on the panel color, as the team
 /// notes of the editor.
 pub fn note_box(ui: &mut Ui, icon: Icon, text: &str) {

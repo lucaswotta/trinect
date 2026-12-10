@@ -112,9 +112,7 @@ pub enum TeamRequest {
 #[derive(Default)]
 struct TeamForm {
     name: String,
-    kind: crate::team::Kind,
     source: String,
-    editable: bool,
     /// Add was pressed with a field empty.
     tried: bool,
 }
@@ -363,7 +361,7 @@ impl SettingsView {
             }
             Pane::Catalog => {
                 self.data_ui(ui);
-                self.team_ui(ui, catalog);
+                self.team_ui(ui, runtime, catalog);
             }
             Pane::Updates => updates_ui(ui, prefs),
             Pane::About => self.about_ui(ui, prefs),
@@ -813,8 +811,7 @@ impl SettingsView {
 
     /// The `equipe` pane of the mockup: one row per source in one box, then
     /// the form to add one.
-    fn team_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
-        use crate::team::{Kind, Mode, Source};
+    fn team_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &Catalog) {
         let theme = theme::current(ui.ctx());
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -862,34 +859,11 @@ impl SettingsView {
                                 ui.spacing_mut().item_spacing.y = style::SPACE_1;
                                 let caption =
                                     |text: String| egui::RichText::new(text).size(style::TEXT_CAPTION);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(
-                                        egui::RichText::new(&source.name)
-                                            .font(style::strong(style::TEXT_CAPTION))
-                                            .color(theme.text_strong.color32()),
-                                    );
-                                    let kind = match source.kind {
-                                        Kind::Git => t!("team-kind-git"),
-                                        Kind::Folder => t!("team-kind-folder"),
-                                        Kind::Csv => t!("team-kind-csv"),
-                                        Kind::Url => t!("team-kind-url"),
-                                        Kind::Command => t!("team-kind-command"),
-                                    };
-                                    let mode = if source.mode == Mode::Ro {
-                                        t!("team-mode-ro")
-                                    } else {
-                                        t!("team-mode-rw")
-                                    };
-                                    ui.label(
-                                        caption(format!(
-                                            " · {} · {}",
-                                            kind.to_lowercase(),
-                                            mode.to_lowercase()
-                                        ))
-                                        .color(theme.text_weak.color32()),
-                                    );
-                                });
+                                ui.label(
+                                    egui::RichText::new(&source.name)
+                                        .font(style::strong(style::TEXT_CAPTION))
+                                        .color(theme.text_strong.color32()),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&source.source)
@@ -1000,57 +974,25 @@ impl SettingsView {
                         components::field_error(ui, &missing);
                         ui.end_row();
                     }
-                    components::form_label(ui, &t!("team-source"));
-                    let kind_label = |kind: Kind| match kind {
-                        Kind::Folder => t!("team-kind-folder-long"),
-                        Kind::Git => t!("team-kind-git-long"),
-                        Kind::Csv => t!("team-kind-csv-long"),
-                        Kind::Url => t!("team-kind-url-long"),
-                        Kind::Command => t!("team-kind-command-long"),
-                    };
-                    egui::ComboBox::from_id_salt("team-kind")
-                        .width(TEAM_FIELD)
-                        .selected_text(kind_label(form.kind))
-                        .show_ui(ui, |ui| {
-                            for kind in [Kind::Folder, Kind::Git, Kind::Csv, Kind::Url, Kind::Command] {
-                                ui.selectable_value(&mut form.kind, kind, kind_label(kind));
-                            }
-                        });
-                    ui.end_row();
                     components::form_label(ui, &t!("team-path"));
-                    let hint = match form.kind {
-                        Kind::Git => "https://git.example.org/equipe/catalogo.git",
-                        Kind::Folder => "/mnt/rede/equipe/catalogo.toml",
-                        Kind::Csv => "/mnt/rede/inventario/maquinas.csv",
-                        Kind::Url => "https://inventario.example.org/maquinas.json",
-                        Kind::Command => "~/bin/listar-maquinas.sh",
-                    };
                     let source_missing = form.tried && form.source.trim().is_empty();
-                    let path = egui::TextEdit::singleline(&mut form.source)
-                        .hint_text(egui::RichText::new(hint).font(style::monospace(style::TEXT_BODY)))
-                        .font(style::monospace(style::TEXT_BODY))
-                        .desired_width(TEAM_FIELD);
-                    components::form_field(ui, path, source_missing);
+                    ui.allocate_ui(egui::vec2(TEAM_FIELD, style::CONTROL_HEIGHT), |ui| {
+                        components::path_field(
+                            ui,
+                            runtime,
+                            "team-source",
+                            &mut form.source,
+                            PathPick::File(&["toml"]),
+                            Some("https://intranet.example.org/equipe.toml"),
+                            source_missing,
+                        )
+                    });
                     ui.end_row();
                     if source_missing {
                         ui.label("");
                         components::field_error(ui, &missing);
                         ui.end_row();
                     }
-                    components::form_label(ui, &t!("team-permission"));
-                    // The sheet belongs to whoever keeps the inventory.
-                    let editable = form.editable && !form.kind.is_sheet();
-                    let mode = if editable { t!("team-mode-rw") } else { t!("team-mode-ro") };
-                    ui.add_enabled_ui(!form.kind.is_sheet(), |ui| {
-                        egui::ComboBox::from_id_salt("team-mode")
-                            .width(TEAM_FIELD)
-                            .selected_text(mode)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut form.editable, false, t!("team-mode-ro"));
-                                ui.selectable_value(&mut form.editable, true, t!("team-mode-rw"));
-                            });
-                    });
-                    ui.end_row();
                     ui.label("");
                     ui.horizontal(|ui| {
                         if ui.add(components::button(t!("app-cancel"))).clicked() {
@@ -1062,19 +1004,11 @@ impl SettingsView {
                         if ui.add_enabled(self.team_syncing.is_none(), add).clicked() || submit {
                             form.tried = true;
                             if !form.name.trim().is_empty() && !form.source.trim().is_empty() {
-                                self.team_request = Some(TeamRequest::Add(Source {
-                                    id: format!("t{}", crate::catalog::new_id()),
-                                    name: form.name.trim().to_string(),
-                                    kind: form.kind,
-                                    source: form.source.trim().to_string(),
-                                    mode: if form.editable && !form.kind.is_sheet() {
-                                        Mode::Rw
-                                    } else {
-                                        Mode::Ro
-                                    },
-                                    synced: None,
-                                    unloaded: false,
-                                }));
+                                self.team_request = Some(TeamRequest::Add(crate::team::Source::new(
+                                    format!("t{}", crate::catalog::new_id()),
+                                    form.name.trim().to_string(),
+                                    form.source.trim().to_string(),
+                                )));
                                 close = true;
                             }
                         }
@@ -1090,7 +1024,28 @@ impl SettingsView {
     /// `commandsPane` of the mockup, as a list that keeps its height with
     /// any number of commands: a filter, a row per command grouped by
     /// scope, and the card of the one picked under it.
+    /// The commands of a team are the team's: they are neither listed nor
+    /// changed here, imported over nor exported, and the indices of the
+    /// pane are those of this person's commands alone, which a sync does
+    /// not move.
     fn commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
+        let mut team = Vec::new();
+        let mut index = 0;
+        catalog.commands.retain(|command| {
+            let of_team = crate::team::team_id(&command.scope).is_some();
+            if of_team {
+                team.push((index, command.clone()));
+            }
+            index += 1;
+            !of_team
+        });
+        self.personal_commands_ui(ui, runtime, catalog);
+        for (index, command) in team {
+            catalog.commands.insert(index.min(catalog.commands.len()), command);
+        }
+    }
+
+    fn personal_commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
         let theme = theme::current(ui.ctx());
         components::note(ui, &t!("settings-commands-note"));
         let scopes: Vec<String> = std::iter::once(String::new())
@@ -2671,6 +2626,23 @@ mod tests {
         };
         assert_eq!(height(100), height(20));
         assert!(height(5) < height(20));
+    }
+
+    /// Commands of a team come from its file: the pane neither lists nor
+    /// drops them, and they keep their place among the personal ones.
+    #[test]
+    fn commands_of_a_team_stay_out_of_the_pane() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let commands =
+            vec![saved("", "", "@n2/Rede"), saved("Disco", "df -h", ""), saved("Logs", "tail", "@n2")];
+        let mut catalog = Catalog { commands: commands.clone(), ..Catalog::default() };
+        let mut view = SettingsView::new(&Preferences::default());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.commands_ui(ui, runtime.handle(), &mut catalog);
+        });
+        output.textures_delta.clear();
+        assert_eq!(catalog.commands, commands);
     }
 
     #[test]

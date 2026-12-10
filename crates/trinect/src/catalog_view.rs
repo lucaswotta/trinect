@@ -52,6 +52,8 @@ pub enum CatalogAction {
     GroupViewOnly(String, bool),
     /// "Credenciais padrão do grupo…" of this group.
     GroupCredential(String),
+    /// "Publicar para a equipe" of a group of this person.
+    Publish(String),
     /// "Usar credenciais do grupo" of the picked connections.
     InheritCredentials(Vec<String>),
     Undo,
@@ -1045,28 +1047,33 @@ impl CatalogView {
     ) {
         let syncing = self.team_syncing.as_deref() == Some(source.id.as_str());
         ui.add_space(style::SPACE_2 - ROW_GAP);
-        let where_from = match source.kind {
-            crate::team::Kind::Git => t!("team-kind-git"),
-            crate::team::Kind::Folder => t!("team-kind-folder"),
-            crate::team::Kind::Csv => t!("team-kind-csv"),
-            crate::team::Kind::Url => t!("team-kind-url"),
-            crate::team::Kind::Command => t!("team-kind-command"),
-        };
         let head = ui.horizontal(|ui| {
             ui.set_height(style::ROW_HEIGHT);
             ui.spacing_mut().item_spacing.x = TREE_GAP;
             ui.add_space(style::SPACE_2);
             let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            let icon = if source.read_only() { Icon::Lock } else { Icon::Users };
-            crate::icons::paint(ui.painter(), rect, icon, theme.text_weak.color32());
-            ui.add(
+            crate::icons::paint(ui.painter(), rect, Icon::Lock, theme.text_weak.color32());
+            let name = ui.add(
                 egui::Label::new(
                     egui::RichText::new(t!("team-head", team = source.name.as_str()))
                         .font(style::strong(style::TEXT_CAPTION))
                         .color(theme.text.color32()),
                 )
-                .truncate(),
+                .truncate()
+                .sense(Sense::click()),
             );
+            // The credential of the whole team, as the root of the file.
+            name.context_menu(|ui| {
+                menu_start(ui);
+                menu_head(ui, Some(Icon::Lock), &source.name);
+                if ui.add(menu_item(t!("group-credential-menu")).icon(Icon::Key)).clicked() {
+                    *action = Some(CatalogAction::GroupCredential(source.root()));
+                }
+                let sync = menu_item(t!("team-sync-now", team = source.name.as_str())).icon(Icon::Refresh);
+                if ui.add_enabled(self.team_syncing.is_none(), sync).clicked() {
+                    *action = Some(CatalogAction::SyncTeam(source.id.clone()));
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = ui.add_enabled_ui(self.team_syncing.is_none(), |ui| {
                     components::icon_button(
@@ -1087,7 +1094,7 @@ impl CatalogView {
                 .on_hover_text(t!("team-last-sync"));
             });
         });
-        head.response.on_hover_text(format!("{where_from}: {}", source.source));
+        head.response.on_hover_text(source.source.as_str());
         let root = source.root();
         let groups: Vec<String> = catalog
             .folders
@@ -1163,7 +1170,7 @@ impl CatalogView {
             Lead::Swatch(color_of(folder)),
             name,
             Some(count),
-            team.is_some_and(|team| team.read_only()),
+            team.is_some(),
             current,
             tree_indent(depth),
         );
@@ -1226,8 +1233,7 @@ impl CatalogView {
             self.filter = Filter::Group(folder.to_string());
         }
         if let Some(team) = team {
-            let hint = if team.read_only() { t!("team-group-ro-hint") } else { t!("team-group-rw-hint") };
-            let response = response.on_hover_text(hint);
+            let response = response.on_hover_text(t!("team-group-ro-hint"));
             self.drop_target(ui, &response, catalog, folder, action);
             response.context_menu(|ui| team_group_menu(ui, catalog, team, folder, action));
             return;
@@ -1280,6 +1286,9 @@ impl CatalogView {
             *action = Some(CatalogAction::GroupCredential(folder.to_string()));
         }
         view_only_item(ui, catalog, folder, action);
+        if ui.add(menu_item(t!("publish-menu")).icon(Icon::Export)).clicked() {
+            *action = Some(CatalogAction::Publish(folder.to_string()));
+        }
         menu_separator(ui);
         if ui.add(menu_item(t!("catalog-new-subfolder")).icon(Icon::Plus)).clicked() {
             self.tree_closed.remove(folder);
@@ -2193,7 +2202,7 @@ impl CatalogView {
         action: &mut Option<CatalogAction>,
     ) {
         let id = &connection.id;
-        if let Some(team) = catalog.team_of(&connection.folder).filter(|team| team.read_only()) {
+        if let Some(team) = catalog.team_of(&connection.folder) {
             read_only_menu(ui, team, connection, action);
             return;
         }
@@ -2700,7 +2709,7 @@ fn read_only_menu(
     if ui.add(menu_item(t!("team-copy-host")).icon(Icon::Copy)).clicked() {
         *action = Some(CatalogAction::CopyHost(connection.host.clone()));
     }
-    if ui.add(menu_item(t!("team-view-data")).icon(Icon::Info)).clicked() {
+    if ui.add(menu_item(t!("team-view-data")).icon(Icon::Edit)).clicked() {
         *action = Some(CatalogAction::Edit(id.clone()));
     }
     let favorite = if connection.favorite { t!("catalog-unfavorite") } else { t!("catalog-favorite") };
@@ -2743,19 +2752,18 @@ fn team_group_menu(
         let ids = inside.iter().filter(|c| c.services.vnc).map(|c| c.id.clone()).collect();
         *action = Some(CatalogAction::Wall(ids));
     }
+    if ui.add(menu_item(t!("group-credential-menu")).icon(Icon::Key)).clicked() {
+        *action = Some(CatalogAction::GroupCredential(folder.to_string()));
+    }
     view_only_item(ui, catalog, folder, action);
     menu_separator(ui);
     let sync = menu_item(t!("team-sync-now", team = team.name.as_str())).icon(Icon::Refresh);
     if ui.add(sync).clicked() {
         *action = Some(CatalogAction::SyncTeam(team.id.clone()));
     }
-    let (text, hint) = if team.read_only() {
-        (t!("team-ro-short"), t!("team-ro-group-hint"))
-    } else {
-        (t!("team-rw-short"), t!("team-rw-group-hint"))
-    };
     egui::Frame::NONE.inner_margin(egui::Margin { left: 30, right: 8, top: 0, bottom: 6 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(text).size(style::TEXT_CAPTION).weak()).on_hover_text(hint)
+        ui.label(egui::RichText::new(t!("team-ro-short")).size(style::TEXT_CAPTION).weak())
+            .on_hover_text(t!("team-ro-group-hint"))
     });
 }
 

@@ -348,6 +348,15 @@ pub enum FormResult {
         connect: bool,
     },
     Cancel,
+    /// "Voltar ao da equipe" of a team connection changed here.
+    Revert,
+}
+
+/// The team catalog a connection comes from.
+struct TeamOrigin {
+    name: String,
+    /// A field of it differs here from the team file.
+    adjusted: bool,
 }
 
 pub struct ConnectionForm {
@@ -363,9 +372,9 @@ pub struct ConnectionForm {
     test: Option<ConnectionTest>,
     /// Focus goes to the first field of the pane on the next frame.
     focus_pane: bool,
-    /// The team catalog the connection comes from, and whether it is
-    /// read-only there.
-    team: Option<(String, bool)>,
+    team: Option<TeamOrigin>,
+    /// "Voltar ao da equipe" was clicked this frame.
+    revert: bool,
     /// The connection was just duplicated: the title says so.
     copy: bool,
     /// The group credentials of the catalog, as the app last gave them.
@@ -400,6 +409,7 @@ impl ConnectionForm {
             test: None,
             focus_pane: true,
             team: None,
+            revert: false,
             copy: false,
             credentials: None,
             fields: Vec::new(),
@@ -417,7 +427,7 @@ impl ConnectionForm {
         let host = self.draft.connection.host.trim().to_string();
         let ports = (parse_port(&self.draft.ssh_port), parse_port(&self.draft.vnc_port));
         let (Some(ssh), Some(vnc)) = ports else { return };
-        if host.is_empty() || self.read_only() {
+        if host.is_empty() {
             self.detect = None;
             return;
         }
@@ -495,15 +505,12 @@ impl ConnectionForm {
         self
     }
 
-    /// A connection of the team catalog `name`: the editor says so and,
-    /// when `read_only`, only shows the data.
-    pub fn with_team(mut self, name: String, read_only: bool) -> Self {
-        self.team = Some((name, read_only));
+    /// A connection of the team catalog `name`: what changes here stays on
+    /// this computer, and the group is the team's. `adjusted` when a field
+    /// already differs from the team file.
+    pub fn with_team(mut self, name: String, adjusted: bool) -> Self {
+        self.team = Some(TeamOrigin { name, adjusted });
         self
-    }
-
-    fn read_only(&self) -> bool {
-        self.team.as_ref().is_some_and(|(_, read_only)| *read_only)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -542,6 +549,16 @@ impl ConnectionForm {
 
     fn error(&self, field: Field) -> Option<&str> {
         self.errors.iter().find(|(f, _)| *f == field).map(|(_, text)| text.as_str())
+    }
+
+    /// The connection as it was when the editor opened.
+    pub fn initial(&self) -> &Connection {
+        &self.initial.connection
+    }
+
+    /// The id of the connection being edited.
+    pub fn id(&self) -> &str {
+        &self.initial.connection.id
     }
 
     /// The group the connection had when the editor opened.
@@ -607,7 +624,7 @@ impl ConnectionForm {
         let mut close = false;
         let modal =
             components::dialog_fixed(ctx, egui::Id::unique("connection-form"), style::DIALOG_WIDE, |ui| {
-                let title = if self.read_only() {
+                let title = if self.team.is_some() {
                     t!("team-form-title")
                 } else if self.is_new {
                     t!("catalog-form-new")
@@ -633,6 +650,9 @@ impl ConnectionForm {
                     egui::UiBuilder::new().max_rect(pane).layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 self.pane_ui(&mut child, runtime, folders, pane);
+                if std::mem::take(&mut self.revert) {
+                    result = FormResult::Revert;
+                }
                 ui.allocate_rect(body, Sense::hover());
                 if message {
                     result = self.message_ui(ui);
@@ -642,7 +662,7 @@ impl ConnectionForm {
                 }
             });
         let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.is_none());
-        if enter && typing && matches!(result, FormResult::Open) && !self.unsaved && !self.read_only() {
+        if enter && typing && matches!(result, FormResult::Open) && !self.unsaved {
             result = self.save(false);
         }
         // A click on the veil does not close a form, only Esc and the X do.
@@ -696,21 +716,30 @@ impl ConnectionForm {
                     .show(ui, |ui| {
                         ui.set_width(rect.width() - 2.0 * style::SPACE_6);
                         ui.spacing_mut().item_spacing = vec2(style::SPACE_2, style::SPACE_4);
-                        if let Some((team, read_only)) = &self.team {
-                            let (icon, text) = if *read_only {
-                                (Icon::Lock, t!("team-form-ro", team = team.as_str()))
+                        if let Some(team) = &self.team {
+                            let team_name = team.name.as_str();
+                            if team.adjusted {
+                                components::note_box(
+                                    ui,
+                                    Icon::Edit,
+                                    &t!("team-form-adjusted", team = team_name),
+                                );
+                                let revert = components::button(t!("team-form-revert")).icon(Icon::Refresh);
+                                self.revert |= ui.add(revert).clicked();
                             } else {
-                                (Icon::Users, t!("team-form-rw", team = team.as_str()))
-                            };
-                            components::note_box(ui, icon, &text);
+                                components::note_box(
+                                    ui,
+                                    Icon::Lock,
+                                    &t!("team-form-local", team = team_name),
+                                );
+                            }
                         }
-                        // The `fieldset disabled` of the mockup: the data shows, nothing edits.
-                        ui.add_enabled_ui(!self.read_only(), |ui| match self.pane {
+                        match self.pane {
                             Pane::General => self.general_ui(ui, folders),
                             Pane::Ssh => self.ssh_ui(ui, runtime, folders),
                             Pane::Ports => self.ports_ui(ui),
                             Pane::Vnc => self.vnc_ui(ui, runtime),
-                        });
+                        }
                     });
             });
     }
@@ -781,16 +810,19 @@ impl ConnectionForm {
                     Some((_, label)) => label.clone(),
                     None => folder.clone(),
                 };
-                egui::ComboBox::from_id_salt("editor-folder")
-                    .selected_text(shown)
-                    .width(ui.available_width())
-                    .height(f32::INFINITY)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(folder, String::new(), t!("editor-no-group"));
-                        for (path, label) in folders {
-                            ui.selectable_value(folder, path.clone(), label);
-                        }
-                    });
+                // The group of a team connection is the team's.
+                ui.add_enabled_ui(self.team.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("editor-folder")
+                        .selected_text(shown)
+                        .width(ui.available_width())
+                        .height(f32::INFINITY)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(folder, String::new(), t!("editor-no-group"));
+                            for (path, label) in folders {
+                                ui.selectable_value(folder, path.clone(), label);
+                            }
+                        });
+                });
                 ui.end_row();
                 self.text_row(ui, &t!("catalog-form-tags"), None, false, |draft| {
                     egui::TextEdit::singleline(&mut draft.tags)

@@ -38,7 +38,7 @@ The interface is in Brazilian Portuguese and English (Settings > Appearance > La
 - **SSH**: terminal with tabs and saved commands, jump host (ProxyJump) and port forwarding.
 - **SFTP**: download, upload, rename, permissions and owner; open in the system's program and upload again at each save; transfers that resume from the byte where they stopped.
 - **Group credentials**: connections inherit the user and password of their group.
-- **Import** from `~/.ssh/config`, Remmina, mRemoteNG, PuTTY, MobaXterm and CSV. Team catalog read from a folder, a `git` repository or, read-only and with a preview of the changes, a CSV sheet, a CSV or JSON list at an HTTPS address or the output of a command.
+- **Import** from `~/.ssh/config`, Remmina, mRemoteNG, PuTTY, MobaXterm and CSV. Read-only team catalog, read from an `http(s)` address or a local or network path and updated when the app opens.
 - **Captured keyboard** on the remote screen, Alt+Tab and Super included; right Ctrl (configurable) gives it back.
 - **Themes** for the app and the terminal, editable and exported as TOML.
 - **Updates** from the GitHub releases, each package checked against the release's Ed25519 signature.
