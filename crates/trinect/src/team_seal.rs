@@ -193,9 +193,10 @@ pub struct Locked {
 
 impl Locked {
     /// The seal and sealed passwords of the file `text` of team `team`;
-    /// `None` when it has no seal. A credential goes to the vault under
-    /// `team::credential_id`, apart from one of the same id elsewhere.
-    pub fn read(team: &str, text: &str) -> Result<Option<Self>, String> {
+    /// `None` when it has no seal. A credential of a team goes to the
+    /// vault under `team::credential_id`, apart from one of the same id
+    /// elsewhere; that of a file imported as a copy, under its own id.
+    pub fn read(team: Option<&str>, text: &str) -> Result<Option<Self>, String> {
         let file: SealedFile = toml::from_str(text).map_err(|error| error.to_string())?;
         let Some(seal) = file.seal else { return Ok(None) };
         let signed = signed_part(text, &seal.mac).ok_or_else(|| t!("team-seal-tampered"))?.to_string();
@@ -204,11 +205,11 @@ impl Locked {
             if credential.id.is_empty() {
                 continue;
             }
-            let vault_id = crate::catalog::GroupCredential {
-                id: crate::team::credential_id(team, &credential.id),
-                ..Default::default()
-            }
-            .vault_id();
+            let id = match team {
+                Some(team) => crate::team::credential_id(team, &credential.id),
+                None => credential.id.clone(),
+            };
+            let vault_id = crate::catalog::GroupCredential { id, ..Default::default() }.vault_id();
             for (field, secret) in FIELDS {
                 match credential.fields.get(field).and_then(toml::Value::as_str) {
                     Some(text) => sealed.push(Sealed {
@@ -311,6 +312,21 @@ fn unlock_in(team: &str, locked: Option<&Locked>, typed: Option<&str>) -> Result
     Ok(Some(Unlock::Stored))
 }
 
+/// Puts in the vault the group passwords of a file imported as a copy;
+/// the team password is not kept, the file is read once.
+pub fn store_copy(locked: &Locked, password: &str) -> Unlock {
+    let stored = || -> Result<Unlock, String> {
+        let Some(opened) = locked.open(password)? else { return Ok(Unlock::WrongPassword) };
+        for (vault_id, secret, value) in opened.set {
+            if vault::get(&vault_id, secret)?.as_deref() != Some(value.as_str()) {
+                vault::apply(&vault_id, secret, &Change::Set(value))?;
+            }
+        }
+        Ok(Unlock::Stored)
+    };
+    stored().unwrap_or_else(Unlock::Failed)
+}
+
 fn store(team: &str, typed: Option<&str>, opened: &Opened) -> Result<(), String> {
     // Held while writing, so `forget` cleans after the last write.
     let forgotten = FORGOTTEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -396,7 +412,7 @@ mod tests {
     fn a_sealed_password_opens_with_the_team_password_only() {
         let text = sealed_file("senha da equipe");
         assert!(!text.contains("s3cret"), "{text}");
-        let locked = Locked::read("n2", &text).unwrap().expect("sealed");
+        let locked = Locked::read(Some("n2"), &text).unwrap().expect("sealed");
         let opened = locked.open("senha da equipe").unwrap().expect("the right password");
         assert_eq!(opened.set, [("group-n2-g".to_string(), Secret::SshPassword, "s3cret-root".to_string())]);
         assert_eq!(locked.open("outra senha").unwrap(), None);
@@ -408,7 +424,7 @@ mod tests {
     #[test]
     fn a_tampered_or_moved_password_does_not_open() {
         let text = sealed_file("senha da equipe");
-        let mut locked = Locked::read("n2", &text).unwrap().unwrap();
+        let mut locked = Locked::read(Some("n2"), &text).unwrap().unwrap();
         let mut tampered = locked.clone();
         let sealed = &mut tampered.sealed[0].sealed;
         let last = sealed.pop().unwrap();
@@ -427,19 +443,19 @@ mod tests {
         for (from, to) in [("user = \"root\"", "user = \"outro\""), ("id = \"g\"", "id = \"x\"")] {
             let changed = text.replacen(from, to, 1);
             assert_ne!(changed, text);
-            let locked = Locked::read("n2", &changed).unwrap().unwrap();
+            let locked = Locked::read(Some("n2"), &changed).unwrap().unwrap();
             assert_eq!(locked.open("senha da equipe").unwrap_err(), t!("team-seal-tampered"));
         }
         let appended = format!("{text}[folder_credential.Extra]\nid = \"x\"\nuser = \"root\"\n");
-        assert_eq!(Locked::read("n2", &appended).unwrap_err(), t!("team-seal-tampered"));
+        assert_eq!(Locked::read(Some("n2"), &appended).unwrap_err(), t!("team-seal-tampered"));
         let windows = text.replace('\n', "\r\n");
-        let locked = Locked::read("n2", &windows).unwrap().unwrap();
+        let locked = Locked::read(Some("n2"), &windows).unwrap().unwrap();
         assert!(locked.open("senha da equipe").unwrap().is_some(), "line ends of Windows");
     }
 
     #[test]
     fn a_credential_the_file_no_longer_seals_is_cleared() {
-        let locked = Locked::read("n2", &sealed_file("senha da equipe")).unwrap().unwrap();
+        let locked = Locked::read(Some("n2"), &sealed_file("senha da equipe")).unwrap().unwrap();
         let opened = locked.open("senha da equipe").unwrap().unwrap();
         assert_eq!(
             opened.clear,
@@ -473,6 +489,6 @@ mod tests {
 
     #[test]
     fn a_file_without_seal_has_nothing_locked() {
-        assert!(Locked::read("n2", &Catalog::default().to_toml()).unwrap().is_none());
+        assert!(Locked::read(Some("n2"), &Catalog::default().to_toml()).unwrap().is_none());
     }
 }

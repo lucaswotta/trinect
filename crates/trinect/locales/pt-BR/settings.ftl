@@ -294,6 +294,9 @@ team-password-open = Abrir
 team-password-opening = Abrindo…
 team-password-wrong = Senha da equipe errada. Nada foi gravado.
 team-password-stored = Senha da equipe guardada no cofre: as máquinas de { $team } usam a credencial do grupo.
+import-password-title = Senha da equipe de { $path }
+import-password-text = O arquivo importado traz senhas de grupo seladas. Digite a senha da equipe para guardá-las no cofre; ela não fica guardada. Sem ela, as conexões entram e a senha é pedida ao conectar.
+import-password-stored = Senhas do grupo guardadas no cofre.
 team-seal-damaged = a senha selada no arquivo da equipe está danificada ou foi alterada
 team-seal-tampered = o arquivo da equipe foi alterado depois de publicado, à mão ou no caminho; nada dele entrou. Quem cuida do catálogo publica de novo pelo Trinect.
 team-seal-missing = o arquivo da equipe veio sem assinatura, mas esta equipe tem senha da equipe; nada dele entrou. Quem cuida do catálogo publica de novo com a senha da equipe.
@@ -346,15 +349,15 @@ team-ro-left-out = { $count ->
     [one] 1 da equipe (somente leitura) ficou de fora.
    *[other] { $count } da equipe (somente leitura) ficaram de fora.
 }
-team-ro-connection = Somente leitura: copie para o seu catálogo para mudar.
+team-ro-connection = O grupo de uma conexão da equipe é o da equipe: para mudar de grupo, copie para o seu catálogo.
 team-ro-group = Somente leitura: renomear, mover e excluir ficam com quem cuida do catálogo.
 team-copied-note = Copiada do catálogo da equipe { $team }.
 team-copy-to-mine = Copiar para o meu catálogo
-team-menu-head = { $team }, somente leitura
+team-menu-head = { $team }, da equipe
 team-copy-host = Copiar host
 team-copied-host = Copiado: { $host }
-team-view-data = Ver os dados…
-team-ro-menu-hint = Para mudar, copie para o seu catálogo.
+team-view-data = Editar neste computador…
+team-ro-menu-hint = Mover e excluir ficam com quem cuida do catálogo; para isso, copie para o seu catálogo.
 team-copied-to-mine = { $name } copiada para o seu catálogo, em Sem grupo.
 team-open-all = Abrir todas ({ $count })
 team-check-group = Verificar estado do grupo ({ $count })
@@ -363,7 +366,24 @@ team-ro-short = Somente leitura.
 team-ro-group-hint = Renomear, mover e excluir ficam com quem cuida do catálogo
 team-group-ro-hint = Somente leitura: vem do catálogo da equipe
 team-form-title = Conexão da equipe
-team-form-ro = Somente leitura: vem do catálogo da equipe { $team }. Para mudar, copie para o seu catálogo.
+team-form-local = Vem do catálogo da equipe { $team }. O que você mudar aqui vale só neste computador e fica nas próximas sincronizações; o resto segue a equipe. O grupo é o da equipe.
+team-form-adjusted = Ajustada localmente: algum campo difere do catálogo da equipe { $team } e vale só neste computador. O resto segue a equipe.
+team-form-revert = Voltar ao da equipe
+team-reverted = { $name } voltou ao catálogo da equipe.
+team-revert-syncing = A equipe está atualizando agora. Tente "Voltar ao da equipe" quando terminar.
+team-migrate-title = Conexões repetidas em { $team }
+team-migrate-text = { $count ->
+    [one] 1 conexão sua tem o mesmo host de uma da equipe.
+   *[other] { $count } conexões suas têm o mesmo host de uma da equipe.
+} Remover as suas? O favorito, as senhas da conexão, a imagem e o layout passam para a da equipe, e grupos seus que ficarem vazios saem também. Ctrl+Z desfaz.
+team-migrate-row = { $mine } ({ $group }) → { $theirs }
+team-migrate-more = e mais { $count }
+team-migrate-keep = Manter as minhas
+team-migrate-remove = Remover as minhas
+team-migrated = { $count ->
+    [one] 1 conexão sua saiu
+   *[other] { $count } conexões suas saíram
+} em favor das da equipe { $team }.
 settings-pane-connection = Conexão
 settings-reconnect = Ao perder a conexão
 settings-check-title = Estado das máquinas
