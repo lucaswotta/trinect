@@ -300,8 +300,7 @@ impl VncFiles {
                 input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect::<Vec<_>>(),
             )
         });
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.ctx().data_mut(|data| data.insert_temp(drop_zone_id(ui.ctx()), DropZone { rect: zone, pass }));
+        remember_drop_zone(ui.ctx(), zone);
         if !hovering && dropped.is_empty() {
             return;
         }
@@ -623,15 +622,22 @@ struct DropZone {
     pass: u64,
 }
 
+// Called outside `ctx.data` and `ctx.data_mut`: `viewport_id` takes the
+// context's lock, which those hold, and the window would wait on itself.
 fn drop_zone_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("vnc-drop-zone", ctx.viewport_id()))
+}
+
+fn remember_drop_zone(ctx: &egui::Context, zone: egui::Rect) {
+    let (id, pass) = (drop_zone_id(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|data| data.insert_temp(id, DropZone { rect: zone, pass }));
 }
 
 /// `point` falls on the VNC screen drawn in this window in the last pass
 /// or this one.
 pub fn over_vnc_screen(ctx: &egui::Context, point: egui::Pos2) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    let zone = ctx.data(|data| data.get_temp::<DropZone>(drop_zone_id(ctx)));
+    let (id, pass) = (drop_zone_id(ctx), ctx.cumulative_pass_nr());
+    let zone = ctx.data(|data| data.get_temp::<DropZone>(id));
     zone.is_some_and(|zone| zone.pass + 1 >= pass && zone.rect.contains(point))
 }
 
@@ -674,5 +680,19 @@ mod tests {
     fn remote_paths_read_as_windows_writes_them() {
         assert_eq!(remote_path(&["C:".into()]), "C:\\");
         assert_eq!(remote_path(&["C:".into(), "Users".into(), "Ana".into()]), "C:\\Users\\Ana");
+    }
+
+    #[test]
+    fn the_drop_zone_is_kept_and_read_without_waiting_on_itself() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let zone = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 50.0));
+            remember_drop_zone(&ctx, zone);
+            let _ = done
+                .send((over_vnc_screen(&ctx, zone.center()), over_vnc_screen(&ctx, egui::pos2(0.0, 0.0))));
+        });
+        let answer = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(answer, Ok((true, false)), "the context lock was taken twice: the window hangs");
     }
 }
