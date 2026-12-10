@@ -894,7 +894,7 @@ impl CatalogView {
                 };
                 let on =
                     self.filter == filter && (filter != Filter::All || self.state_filter == StateFilter::All);
-                let response = side_row(ui, &theme, Lead::Icon(icon), &label, Some(shown), on, 0.0);
+                let response = side_row(ui, &theme, Lead::Icon(icon), &label, Some(shown), false, on, 0.0);
                 if response.clicked() {
                     if filter == Filter::All {
                         self.state_filter = StateFilter::All;
@@ -911,7 +911,7 @@ impl CatalogView {
                 .count();
             let on = self.filter == Filter::All && self.state_filter == StateFilter::Down;
             let label = t!("catalog-state-down");
-            if side_row(ui, &theme, Lead::Icon(Icon::Alert), &label, Some(down), on, 0.0).clicked() {
+            if side_row(ui, &theme, Lead::Icon(Icon::Alert), &label, Some(down), false, on, 0.0).clicked() {
                 self.filter = Filter::All;
                 self.state_filter = StateFilter::Down;
             }
@@ -1019,8 +1019,9 @@ impl CatalogView {
         if loose > 0 {
             let label = t!("catalog-ungrouped");
             let current = self.filter == Filter::Ungrouped;
-            let response = side_row(ui, theme, Lead::NoGroup, &label, Some(loose), current, tree_indent(0.0))
-                .on_hover_text(t!("catalog-ungrouped-hint"));
+            let response =
+                side_row(ui, theme, Lead::NoGroup, &label, Some(loose), false, current, tree_indent(0.0))
+                    .on_hover_text(t!("catalog-ungrouped-hint"));
             if response.clicked() {
                 self.filter = Filter::Ungrouped;
             }
@@ -1155,12 +1156,14 @@ impl CatalogView {
             return;
         }
         let current = self.filter == Filter::Group(folder.to_string());
+        let team = catalog.team_of(folder);
         let response = side_row(
             ui,
             theme,
             Lead::Swatch(color_of(folder)),
             name,
             Some(count),
+            team.is_some_and(|team| team.read_only()),
             current,
             tree_indent(depth),
         );
@@ -1181,7 +1184,6 @@ impl CatalogView {
             self.tree_focus = None;
             response.request_focus();
         }
-        let team = catalog.team_of(folder);
         let mut rename = response.double_clicked() && team.is_none();
         if response.has_focus() {
             // The arrows belong to the tree, not to the move by direction of egui.
@@ -1224,13 +1226,6 @@ impl CatalogView {
             self.filter = Filter::Group(folder.to_string());
         }
         if let Some(team) = team {
-            if team.read_only() {
-                let lock = Rect::from_center_size(
-                    Pos2::new(response.rect.right() - style::SPACE_2 - 22.0, response.rect.center().y),
-                    vec2(style::ICON_SIZE_SMALL, style::ICON_SIZE_SMALL),
-                );
-                icons::paint(ui.painter(), lock, Icon::Lock, theme.text_weak.color32());
-            }
             let hint = if team.read_only() { t!("team-group-ro-hint") } else { t!("team-group-rw-hint") };
             let response = response.on_hover_text(hint);
             self.drop_target(ui, &response, catalog, folder, action);
@@ -1368,7 +1363,8 @@ impl CatalogView {
             ] {
                 let on =
                     self.filter == filter && (filter != Filter::All || self.state_filter == StateFilter::All);
-                let response = side_row(ui, &theme, Lead::Icon(icon), "", None, on, 0.0).on_hover_text(label);
+                let response =
+                    side_row(ui, &theme, Lead::Icon(icon), "", None, false, on, 0.0).on_hover_text(label);
                 if response.clicked() {
                     if filter == Filter::All {
                         self.state_filter = StateFilter::All;
@@ -1377,7 +1373,7 @@ impl CatalogView {
                 }
             }
             let on = self.filter == Filter::All && self.state_filter == StateFilter::Down;
-            let response = side_row(ui, &theme, Lead::Icon(Icon::Alert), "", None, on, 0.0)
+            let response = side_row(ui, &theme, Lead::Icon(Icon::Alert), "", None, false, on, 0.0)
                 .on_hover_text(t!("catalog-state-down"));
             if response.clicked() {
                 self.filter = Filter::All;
@@ -3318,8 +3314,6 @@ fn tree_indent(depth: f32) -> f32 {
     TREE_STEP * depth + CHEVRON_SLOT + TREE_GAP + SWATCH / 2.0 - style::SPACE_2 - style::ICON_SIZE / 2.0
 }
 
-/// A sidebar row: icon or color square, name and count, `indent` from the
-/// left. An empty `text` draws only the lead, centered, for the rail.
 /// `hm` of the mockup: the hour of a sync, or a dash before the first.
 pub fn clock(at: Option<u64>) -> String {
     at.and_then(|at| chrono::DateTime::from_timestamp(at as i64, 0))
@@ -3327,12 +3321,35 @@ pub fn clock(at: Option<u64>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+/// Where the end of a sidebar row goes, from the right edge of the row and
+/// the width of its count: the count `SPACE_2` from the edge, the lock of a
+/// read-only team `SPACE_1` before it, and the name cut `SPACE_2` before
+/// both.
+#[derive(Debug, PartialEq)]
+struct Trail {
+    name_right: f32,
+    count_left: f32,
+    lock_center: Option<f32>,
+}
+
+fn side_trail(right: f32, count_width: f32, locked: bool) -> Trail {
+    let count_left = right - style::SPACE_2 - count_width;
+    let lock_center = locked.then(|| count_left - style::SPACE_1 - style::ICON_SIZE_SMALL / 2.0);
+    let trail_left = lock_center.map_or(count_left, |center| center - style::ICON_SIZE_SMALL / 2.0);
+    Trail { name_right: trail_left - style::SPACE_2, count_left, lock_center }
+}
+
+/// A sidebar row: icon or color square, name, count and, for a read-only
+/// team, a lock, `indent` from the left. An empty `text` draws only the
+/// lead, centered, for the rail.
+#[allow(clippy::too_many_arguments)]
 fn side_row(
     ui: &mut egui::Ui,
     theme: &AppTheme,
     lead: Lead,
     text: &str,
     count: Option<usize>,
+    locked: bool,
     current: bool,
     indent: f32,
 ) -> egui::Response {
@@ -3383,18 +3400,23 @@ fn side_row(
     if !text.is_empty() {
         let font =
             if current { style::strong(style::TEXT_BODY) } else { style::proportional(style::TEXT_BODY) };
-        let count_width = 32.0;
-        let clip = painter
-            .with_clip_rect(Rect::from_x_y_ranges(rect.left()..=rect.right() - count_width, rect.y_range()));
+        let weak = theme.text_weak.color32();
+        let count = count.map(|count| {
+            painter.layout_no_wrap(count.to_string(), style::monospace(style::TEXT_CAPTION), weak)
+        });
+        let trail = side_trail(rect.right(), count.as_ref().map_or(0.0, |galley| galley.size().x), locked);
+        let clip =
+            painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=trail.name_right, rect.y_range()));
         clip.text(Pos2::new(text_x, y), Align2::LEFT_CENTER, text, font, color.color32());
-        if let Some(count) = count {
-            painter.text(
-                Pos2::new(rect.right() - style::SPACE_2, y),
-                Align2::RIGHT_CENTER,
-                count.to_string(),
-                style::monospace(style::TEXT_CAPTION),
-                theme.text_weak.color32(),
+        if let Some(galley) = count {
+            painter.galley(Pos2::new(trail.count_left, y - galley.size().y / 2.0), galley, weak);
+        }
+        if let Some(center) = trail.lock_center {
+            let lock = Rect::from_center_size(
+                Pos2::new(center, y),
+                vec2(style::ICON_SIZE_SMALL, style::ICON_SIZE_SMALL),
             );
+            icons::paint(&painter, lock, Icon::Lock, weak);
         }
     }
     let label = text.to_string();
@@ -3948,5 +3970,30 @@ mod tests {
         assert_eq!(view.filter, Filter::All);
         assert_eq!(view.query, "web");
         assert_eq!(view.selected, Some(web));
+    }
+
+    #[test]
+    fn team_lock_stays_left_of_any_count() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None).unwrap();
+        let mut widths = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for count in [7, 57, 575, 5750] {
+                let font = style::monospace(style::TEXT_CAPTION);
+                widths.push(ui.painter().layout_no_wrap(count.to_string(), font, Color32::WHITE).size().x);
+            }
+        });
+        output.textures_delta.clear();
+        let right = 240.0;
+        for width in widths {
+            let Trail { name_right, count_left, lock_center } = side_trail(right, width, true);
+            assert_eq!(count_left + width, right - style::SPACE_2);
+            let lock = lock_center.unwrap();
+            assert!(lock + style::ICON_SIZE_SMALL / 2.0 < count_left, "lock over a count {width} wide");
+            assert!(name_right < lock - style::ICON_SIZE_SMALL / 2.0, "name under the lock");
+            let open = side_trail(right, width, false);
+            assert_eq!(open.lock_center, None);
+            assert!(open.name_right < count_left, "name under a count {width} wide");
+        }
     }
 }
