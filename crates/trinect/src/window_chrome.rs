@@ -109,20 +109,20 @@ pub fn resize_edges(ctx: &egui::Context) {
         });
 }
 
-/// The bands of `window` that resize it, corners first so they win where
-/// they overlap an edge.
+/// The bands of `window` that resize it, corners last: egui gives an
+/// overlap to the widget registered last, so a corner wins over its edges.
 fn bands(window: Rect) -> [(Rect, ResizeDirection); 8] {
     let Rect { min, max } = window;
     let corner = |x: f32, y: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::splat(CORNER));
     [
-        (corner(min.x, min.y), ResizeDirection::NorthWest),
-        (corner(max.x - CORNER, min.y), ResizeDirection::NorthEast),
-        (corner(min.x, max.y - CORNER), ResizeDirection::SouthWest),
-        (corner(max.x - CORNER, max.y - CORNER), ResizeDirection::SouthEast),
         (Rect::from_x_y_ranges(min.x..=max.x, min.y..=min.y + EDGE), ResizeDirection::North),
         (Rect::from_x_y_ranges(min.x..=max.x, max.y - EDGE..=max.y), ResizeDirection::South),
         (Rect::from_x_y_ranges(min.x..=min.x + EDGE, min.y..=max.y), ResizeDirection::West),
         (Rect::from_x_y_ranges(max.x - EDGE..=max.x, min.y..=max.y), ResizeDirection::East),
+        (corner(min.x, min.y), ResizeDirection::NorthWest),
+        (corner(max.x - CORNER, min.y), ResizeDirection::NorthEast),
+        (corner(min.x, max.y - CORNER), ResizeDirection::SouthWest),
+        (corner(max.x - CORNER, max.y - CORNER), ResizeDirection::SouthEast),
     ]
 }
 
@@ -143,8 +143,9 @@ fn cursor(direction: ResizeDirection) -> CursorIcon {
 mod tests {
     use super::*;
 
+    /// The band egui would pick: the last one registered under the point.
     fn direction_at(window: Rect, point: Pos2) -> Option<ResizeDirection> {
-        bands(window).into_iter().find(|(rect, _)| rect.contains(point)).map(|(_, direction)| direction)
+        bands(window).into_iter().rev().find(|(rect, _)| rect.contains(point)).map(|(_, direction)| direction)
     }
 
     #[test]
