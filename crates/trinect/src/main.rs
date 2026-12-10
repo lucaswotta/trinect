@@ -2236,11 +2236,22 @@ impl Trinect {
         // A change made here while the sync ran joins its result; the sync
         // itself wrote neither `local.toml` nor `base.toml`.
         let current = team::part(&self.catalog, &id);
-        let merged = if current == before {
+        let mut merged = if current == before {
             synced.merged.clone()
         } else {
             Catalog::rebase(&before, &current, &synced.merged)
         };
+        // A connection whose id is one of this person's, as in a catalog
+        // exported and published as it was, stays the personal one: kept
+        // in the team copy it would count as new at every sync.
+        let elsewhere: std::collections::HashSet<&str> = self
+            .catalog
+            .connections
+            .iter()
+            .filter(|connection| team::team_id(&connection.folder) != Some(id.as_str()))
+            .map(|connection| connection.id.as_str())
+            .collect();
+        merged.connections.retain(|connection| !elsewhere.contains(connection.id.as_str()));
         let changes = team::changes(&current, &merged);
         if merged != current {
             team::attach(&mut self.catalog, &id, &merged);
@@ -7505,6 +7516,28 @@ mod tests {
     }
 
     #[test]
+    fn a_team_connection_with_the_id_of_a_personal_one_stays_personal() {
+        let (dir, team_dir) = team_config("team-personal-id");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut mine = Connection::new();
+        mine.id = "p".into();
+        mine.folder = "Casa".into();
+        app.catalog.upsert(mine.clone());
+        let mut shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        shared.upsert(mine);
+        shared.save(&dir.join("shared.toml")).unwrap();
+        for _ in 0..2 {
+            let before = team::part(&app.catalog, "n2");
+            let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+            app.team_synced(&egui::Context::default(), "n2".into(), false, before, Ok(synced));
+            let copies: Vec<&str> =
+                app.catalog.connections.iter().filter(|c| c.id == "p").map(|c| c.folder.as_str()).collect();
+            assert_eq!(copies, ["Casa"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_sync_whose_local_copy_was_not_written_keeps_the_base() {
         let (dir, team_dir) = team_config("team-local-unwritten");
         let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
@@ -7523,6 +7556,31 @@ mod tests {
         app.team_synced(&egui::Context::default(), "n2".into(), false, before, Ok(synced));
         let base = Catalog::load(&team_dir.join("base.toml")).unwrap();
         assert!(base.get("b").is_none(), "the base does not get ahead of `local.toml`");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_connection_opened_during_a_sync_takes_the_team_change() {
+        let (dir, team_dir) = team_config("team-opened-during-sync");
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        shared.connections[0].ssh.port = 2222;
+        shared.save(&dir.join("shared.toml")).unwrap();
+        let before = team::part(&app.catalog, "n2");
+        let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+        // Opened while the sync read the team file.
+        app.catalog.connections.iter_mut().find(|c| c.id == "a").unwrap().last_used = Some(9);
+        app.team_synced(&egui::Context::default(), "n2".into(), false, before, Ok(synced));
+        let a = app.catalog.get("a").unwrap();
+        assert_eq!((a.ssh.port, a.last_used), (2222, Some(9)));
+        // The next change of the team comes too: the port was not changed here.
+        let mut shared = Catalog::load(&dir.join("shared.toml")).unwrap();
+        shared.connections[0].ssh.port = 2300;
+        shared.save(&dir.join("shared.toml")).unwrap();
+        let before = team::part(&app.catalog, "n2");
+        let synced = team::sync(&app.catalog.teams[0], &team_dir, &before).unwrap();
+        app.team_synced(&egui::Context::default(), "n2".into(), false, before, Ok(synced));
+        assert_eq!(app.catalog.get("a").unwrap().ssh.port, 2300);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

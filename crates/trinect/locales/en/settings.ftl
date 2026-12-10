@@ -258,6 +258,7 @@ settings-vault-created = Local vault created and unlocked.
 settings-vault-opened = Local vault unlocked.
 settings-vault-closed = Local vault locked.
 team-file-missing = file not found (is the network folder mounted?)
+team-file-empty = the file is empty (whoever publishes it may be writing it; try again)
 team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor updated until the file loads.
 team-local-not-synced = { $team } was not updated: { $path } did not load, and updating an empty copy would lose what you changed in it. Fix the file, or remove it to rebuild it from the last update, and reopen Trinect.
 team-drop-group-ro = Groups of your catalog do not go into the team catalog { $team }. Move the connections, one by one or picked, to a group of yours.

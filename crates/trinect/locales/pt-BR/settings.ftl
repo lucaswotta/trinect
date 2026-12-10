@@ -258,6 +258,7 @@ settings-vault-created = Cofre local criado e desbloqueado.
 settings-vault-opened = Cofre local desbloqueado.
 settings-vault-closed = Cofre local bloqueado.
 team-file-missing = arquivo não encontrado (a pasta de rede está montada?)
+team-file-empty = o arquivo está vazio (quem publica pode estar gravando; tente de novo)
 team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem atualizadas até o arquivo carregar.
 team-local-not-synced = { $team } não foi atualizado: { $path } não carregou, e atualizar uma cópia vazia perderia o que você mudou nela. Corrija o arquivo, ou remova-o para recriá-lo a partir da última atualização, e abra o Trinect de novo.
 team-drop-group-ro = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas, para um grupo seu.

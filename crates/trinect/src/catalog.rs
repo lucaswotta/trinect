@@ -434,12 +434,54 @@ impl GroupCredential {
 
 /// `folder` and its parents, nearest first. A team file ends at its root,
 /// the empty path, whose settings are those of the published group; in the
-/// app catalog a team ends at `@id`, and the personal groups never reach
-/// the empty path, which no setting of theirs uses.
+/// app catalog a team ends at `@id`. `Catalog::import` keeps settings of
+/// the empty path out of the personal catalog, where they would hold for
+/// every group without a way to change them.
 fn ancestors(folder: &str) -> impl Iterator<Item = &str> {
     let root = (!folder.is_empty() && !folder.starts_with('@')).then_some("");
     std::iter::successors(Some(folder), |path| path.rsplit_once(FOLDER_SEPARATOR).map(|(parent, _)| parent))
         .chain(root)
+}
+
+/// Field by field, down into the SSH and VNC settings: what `mine` changed
+/// since `base`, the rest from `theirs`. Two windows that changed different
+/// fields of one connection keep both changes.
+pub fn merge_connection(base: &Connection, mine: &Connection, theirs: &Connection) -> Connection {
+    let value = |connection: &Connection| toml::Value::try_from(connection).ok();
+    let (Some(base), Some(mine), Some(their_value)) = (value(base), value(mine), value(theirs)) else {
+        return theirs.clone();
+    };
+    merge_value(Some(&base), Some(&mine), Some(&their_value))
+        .and_then(|merged| merged.try_into().ok())
+        .unwrap_or_else(|| theirs.clone())
+}
+
+fn merge_value(
+    base: Option<&toml::Value>,
+    mine: Option<&toml::Value>,
+    theirs: Option<&toml::Value>,
+) -> Option<toml::Value> {
+    if mine == base {
+        return theirs.cloned();
+    }
+    match (base, mine, theirs) {
+        (
+            Some(toml::Value::Table(base)),
+            Some(toml::Value::Table(mine)),
+            Some(toml::Value::Table(theirs)),
+        ) => {
+            let keys: BTreeSet<&String> = base.keys().chain(mine.keys()).chain(theirs.keys()).collect();
+            let table = keys
+                .into_iter()
+                .filter_map(|key| {
+                    merge_value(base.get(key), mine.get(key), theirs.get(key))
+                        .map(|value| (key.clone(), value))
+                })
+                .collect();
+            Some(toml::Value::Table(table))
+        }
+        _ => mine.cloned(),
+    }
 }
 
 /// `folder` is `parent` or below it; the empty parent holds everything.
@@ -536,10 +578,12 @@ impl Catalog {
         for (folder, color) in other.folder_colors {
             self.folder_colors.entry(folder).or_insert(color);
         }
-        for (folder, credential) in other.folder_credentials {
+        for (folder, credential) in
+            other.folder_credentials.into_iter().filter(|(folder, _)| !folder.is_empty())
+        {
             self.folder_credentials.entry(folder).or_insert(credential);
         }
-        for (folder, start) in other.folder_sftp {
+        for (folder, start) in other.folder_sftp.into_iter().filter(|(folder, _)| !folder.is_empty()) {
             self.folder_sftp.entry(folder).or_insert(start);
         }
         for command in other.commands {
@@ -625,7 +669,23 @@ impl Catalog {
                 );
                 by_item(&base, &mine, &theirs).into_iter().collect()
             },
-            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id),
+            connections: by_id(&base.connections, &mine.connections, &theirs.connections, |c| &c.id)
+                .into_iter()
+                .map(|chosen| {
+                    fn find<'a>(list: &'a [Connection], id: &str) -> Option<&'a Connection> {
+                        list.iter().find(|c| c.id == id)
+                    }
+                    let id = chosen.id.as_str();
+                    match (
+                        find(&base.connections, id),
+                        find(&mine.connections, id),
+                        find(&theirs.connections, id),
+                    ) {
+                        (Some(base), Some(mine), Some(theirs)) => merge_connection(base, mine, theirs),
+                        _ => chosen,
+                    }
+                })
+                .collect(),
             commands: by_item(&base.commands, &mine.commands, &theirs.commands),
             teams: by_id(&base.teams, &mine.teams, &theirs.teams, |team| &team.id),
         };
@@ -1408,6 +1468,33 @@ mod tests {
         assert_eq!(merged.get(&c).unwrap().host, "theirs");
         assert_eq!(merged.folder_colors.len(), 1);
         assert!(merged.view_only_folders.contains("Rede"), "a group made view-only elsewhere stays so");
+    }
+
+    #[test]
+    fn rebase_keeps_the_fields_each_window_changed_in_one_connection() {
+        let mut base = Catalog {
+            connections: vec![Connection { id: "a".into(), ..Connection::new() }],
+            ..Catalog::default()
+        };
+        base.normalize();
+        let mut mine = base.clone();
+        mine.connections[0].last_used = Some(7);
+        let mut theirs = base.clone();
+        theirs.connections[0].ssh.port = 2222;
+        let merged = Catalog::rebase(&base, &mine, &theirs);
+        let a = merged.get("a").unwrap();
+        assert_eq!((a.last_used, a.ssh.port), (Some(7), 2222));
+    }
+
+    #[test]
+    fn an_import_keeps_settings_of_the_empty_path_out() {
+        let mut catalog = Catalog::default();
+        let mut other = Catalog::default();
+        other
+            .folder_credentials
+            .insert(String::new(), GroupCredential { user: "root".into(), ..Default::default() });
+        catalog.import(other);
+        assert!(catalog.folder_credentials.is_empty());
     }
 
     #[test]

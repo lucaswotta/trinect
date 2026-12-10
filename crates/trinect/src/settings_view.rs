@@ -1024,7 +1024,28 @@ impl SettingsView {
     /// `commandsPane` of the mockup, as a list that keeps its height with
     /// any number of commands: a filter, a row per command grouped by
     /// scope, and the card of the one picked under it.
+    /// The commands of a team are the team's: they are neither listed nor
+    /// changed here, imported over nor exported, and the indices of the
+    /// pane are those of this person's commands alone, which a sync does
+    /// not move.
     fn commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
+        let mut team = Vec::new();
+        let mut index = 0;
+        catalog.commands.retain(|command| {
+            let of_team = crate::team::team_id(&command.scope).is_some();
+            if of_team {
+                team.push((index, command.clone()));
+            }
+            index += 1;
+            !of_team
+        });
+        self.personal_commands_ui(ui, runtime, catalog);
+        for (index, command) in team {
+            catalog.commands.insert(index.min(catalog.commands.len()), command);
+        }
+    }
+
+    fn personal_commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
         let theme = theme::current(ui.ctx());
         components::note(ui, &t!("settings-commands-note"));
         let scopes: Vec<String> = std::iter::once(String::new())
@@ -2605,6 +2626,23 @@ mod tests {
         };
         assert_eq!(height(100), height(20));
         assert!(height(5) < height(20));
+    }
+
+    /// Commands of a team come from its file: the pane neither lists nor
+    /// drops them, and they keep their place among the personal ones.
+    #[test]
+    fn commands_of_a_team_stay_out_of_the_pane() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let commands =
+            vec![saved("", "", "@n2/Rede"), saved("Disco", "df -h", ""), saved("Logs", "tail", "@n2")];
+        let mut catalog = Catalog { commands: commands.clone(), ..Catalog::default() };
+        let mut view = SettingsView::new(&Preferences::default());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.commands_ui(ui, runtime.handle(), &mut catalog);
+        });
+        output.textures_delta.clear();
+        assert_eq!(catalog.commands, commands);
     }
 
     #[test]

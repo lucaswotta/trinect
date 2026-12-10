@@ -184,7 +184,7 @@ pub fn merge(base: &Catalog, local: &Catalog, remote: &Catalog) -> Catalog {
     for connection in &mut merged.connections {
         let Some(mine) = local.get(&connection.id) else { continue };
         if let Some(old) = base.get(&connection.id) {
-            *connection = merge_fields(old, mine, connection);
+            *connection = catalog::merge_connection(&shared(old), &shared(mine), connection);
         }
         connection.favorite = mine.favorite;
         connection.last_used = mine.last_used;
@@ -196,47 +196,6 @@ pub fn merge(base: &Catalog, local: &Catalog, remote: &Catalog) -> Catalog {
     }
     merged.normalize();
     merged
-}
-
-/// Field by field, down into the SSH and VNC settings: what `mine` changed
-/// since `base`, the rest from `theirs`.
-fn merge_fields(base: &Connection, mine: &Connection, theirs: &Connection) -> Connection {
-    let value = |connection: &Connection| toml::Value::try_from(shared(connection)).ok();
-    let (Some(base), Some(mine), Some(their_value)) = (value(base), value(mine), value(theirs)) else {
-        return theirs.clone();
-    };
-    merge_value(Some(&base), Some(&mine), Some(&their_value))
-        .and_then(|merged| merged.try_into().ok())
-        .unwrap_or_else(|| theirs.clone())
-}
-
-fn merge_value(
-    base: Option<&toml::Value>,
-    mine: Option<&toml::Value>,
-    theirs: Option<&toml::Value>,
-) -> Option<toml::Value> {
-    if mine == base {
-        return theirs.cloned();
-    }
-    match (base, mine, theirs) {
-        (
-            Some(toml::Value::Table(base)),
-            Some(toml::Value::Table(mine)),
-            Some(toml::Value::Table(theirs)),
-        ) => {
-            let keys: std::collections::BTreeSet<&String> =
-                base.keys().chain(mine.keys()).chain(theirs.keys()).collect();
-            let table = keys
-                .into_iter()
-                .filter_map(|key| {
-                    merge_value(base.get(key), mine.get(key), theirs.get(key))
-                        .map(|value| (key.clone(), value))
-                })
-                .collect();
-            Some(toml::Value::Table(table))
-        }
-        _ => mine.cloned(),
-    }
 }
 
 /// Where a team keeps its files in the configuration folder.
@@ -309,11 +268,23 @@ fn fetch(source: &str) -> Result<Catalog, String> {
             _ => format!("{}: {error}", file.display()),
         })?
     };
-    let mut remote = Catalog::from_toml(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| format!("{}: {error}", source.trim()))?;
+    let text = text.trim_start_matches('\u{feff}');
+    // A file being written at this moment reads empty: not an empty team.
+    if text.trim().is_empty() {
+        return Err(format!("{}: {}", source.trim(), t!("team-file-empty")));
+    }
+    let mut remote = Catalog::from_toml(text).map_err(|error| format!("{}: {error}", source.trim()))?;
     remote.teams.clear();
     remote.view_only_folders.clear();
     remote.connections = remote.connections.iter().map(shared).collect();
+    // As `attach` shows them, so the copy here and the file compare the
+    // same folder.
+    for connection in &mut remote.connections {
+        if connection.folder.is_empty() {
+            connection.folder = DEFAULT_GROUP.to_string();
+        }
+    }
+    remote.normalize();
     Ok(remote)
 }
 
@@ -557,6 +528,33 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         let error = sync(&team(&file), &team_dir, &first.merged).unwrap_err();
         assert!(error.contains(&t!("team-file-missing")), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_connection_at_the_root_of_the_file_follows_the_team_when_it_moves() {
+        let dir = temp("root");
+        let file = dir.join("catalog.toml");
+        let team_dir = dir.join("state");
+        cat(vec![conn("a", "", 22)]).save(&file).unwrap();
+        let first = sync_here(&team(&file), &team_dir, &Catalog::default()).unwrap();
+        assert_eq!(first.merged.get("a").unwrap().folder, DEFAULT_GROUP);
+        let mut shown = Catalog::default();
+        attach(&mut shown, "n2", &first.merged);
+        let local = part(&shown, "n2");
+        cat(vec![conn("a", "Loja 1", 22)]).save(&file).unwrap();
+        let second = sync_here(&team(&file), &team_dir, &local).unwrap();
+        assert_eq!(second.merged.get("a").unwrap().folder, "Loja 1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_team_file_is_an_error() {
+        let dir = temp("empty");
+        let file = dir.join("catalog.toml");
+        std::fs::write(&file, "\n").unwrap();
+        let error = sync(&team(&file), &dir.join("state"), &Catalog::default()).unwrap_err();
+        assert!(error.contains(&t!("team-file-empty")), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
