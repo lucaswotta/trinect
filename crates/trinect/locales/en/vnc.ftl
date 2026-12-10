@@ -159,3 +159,4 @@ vnc-files-received = Done, { $size } in the downloads folder
 vnc-files-rejected = the server refused the file
 vnc-files-inaccessible = the server does not let this folder be read
 vnc-files-lost = the VNC connection dropped
+vnc-files-no-answer = the server did not answer

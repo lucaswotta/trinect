@@ -495,6 +495,160 @@ async fn ultravnc_download_aborted_by_the_server_leaves_no_file() {
     started.task.abort();
 }
 
+/// Version 4, the access, and the home listing, as UltraVNC 1.6 answers
+/// the first file action.
+async fn ultra_ready(fake: &mut Fake) {
+    plain_handshake(fake).await;
+    fake.send(&ultra(17, 4, 32_768, &[])).await;
+    fake.ultra().await;
+    fake.send(&ultra(14, 0, 1, &[])).await;
+    fake.ultra().await;
+    ultra_listing(fake, "C:\\Users\\Ana\\Desktop\\", &[]).await;
+}
+
+/// The header that refuses a download: size -1 in both halves.
+fn ultra_refused_header() -> Vec<u8> {
+    let mut header = ultra(4, 0, u32::MAX, &[]);
+    header.extend_from_slice(&u32::MAX.to_be_bytes());
+    header
+}
+
+/// UltraVNC answers nothing to a request it refuses for a long name or a
+/// user not allowed; the transfer fails in time and the next one runs.
+#[tokio::test(start_paused = true)]
+async fn ultravnc_request_without_answer_fails_and_frees_the_queue() {
+    let dir = temp_dir("ultra-silent");
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                ultra_ready(&mut fake).await;
+                let (kind, _, _, payload, _) = fake.ultra().await;
+                assert_eq!((kind, payload.as_slice()), (3, &b"C:\\a.bin"[..]));
+                // Silence until the client gives up and asks for the next.
+                let (kind, _, _, payload, _) = fake.ultra().await;
+                assert_eq!((kind, payload.as_slice()), (3, &b"C:\\b.bin"[..]));
+                fake.send(&ultra_refused_header()).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    let first = started.session.download_file(path(&["C:", "a.bin"]), dir.join("a.bin"));
+    let second = started.session.download_file(path(&["C:", "b.bin"]), dir.join("b.bin"));
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    let asked = tokio::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_secs(60), started.events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(ended, FileEvent::Failed { id, error: FileError::NoAnswer } if id == first),
+        "{ended:?}"
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(30));
+    let ended = started.next().await;
+    assert!(
+        matches!(ended, FileEvent::Failed { id, error: FileError::Rejected } if id == second),
+        "{ended:?}"
+    );
+    started.task.abort();
+}
+
+/// A cancel before the server answers ends the transfer at once; the
+/// answer that comes later is refused and not taken for the next request.
+#[tokio::test]
+async fn ultravnc_cancel_before_the_answer_frees_the_queue() {
+    let dir = temp_dir("ultra-cancel-early");
+    let (requested_tx, requested_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                ultra_ready(&mut fake).await;
+                let (kind, ..) = fake.ultra().await;
+                assert_eq!(kind, 3);
+                requested_tx.send(()).unwrap();
+                gate_rx.await.unwrap();
+                let mut header = ultra(4, 0, 10, b"C:\\a.bin,12/10/2026 14:07");
+                header.extend_from_slice(&0u32.to_be_bytes());
+                fake.send(&header).await;
+                let (kind, _, size, ..) = fake.ultra().await;
+                assert_eq!((kind, size), (4, u32::MAX), "the late header is refused");
+                let (kind, _, _, payload, _) = fake.ultra().await;
+                assert_eq!((kind, payload.as_slice()), (3, &b"C:\\b.bin"[..]));
+                fake.send(&ultra_refused_header()).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    let first = started.session.download_file(path(&["C:", "a.bin"]), dir.join("a.bin"));
+    let second = started.session.download_file(path(&["C:", "b.bin"]), dir.join("b.bin"));
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    requested_rx.await.unwrap();
+    started.session.cancel_transfer(first);
+    assert!(matches!(started.next().await, FileEvent::Cancelled { id } if id == first));
+    gate_tx.send(()).unwrap();
+    let ended = started.next().await;
+    assert!(
+        matches!(ended, FileEvent::Failed { id, error: FileError::Rejected } if id == second),
+        "{ended:?}"
+    );
+    assert!(!dir.join("a.bin").exists());
+    assert!(!dir.join("a.bin.part").exists());
+    started.task.abort();
+}
+
+/// An abort in answer to an offer fails the upload and lets the next
+/// transfer run.
+#[tokio::test]
+async fn ultravnc_abort_answering_an_offer_fails_the_upload() {
+    let dir = temp_dir("ultra-offer-abort");
+    let local = dir.join("nota.txt");
+    std::fs::write(&local, pattern(1000)).unwrap();
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                ultra_ready(&mut fake).await;
+                fake.ultra().await;
+                ultra_listing(&mut fake, "C:\\Users\\Ana\\Desktop\\", &[]).await;
+                let (kind, ..) = fake.ultra().await;
+                assert_eq!(kind, 8);
+                fake.send(&ultra(7, 0, 0, &[])).await;
+                let (kind, ..) = fake.ultra().await;
+                assert_eq!(kind, 3, "the next transfer runs");
+                fake.send(&ultra_refused_header()).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    let upload = started.session.upload_file(local, Vec::new());
+    let download = started.session.download_file(path(&["C:", "b.bin"]), dir.join("b.bin"));
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    assert!(matches!(started.next().await, FileEvent::Started { id, .. } if id == upload));
+    let ended = started.next().await;
+    assert!(
+        matches!(ended, FileEvent::Failed { id, error: FileError::Rejected } if id == upload),
+        "{ended:?}"
+    );
+    let ended = started.next().await;
+    assert!(
+        matches!(ended, FileEvent::Failed { id, error: FileError::Rejected } if id == download),
+        "{ended:?}"
+    );
+    started.task.abort();
+}
+
 fn tight_string(text: &str) -> Vec<u8> {
     let mut bytes = (text.len() as u32 + 1).to_be_bytes().to_vec();
     bytes.extend_from_slice(text.as_bytes());

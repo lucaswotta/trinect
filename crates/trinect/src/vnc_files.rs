@@ -611,6 +611,7 @@ fn error_text(error: &FileError) -> String {
         FileError::Server(text) => text.clone(),
         FileError::Local(error) => error.to_string(),
         FileError::Lost => t!("vnc-files-lost"),
+        FileError::NoAnswer => t!("vnc-files-no-answer"),
     }
 }
 

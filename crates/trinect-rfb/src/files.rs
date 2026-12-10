@@ -72,6 +72,9 @@ pub enum FileError {
     /// The VNC connection dropped during the transfer.
     #[error("the connection dropped")]
     Lost,
+    /// UltraVNC said nothing about an offer or a request in time.
+    #[error("the server did not answer")]
+    NoAnswer,
 }
 
 #[derive(Debug)]
@@ -259,6 +262,10 @@ const MAX_ULTRA_PAYLOAD: u32 = 1 << 26;
 /// A block the server compressed, once inflated; the server's own block is
 /// 32 KiB and the viewer accepts up to 1 MiB.
 const MAX_ULTRA_BLOCK: usize = 1 << 20;
+/// How long the server has to answer an offer or a request. UltraVNC
+/// answers nothing when it refuses one for a name too long, transfers
+/// turned off or a user not allowed.
+const ULTRA_ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct UltraMessage {
@@ -668,21 +675,27 @@ pub(crate) async fn run(files: &mut Files, tight: bool, link: Link<'_>) -> Resul
     loop {
         driver.tidy(files, out, &emit).await?;
         let wants_to_send = driver.wants_to_send();
+        let deadline = driver.deadline();
         enum Wake<'p> {
             Command(Command),
             Incoming(Incoming),
             Send(mpsc::Permit<'p, Vec<u8>>),
+            Deadline,
         }
         let wake = tokio::select! {
             Some(command) = files.commands.recv() => Wake::Command(command),
             Some(message) = link.incoming.recv() => Wake::Incoming(message),
             permit = out.reserve(), if wants_to_send => Wake::Send(permit.map_err(closed)?),
+            () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                Wake::Deadline
+            }
             else => std::future::pending().await,
         };
         match wake {
             Wake::Command(command) => driver.command(files, command, out, &emit).await?,
             Wake::Incoming(message) => driver.incoming(files, message, out, &emit).await?,
             Wake::Send(permit) => driver.send(files, permit, &emit),
+            Wake::Deadline => driver.expire(files, &emit),
         }
     }
 }
@@ -706,6 +719,20 @@ impl Driver {
         }
     }
 
+    /// When the server's answer is due, if one is awaited.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Driver::Ultra(ultra) => ultra.deadline(),
+            Driver::Tight(_) | Driver::Unknown | Driver::Refused => None,
+        }
+    }
+
+    fn expire(&mut self, files: &mut Files, emit: &Emit<'_>) {
+        if let Driver::Ultra(ultra) = self {
+            ultra.expire(files, emit);
+        }
+    }
+
     /// Winds down what ended and starts the next transfer.
     async fn tidy(
         &mut self,
@@ -717,6 +744,7 @@ impl Driver {
             Driver::Ultra(ultra) => {
                 if ultra.ready
                     && files.running.is_none()
+                    && ultra.active.is_none()
                     && let Some(job) = files.queue.pop_front()
                 {
                     ultra.begin(files, job, out).await?;
@@ -920,10 +948,11 @@ enum UltraActive {
         local: PathBuf,
         dir: Vec<String>,
     },
+    /// The answer is due by `until`.
     Offered {
         file: File,
         progress: Progress,
-        cancelled: bool,
+        until: Instant,
     },
     Sending {
         file: File,
@@ -931,7 +960,14 @@ enum UltraActive {
     },
     Requested {
         local: PathBuf,
-        cancelled: bool,
+        until: Instant,
+    },
+    /// Cancelled before the server answered (`answer` is the kind of
+    /// message awaited). The next transfer waits for that answer, or
+    /// `until`, since nothing in it tells which request it is for.
+    Abandoned {
+        answer: u8,
+        until: Instant,
     },
     Receiving {
         local: PathBuf,
@@ -976,6 +1012,34 @@ impl Ultra {
 
     fn wants_to_send(&self) -> bool {
         matches!(self.active, Some(UltraActive::Sending { .. }))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self.active {
+            Some(
+                UltraActive::Offered { until, .. }
+                | UltraActive::Requested { until, .. }
+                | UltraActive::Abandoned { until, .. },
+            ) => Some(until),
+            _ => None,
+        }
+    }
+
+    /// The server did not answer in time: the transfer fails and the next
+    /// one starts.
+    fn expire(&mut self, files: &mut Files, emit: &Emit<'_>) {
+        if self.deadline().is_none_or(|until| Instant::now() < until) {
+            return;
+        }
+        let id = match self.active.take() {
+            Some(UltraActive::Offered { progress, .. }) => Some(progress.id),
+            Some(UltraActive::Requested { .. }) => files.running_id(),
+            _ => None,
+        };
+        if let Some(id) = id {
+            emit(FileEvent::Failed { id, error: FileError::NoAnswer });
+            files.release();
+        }
     }
 
     /// Asks for permission the way viewers since 1.0 do: an abort that
@@ -1032,7 +1096,8 @@ impl Ultra {
             Job::Download { remote, local, .. } => {
                 let path = ultra_text(&ultra_path(&remote, false), self.unicode);
                 out.send(ultra_message(U_FILE_TRANSFER_REQUEST, 0, 0, &path)).await.map_err(closed)?;
-                self.active = Some(UltraActive::Requested { local, cancelled: false });
+                let until = Instant::now() + ULTRA_ANSWER_WITHIN;
+                self.active = Some(UltraActive::Requested { local, until });
             }
         }
         Ok(())
@@ -1135,7 +1200,8 @@ impl Ultra {
                 out.send(message).await.map_err(closed)?;
                 emit(FileEvent::Started { id, name, total: size });
                 let progress = Progress::new(id, size);
-                self.active = Some(UltraActive::Offered { file, progress, cancelled: false });
+                let until = Instant::now() + ULTRA_ANSWER_WITHIN;
+                self.active = Some(UltraActive::Offered { file, progress, until });
             }
         }
         Ok(())
@@ -1148,24 +1214,24 @@ impl Ultra {
         out: &mpsc::Sender<Vec<u8>>,
         emit: &Emit<'_>,
     ) -> Result<(), Error> {
-        if !matches!(self.active, Some(UltraActive::Offered { .. })) {
-            return Ok(());
+        match self.active.take() {
+            Some(UltraActive::Offered { file, progress, .. }) => {
+                if answer != U_ERROR {
+                    self.active = Some(UltraActive::Sending { file, progress });
+                } else {
+                    emit(FileEvent::Failed { id: progress.id, error: FileError::Rejected });
+                    files.release();
+                }
+            }
+            Some(UltraActive::Abandoned { answer: U_FILE_ACCEPT_HEADER, .. }) | None => {
+                // Accepted after the cancel or the deadline: the abort makes
+                // the server delete what it opened.
+                if answer != U_ERROR {
+                    out.send(ultra_message(U_ABORT, 0, 0, &[])).await.map_err(closed)?;
+                }
+            }
+            other => self.active = other,
         }
-        let Some(UltraActive::Offered { file, progress, cancelled }) = self.active.take() else {
-            return Ok(());
-        };
-        if answer != U_ERROR && !cancelled {
-            self.active = Some(UltraActive::Sending { file, progress });
-            return Ok(());
-        }
-        if answer != U_ERROR {
-            // Accepted after the cancel: the abort makes the server delete
-            // what it opened.
-            out.send(ultra_message(U_ABORT, 0, 0, &[])).await.map_err(closed)?;
-        } else if !cancelled {
-            emit(FileEvent::Failed { id: progress.id, error: FileError::Rejected });
-        }
-        files.release();
         Ok(())
     }
 
@@ -1201,35 +1267,38 @@ impl Ultra {
         out: &mpsc::Sender<Vec<u8>>,
         emit: &Emit<'_>,
     ) -> Result<(), Error> {
-        if !matches!(self.active, Some(UltraActive::Requested { .. })) {
-            return Ok(());
-        }
-        let Some(UltraActive::Requested { local, cancelled }) = self.active.take() else { return Ok(()) };
-        let Some(id) = files.running_id() else { return Ok(()) };
-        if message.size == U_ERROR && message.size_high == U_ERROR {
-            if !cancelled {
-                emit(FileEvent::Failed { id, error: FileError::Rejected });
+        let refused = message.size == U_ERROR && message.size_high == U_ERROR;
+        // A header answered with -1 makes the server close the file.
+        let refuse = ultra_message(U_FILE_HEADER, 0, U_ERROR, &[]);
+        let local = match self.active.take() {
+            Some(UltraActive::Requested { local, .. }) => local,
+            Some(UltraActive::Abandoned { answer: U_FILE_HEADER, .. }) | None => {
+                // Sent after the cancel or the deadline.
+                if !refused {
+                    out.send(refuse).await.map_err(closed)?;
+                }
+                return Ok(());
             }
+            other => {
+                self.active = other;
+                return Ok(());
+            }
+        };
+        let Some(id) = files.running_id() else { return Ok(()) };
+        if refused {
+            emit(FileEvent::Failed { id, error: FileError::Rejected });
             files.release();
             return Ok(());
         }
-        // A header answered with -1 makes the server close the file.
-        let refuse = ultra_message(U_FILE_HEADER, 0, U_ERROR, &[]);
         let part = part_path(&local);
-        let created = if cancelled { None } else { Some(File::create(&part)) };
-        let file = match created {
-            None => {
-                out.send(refuse).await.map_err(closed)?;
-                files.release();
-                return Ok(());
-            }
-            Some(Err(error)) => {
+        let file = match File::create(&part) {
+            Ok(file) => file,
+            Err(error) => {
                 out.send(refuse).await.map_err(closed)?;
                 files.release();
                 emit(FileEvent::Failed { id, error: error.into() });
                 return Ok(());
             }
-            Some(Ok(file)) => file,
         };
         files.running = Some((id, Some(part)));
         let total = (u64::from(message.size_high) << 32) | u64::from(message.size);
@@ -1290,6 +1359,21 @@ impl Ultra {
                 files.release();
             }
             Some(UltraActive::Draining) => files.release(),
+            // An abort for an offer, a request or an upload: the server
+            // refused or gave up on the file.
+            Some(UltraActive::Offered { progress, .. } | UltraActive::Sending { progress, .. })
+                if !completed =>
+            {
+                emit(FileEvent::Failed { id: progress.id, error: FileError::Rejected });
+                files.release();
+            }
+            Some(UltraActive::Requested { .. }) if !completed => {
+                if let Some(id) = files.running_id() {
+                    emit(FileEvent::Failed { id, error: FileError::Rejected });
+                }
+                files.release();
+            }
+            Some(UltraActive::Abandoned { .. }) if !completed => {}
             other => self.active = other,
         }
     }
@@ -1302,8 +1386,13 @@ impl Ultra {
                 self.active = None;
                 files.release();
             }
-            Some(UltraActive::Offered { cancelled, .. } | UltraActive::Requested { cancelled, .. }) => {
-                *cancelled = true;
+            Some(UltraActive::Offered { until, .. }) => {
+                self.active = Some(UltraActive::Abandoned { answer: U_FILE_ACCEPT_HEADER, until: *until });
+                files.release();
+            }
+            Some(UltraActive::Requested { until, .. }) => {
+                self.active = Some(UltraActive::Abandoned { answer: U_FILE_HEADER, until: *until });
+                files.release();
             }
             Some(UltraActive::Sending { .. }) => {
                 // The server deletes what it received.
@@ -1316,7 +1405,7 @@ impl Ultra {
                 self.active = Some(UltraActive::Draining);
                 files.drop_part();
             }
-            Some(UltraActive::Draining) | None => return Ok(false),
+            Some(UltraActive::Draining | UltraActive::Abandoned { .. }) | None => return Ok(false),
         }
         Ok(true)
     }
