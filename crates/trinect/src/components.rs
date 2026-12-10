@@ -1364,20 +1364,22 @@ pub fn section_title(ui: &mut Ui, text: &str) {
 
 /// A check box as the mockup's `accent-color`: a 16 px box filled with
 /// `accent_fill` and a dark mark when checked, the label in `text` 8 px
-/// after it. Disabled, the box is dashed and the label weak.
+/// after it. Disabled, the box is dashed and the label weak. The label
+/// wraps within the width left: an unwrapped one widens the parent `Ui`,
+/// and every row after it, past the panel edge.
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: impl Into<String>) -> Response {
     let label = label.into();
     let theme = theme::current(ui.ctx());
     let enabled = ui.is_enabled();
+    let box_size = style::CHECK_SIZE;
     let galley = (!label.is_empty()).then(|| {
         WidgetText::from(label.as_str()).into_galley(
             ui,
-            Some(TextWrapMode::Extend),
-            f32::INFINITY,
+            Some(TextWrapMode::Wrap),
+            (ui.available_width() - box_size - style::SPACE_2).max(0.0),
             FontId::proportional(style::TEXT_BODY),
         )
     });
-    let box_size = style::CHECK_SIZE;
     let text_width = galley.as_ref().map_or(0.0, |galley| style::SPACE_2 + galley.size().x);
     let height = galley.as_ref().map_or(box_size, |galley| galley.size().y.max(box_size));
     let (rect, mut response) = ui.allocate_exact_size(vec2(box_size + text_width, height), Sense::click());
@@ -1500,5 +1502,27 @@ mod tests {
         );
         assert!(notice_width(1400.0, 160.0, Some(56.0), Some(20.0)) > with_action);
         assert_eq!(notice_width(200.0, 160.0, Some(56.0), None), 200.0);
+    }
+
+    #[test]
+    fn long_checkbox_label_stays_in_the_form() {
+        let width = 420.0;
+        let label = "show the name, uptime and disk in the header when opening over SSH ".repeat(3);
+        let ctx = egui::Context::default();
+        let mut right = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let max_rect = Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0));
+                let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
+                form_grid(&mut pane, "form", |ui| {
+                    form_label(ui, "label");
+                    checkbox(ui, &mut false, label.as_str());
+                    ui.end_row();
+                });
+                right = pane.min_rect().right();
+            });
+            output.textures_delta.clear();
+        }
+        assert!(right <= width, "form ends at {right}, past {width}");
     }
 }

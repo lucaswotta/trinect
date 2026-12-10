@@ -2704,4 +2704,35 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Only in Portuguese: the tests share the process-wide language.
+    #[test]
+    fn every_pane_fits_the_window_width() {
+        use crate::style;
+        let width = style::DIALOG_WIDE.x - style::SETTINGS_NAV_WIDTH - 2.0 * style::SPACE_6;
+        for pane in super::Pane::ALL {
+            let mut prefs = Preferences::default();
+            let mut catalog = Catalog::default();
+            let mut view = SettingsView { pane, ..SettingsView::new(&prefs) };
+            let ctx = egui::Context::default();
+            style::apply(&ctx);
+            crate::fonts::install(&ctx, None).unwrap();
+            let mut right = 0.0;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let max_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(max_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, style::SPACE_4);
+                    view.pane_ui(&mut child, &mut prefs, Some(&[]), &mut catalog);
+                    right = child.min_rect().right();
+                });
+                output.textures_delta.clear();
+            }
+            assert!(right <= width, "{pane:?} ends at {right}, past {width}");
+        }
+    }
 }
