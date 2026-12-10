@@ -227,6 +227,33 @@ jobs:
           runtime = [n for n in names if n.lower().startswith(("vcruntime", "msvcp", "api-ms-win-crt"))]
           assert not runtime, f"links the C runtime as a DLL: {runtime}"
           EOF
+      - name: Start without a GPU
+        shell: pwsh
+        run: |
+          # The runner has no GPU, so the window comes up on the software
+          # rasterizer. WGPU_BACKEND=metal leaves the first try with no
+          # adapter on Windows, which checks the fall back to WARP.
+          $logs = "$env:LOCALAPPDATA\trinect\logs"
+          foreach ($backend in @('', 'metal')) {
+            $env:WGPU_BACKEND = $backend
+            if (Test-Path $logs) { Remove-Item -Recurse -Force $logs }
+            $log = "$logs\trinect.log"
+            $app = Start-Process target\release\trinect.exe -PassThru
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not ((Test-Path $log) -and (Select-String -Quiet -Path $log -Pattern 'renderer: '))) {
+              if ($app.HasExited -or (Get-Date) -gt $deadline) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "WGPU_BACKEND='$backend': no window (exited: $($app.HasExited))"
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            Get-Content $log
+            if ($backend -and -not (Select-String -Quiet -Path $log -Pattern 'renderer Wgpu failed')) {
+              throw "WGPU_BACKEND='$backend': the first renderer did not fail"
+            }
+            Stop-Process -Id $app.Id
+            $app.WaitForExit()
+          }
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}

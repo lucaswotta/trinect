@@ -12,7 +12,8 @@ rust-version.workspace = true
 trinect-rfb.workspace = true
 trinect-ssh.workspace = true
 tokio = { workspace = true, features = ["fs"] }
-eframe = "0.37"
+# glow is the renderer tried last, when wgpu cannot start on the GPU.
+eframe = { version = "0.37", features = ["glow"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"

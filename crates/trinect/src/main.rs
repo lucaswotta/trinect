@@ -35,6 +35,7 @@ mod opener;
 mod port_check;
 mod ports;
 mod prefs;
+mod renderer;
 mod screens;
 mod service_help;
 mod session_layout;
@@ -57,8 +58,11 @@ mod vault;
 mod vnc_view;
 mod wall;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -99,7 +103,7 @@ const CATALOG_FILE: &str = "catalog.toml";
 const PREFERENCES_FILE: &str = "preferences.toml";
 const EXPORT_FILE: &str = "trinect-catalogo.toml";
 
-fn main() -> eframe::Result {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(windows, not(debug_assertions)))]
     if !args.is_empty() {
@@ -113,19 +117,9 @@ fn main() -> eframe::Result {
     }
     if args.len() == 1 && args[0] == "--version" {
         println!("trinect {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return ExitCode::SUCCESS;
     }
     let runtime = Runtime::new().expect("failed to start the Tokio runtime");
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("trinect")
-            // The app id names the .desktop file, so the dock shows its icon.
-            .with_app_id("io.github.lucaswotta.Trinect")
-            .with_icon(app_icon())
-            .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0]),
-        ..Default::default()
-    };
     // Before anything reads the folders: preferences, known_hosts, logs.
     let migration = migrate::run();
     // The log starts before the folders are checked, so the preference is
@@ -156,27 +150,94 @@ fn main() -> eframe::Result {
             }
         }
     };
-    eframe::run_native(
-        "Trinect",
-        options,
-        Box::new(|cc| {
-            let mut app = Trinect::new(runtime, config_dir);
-            app.report_migration(&migration);
-            style::apply(&cc.egui_ctx);
-            app.sync_theme(&cc.egui_ctx);
-            // The terminal family must exist before the first frame; the
-            // chosen font replaces it once the installed fonts are read.
-            let _ = fonts::install(&cc.egui_ctx, None);
-            app.read_fonts(&cc.egui_ctx);
-            if let Some((form, connect_now)) = quick {
-                app.quick = Some(form);
-                if connect_now {
-                    app.start_quick_connect(&cc.egui_ctx);
-                }
-            }
-            Ok(Box::new(app))
-        }),
-    )
+    // Taken by the first renderer that gets as far as creating the app; a
+    // renderer that fails before that leaves it for the next one.
+    let startup = Cell::new(Some((runtime, config_dir, quick)));
+    let mut last_error = String::new();
+    for &attempt in renderer::ORDER {
+        let mut options = native_options();
+        attempt.apply(&mut options);
+        let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            eframe::run_native(
+                "Trinect",
+                options,
+                Box::new(|cc| {
+                    let (runtime, config_dir, quick) = startup.take().expect("the app is created once");
+                    log::info!("renderer: {}", renderer::describe(cc));
+                    let mut app = Trinect::new(runtime, config_dir);
+                    app.report_migration(&migration);
+                    style::apply(&cc.egui_ctx);
+                    app.sync_theme(&cc.egui_ctx);
+                    // The terminal family must exist before the first frame; the
+                    // chosen font replaces it once the installed fonts are read.
+                    let _ = fonts::install(&cc.egui_ctx, None);
+                    app.read_fonts(&cc.egui_ctx);
+                    if let Some((form, connect_now)) = quick {
+                        app.quick = Some(form);
+                        if connect_now {
+                            app.start_quick_connect(&cc.egui_ctx);
+                        }
+                    }
+                    Ok(Box::new(app))
+                }),
+            )
+        }));
+        last_error = match run {
+            Ok(Ok(())) => return ExitCode::SUCCESS,
+            Ok(Err(error)) => error.to_string(),
+            // The panic hook has written the message and the backtrace.
+            Err(payload) => panic_message(payload.as_ref()),
+        };
+        log::error!("renderer {attempt:?} failed: {last_error}");
+        // The app was running: the failure is not one of drawing the first
+        // frame, and another renderer would start it a second time.
+        let state = startup.take();
+        let created = state.is_none();
+        startup.set(state);
+        if created {
+            break;
+        }
+    }
+    start_failed(&last_error);
+    ExitCode::FAILURE
+}
+
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("trinect")
+            // The app id names the .desktop file, so the dock shows its icon.
+            .with_app_id("io.github.lucaswotta.Trinect")
+            .with_icon(app_icon())
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0]),
+        ..Default::default()
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".to_owned())
+}
+
+/// A release build on Windows has no console, so without a message box a
+/// start that fails looks like a click that did nothing.
+fn start_failed(error: &str) {
+    let folder = logging::dir().map_or_else(String::new, |dir| dir.display().to_string());
+    let message = t!("app-start-failed", error = error, folder = folder);
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(&message);
+        let caption = wide(&t!("app-start-failed-title"));
+        // SAFETY: both strings end in a NUL and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
 }
 
 /// `$XDG_CONFIG_HOME/trinect` on Linux, `%APPDATA%\trinect` on Windows,
