@@ -317,7 +317,7 @@ fn fetch(team: &str, source: &str) -> Result<(Catalog, Option<crate::team_seal::
     }
     let mut remote = Catalog::from_toml(text).map_err(|error| format!("{}: {error}", source.trim()))?;
     let locked =
-        crate::team_seal::Locked::read(team, text).map_err(|error| format!("{}: {error}", source.trim()))?;
+        crate::team_seal::Locked::read(Some(team), text).map_err(|error| format!("{}: {error}", source.trim()))?;
     remote.teams.clear();
     remote.view_only_folders.clear();
     remote.publish.clear();

@@ -391,7 +391,11 @@ enum Message {
 
 /// The team password asked for a team file with sealed group passwords.
 struct TeamPasswordAsk {
+    /// Empty for a file imported as a copy, which names `import`.
     team: String,
+    /// The file imported: its passwords go to the vault, the team
+    /// password is not kept.
+    import: Option<String>,
     locked: team_seal::Locked,
     /// The password kept in the vault no longer opens the file.
     changed: bool,
@@ -2281,6 +2285,7 @@ impl Trinect {
         }
         self.team_password.push_back(TeamPasswordAsk {
             team,
+            import: None,
             locked,
             changed,
             typed: String::new(),
@@ -2371,16 +2376,27 @@ impl Trinect {
     /// passwords; kept in the vault and asked again only when it changes.
     fn team_password_ui(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.team_password.front_mut() else { return };
-        let Some(source) = self.catalog.teams.iter().find(|source| source.id == ask.team) else {
-            self.team_password.pop_front();
-            return;
+        let title = match &ask.import {
+            Some(path) => t!("import-password-title", path = path.as_str()),
+            None => match self.catalog.teams.iter().find(|source| source.id == ask.team) {
+                Some(source) => t!("team-password-title", team = source.name.as_str()),
+                None => {
+                    self.team_password.pop_front();
+                    return;
+                }
+            },
         };
-        let title = t!("team-password-title", team = source.name.as_str());
         let (mut submit, mut later) = (false, false);
         let modal = components::dialog(ctx, egui::Id::unique("team-password"), style::DIALOG_S, |ui| {
             later = components::dialog_header(ui, Icon::Key, &title, None, true);
             components::dialog_body(ui, |ui| {
-                let text = if ask.changed { t!("team-password-changed") } else { t!("team-password-text") };
+                let text = if ask.import.is_some() {
+                    t!("import-password-text")
+                } else if ask.changed {
+                    t!("team-password-changed")
+                } else {
+                    t!("team-password-text")
+                };
                 ui.add(egui::Label::new(text).wrap());
                 ui.add_space(style::SPACE_2);
                 let edit = egui::TextEdit::singleline(&mut ask.typed)
@@ -2418,10 +2434,14 @@ impl Trinect {
         ask.opening = true;
         ask.error = None;
         let (team, locked, typed) = (ask.team.clone(), ask.locked.clone(), ask.typed.clone());
+        let import = ask.import.is_some();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.runtime.spawn_blocking(move || {
-            let unlock =
-                team_seal::unlock(&team, Some(&locked), Some(&typed)).unwrap_or(team_seal::Unlock::Stored);
+            let unlock = if import {
+                team_seal::store_copy(&locked, &typed)
+            } else {
+                team_seal::unlock(&team, Some(&locked), Some(&typed)).unwrap_or(team_seal::Unlock::Stored)
+            };
             let _ = tx.send(Message::TeamUnlocked(team, unlock));
             ctx.request_repaint();
         });
@@ -2433,6 +2453,10 @@ impl Trinect {
         ask.opening = false;
         ask.focus = true;
         match unlock {
+            team_seal::Unlock::Stored if ask.import.is_some() => {
+                self.team_password.remove(index);
+                self.notices.push(NoticeKind::Ok, t!("import-password-stored"), None, Instant::now());
+            }
             team_seal::Unlock::Stored => {
                 self.team_password.remove(index);
                 // The file comes in now that the password checked it.
@@ -2995,9 +3019,25 @@ impl Trinect {
     fn import_catalog_file(&mut self, ctx: &egui::Context, path: &str) -> Result<String, String> {
         let path = path.trim();
         let text = std::fs::read_to_string(catalog::expand_home(path)).map_err(|error| error.to_string())?;
-        let imported = Catalog::from_toml(&text)?;
+        let text = text.trim_start_matches('\u{feff}');
+        let imported = Catalog::from_toml(text)?;
+        // Only sealed passwords ask: a signature alone has nothing to keep.
+        let locked = team_seal::Locked::read(None, text)?.filter(|locked| !locked.sealed.is_empty());
         self.remember(ctx, Vec::new());
         let imported = self.catalog.import(imported);
+        // Sealed group passwords, as a team file carries them.
+        if let Some(locked) = locked {
+            self.team_password.push_back(TeamPasswordAsk {
+                team: String::new(),
+                import: Some(path.to_string()),
+                locked,
+                changed: false,
+                typed: String::new(),
+                error: None,
+                opening: false,
+                focus: true,
+            });
+        }
         self.save_catalog();
         self.catalog_view.imported();
         let mut text = t!("app-imported", count = imported.count, path = path);
@@ -7759,6 +7799,42 @@ mod tests {
             part.save(&file).unwrap();
         }
         (dir, team_dir)
+    }
+
+    #[test]
+    fn an_imported_file_with_sealed_passwords_asks_the_team_password() {
+        let dir = std::env::temp_dir().join(format!("trinect-import-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = Trinect::new(Runtime::new().unwrap(), Some(dir.clone()));
+        let mut machine = Connection::new();
+        machine.host = "192.0.2.40".into();
+        machine.folder = "Loja".into();
+        let credential =
+            catalog::GroupCredential { id: "g1".into(), user: "root".into(), ..Default::default() };
+        let file = Catalog {
+            connections: vec![machine],
+            folder_credentials: BTreeMap::from([("Loja".to_string(), credential)]),
+            ..Catalog::default()
+        };
+        let mut table: toml::Table = toml::from_str(&file.to_toml()).unwrap();
+        let secrets =
+            BTreeMap::from([("Loja".to_string(), vec![(vault::Secret::SshPassword, "x".to_string())])]);
+        let (seal, key) = team_seal::TeamKey::create("da equipe 1").unwrap();
+        team_seal::seal_passwords(&mut table, &key, &secrets).unwrap();
+        let text = team_seal::sign(&toml::to_string(&table).unwrap(), &seal, &key).unwrap();
+        assert!(!text.contains("\"x\""), "the password goes sealed");
+        let path = dir.join("equipe.toml");
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        app.import_catalog_file(&egui::Context::default(), &path).unwrap();
+        assert_eq!(app.catalog.connections.len(), 1);
+        assert_eq!(app.catalog.folder_credentials["Loja"].user, "root");
+        let ask = app.team_password.front().unwrap();
+        assert_eq!(ask.import.as_deref(), Some(path.as_str()));
+        let opened = ask.locked.open("da equipe 1").unwrap().unwrap();
+        assert_eq!(opened.set[0].0, "group-g1", "an imported copy keeps its own id");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

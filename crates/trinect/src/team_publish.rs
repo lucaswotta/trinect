@@ -380,12 +380,13 @@ mod tests {
         assert!(!text.contains("s3cret"), "{text}");
         let read = Catalog::from_toml(&text).unwrap();
         assert_eq!(read.get("pdv1").unwrap().ssh.user, "root");
-        let locked = crate::team_seal::Locked::read("n2", &text).unwrap().unwrap();
+        let locked = crate::team_seal::Locked::read(Some("n2"), &text).unwrap().unwrap();
         let opened = locked.open("senha da equipe").unwrap().unwrap();
         assert_eq!(opened.set, [("group-n2-g".to_string(), Secret::SshPassword, "s3cret-root".to_string())]);
         assert_eq!(team_text(&part, &BTreeMap::new(), None).unwrap(), part.to_toml(), "nothing to seal");
         let signed = team_text(&part, &BTreeMap::new(), Some("senha da equipe")).unwrap();
-        let locked = crate::team_seal::Locked::read("n2", &signed).unwrap().expect("signed all the same");
+        let locked =
+            crate::team_seal::Locked::read(Some("n2"), &signed).unwrap().expect("signed all the same");
         assert!(locked.open("senha da equipe").unwrap().unwrap().set.is_empty());
     }
 
