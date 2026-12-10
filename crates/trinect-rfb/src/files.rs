@@ -75,6 +75,10 @@ pub enum FileError {
     /// UltraVNC said nothing about an offer or a request in time.
     #[error("the server did not answer")]
     NoAnswer,
+    /// The listing passed the entries or the name length a folder can
+    /// have.
+    #[error("the folder listing is too large")]
+    TooLarge,
 }
 
 #[derive(Debug)]
@@ -267,6 +271,12 @@ const MAX_ULTRA_BLOCK: usize = 1 << 20;
 /// answers nothing when it refuses one for a name too long, transfers
 /// turned off or a user not allowed.
 const ULTRA_ANSWER_WITHIN: Duration = Duration::from_secs(30);
+/// Entries kept from one listing, and the bytes of an entry's name;
+/// NTFS names stop at 255 characters.
+const MAX_LISTING_ENTRIES: usize = 100_000;
+const MAX_ENTRY_NAME: usize = 32 * 1024;
+/// Where the name starts in a `WIN32_FIND_DATA` entry.
+const FIND_DATA_NAME_AT: usize = 44;
 
 #[derive(Debug)]
 pub(crate) struct UltraMessage {
@@ -348,7 +358,7 @@ fn parse_find_data(data: &[u8], unicode: bool) -> Option<RemoteEntry> {
     let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let attributes = u32_at(0)?;
     let size = (u64::from(u32_at(28)?) << 32) | u64::from(u32_at(32)?);
-    let raw = data.get(44..)?;
+    let raw = data.get(FIND_DATA_NAME_AT..)?;
     let name = if unicode {
         let units: Vec<u16> = raw
             .as_chunks::<2>()
@@ -989,6 +999,9 @@ struct UltraListing {
     path: Vec<String>,
     header_seen: bool,
     entries: Vec<RemoteEntry>,
+    /// Past `MAX_LISTING_ENTRIES` or `MAX_ENTRY_NAME`: the rest is read
+    /// and dropped, to stay in step with the server, and the listing fails.
+    too_large: bool,
 }
 
 enum UltraActive {
@@ -1132,7 +1145,8 @@ impl Ultra {
             ultra_message(U_DIR_CONTENT_REQUEST, U_R_DIR_CONTENT | flag, 0, &ultra_text(&raw, self.unicode))
         };
         out.send(message).await.map_err(closed)?;
-        self.listing = Some(UltraListing { purpose, path, header_seen: false, entries: Vec::new() });
+        self.listing =
+            Some(UltraListing { purpose, path, header_seen: false, entries: Vec::new(), too_large: false });
         Ok(())
     }
 
@@ -1189,7 +1203,15 @@ impl Ultra {
             U_A_DIR_INACCESSIBLE => Err(FileError::Inaccessible),
             U_A_DIRECTORY | U_A_FILE if !message.payload.is_empty() => {
                 if listing.header_seen {
-                    listing.entries.extend(parse_find_data(&message.payload, unicode));
+                    let fits = !listing.too_large
+                        && listing.entries.len() < MAX_LISTING_ENTRIES
+                        && message.payload.len() <= FIND_DATA_NAME_AT + MAX_ENTRY_NAME;
+                    if fits {
+                        listing.entries.extend(parse_find_data(&message.payload, unicode));
+                    } else {
+                        listing.too_large = true;
+                        listing.entries = Vec::new();
+                    }
                 } else {
                     listing.header_seen = true;
                     let text = match unicode {
@@ -1200,6 +1222,7 @@ impl Ultra {
                 }
                 return Ok(());
             }
+            _ if listing.too_large => Err(FileError::TooLarge),
             _ => Ok(std::mem::take(&mut listing.entries)),
         };
         let Some(listing) = self.listing.take() else { return Ok(()) };

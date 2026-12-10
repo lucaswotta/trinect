@@ -641,6 +641,43 @@ async fn ultravnc_download_keeps_a_file_made_meanwhile() {
     started.task.abort();
 }
 
+/// A name longer than any folder holds fails the listing; the rest of it
+/// is read, so the next listing is the server's next answer.
+#[tokio::test]
+async fn ultravnc_listing_with_a_huge_name_fails() {
+    let mut started = start(
+        |mut fake| {
+            tokio::spawn(async move {
+                ultra_ready(&mut fake).await;
+                let (kind, _, _, payload, _) = fake.ultra().await;
+                assert_eq!((kind, payload.as_slice()), (1, &b"C:\\grande\\"[..]));
+                fake.send(&ultra(2, 0x8001, 0, b"C:\\grande\\")).await;
+                fake.send(&ultra(2, 0x8002, 0, &find_data(&"a".repeat(40_000), false, 1))).await;
+                fake.send(&ultra(2, 0x8002, 0, &find_data("depois.txt", false, 1))).await;
+                fake.send(&ultra(2, 0, 0, &[])).await;
+                let (kind, _, _, payload, _) = fake.ultra().await;
+                assert_eq!((kind, payload.as_slice()), (1, &b"C:\\pequena\\"[..]));
+                ultra_listing(&mut fake, "C:\\pequena\\", &[("nota.txt", false, 3)]).await;
+                loop {
+                    fake.next().await;
+                }
+            })
+        },
+        Config::default(),
+    )
+    .await;
+    assert!(matches!(started.next().await, FileEvent::Available { .. }));
+    started.session.list_files(path(&["C:", "grande"]));
+    assert!(matches!(started.next().await, FileEvent::Ready { .. }));
+    let failed = started.next().await;
+    assert!(matches!(failed, FileEvent::ListingFailed { error: FileError::TooLarge, .. }), "{failed:?}");
+    started.session.list_files(path(&["C:", "pequena"]));
+    let FileEvent::Listing { path: listed, entries } = started.next().await else { panic!("no listing") };
+    assert_eq!(listed, path(&["C:", "pequena"]));
+    assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["nota.txt"]);
+    started.task.abort();
+}
+
 /// An abort in answer to an offer fails the upload and lets the next
 /// transfer run.
 #[tokio::test]

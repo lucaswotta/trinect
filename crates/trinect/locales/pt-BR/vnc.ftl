@@ -160,3 +160,4 @@ vnc-files-rejected = o servidor recusou o arquivo
 vnc-files-inaccessible = o servidor não deixa ler esta pasta
 vnc-files-lost = a conexão VNC caiu
 vnc-files-no-answer = o servidor não respondeu
+vnc-files-too-large = a pasta tem itens demais para listar
