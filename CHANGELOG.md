@@ -22,7 +22,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 ### Alterado
 
 - Equipe: uma fonte só, o TOML do Trinect, lido de `http(s)://` ou de um caminho local ou de rede, e sincronizado ao abrir o app e por "Atualizar agora". Toda equipe é somente leitura no app. Credencial do grupo, pasta do SFTP do grupo e comandos salvos passam a vir no arquivo. (#158, #160)
-- Equipe: as fontes `git`, planilha CSV, comando e lista CSV/JSON por endereço saem; equipes configuradas assim são removidas ao abrir o app, com aviso. Equipes de pasta TOML continuam, como somente leitura.
+- Equipe: as fontes `git`, planilha CSV, comando e lista CSV/JSON por endereço saem; equipes configuradas assim são removidas ao abrir o app. Equipes de pasta TOML continuam, como somente leitura.
 - Exportar um tema abre "Salvar como" com o nome do tema, em vez de gravar direto na pasta pessoal.
 
 ### Corrigido

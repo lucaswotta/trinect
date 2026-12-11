@@ -737,9 +737,9 @@ impl Trinect {
                     catalog::Store::<Catalog>::open(dir.join(CATALOG_FILE));
                 problems.extend(error.map(|error| t!("app-file-unreadable", error = error)));
                 // Trinect 1.0 also read teams from git, sheets, lists at an
-                // address and commands; only the team TOML is read now.
+                // address and commands; only the team TOML is read now. Few
+                // people used those, so they go without a notice.
                 for source in catalog.teams.iter().filter(|source| source.is_legacy()) {
-                    problems.push(t!("team-legacy-removed", team = source.name.as_str()));
                     if let Err(error) = std::fs::remove_dir_all(team::dir(dir, &source.id))
                         && error.kind() != std::io::ErrorKind::NotFound
                     {

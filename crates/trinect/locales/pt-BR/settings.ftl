@@ -284,7 +284,6 @@ team-remove-text = { $count ->
     [one] O catálogo e a conexão dele saem da lateral.
    *[other] O catálogo e as { $count } conexões dele saem da lateral.
 } Nada muda na origem; dá para adicionar de novo.
-team-legacy-removed = A equipe { $team } usava uma fonte que o Trinect não lê mais (git, planilha, comando ou lista CSV/JSON) e saiu da lateral. Peça a quem cuida do catálogo o endereço do arquivo da equipe e adicione de novo.
 team-password-title = Senha da equipe { $team }
 team-password-text = O arquivo da equipe traz a senha do grupo selada e vem assinado. Digite a senha da equipe, que quem cuida do catálogo passa por fora: ela abre as senhas e confere que ninguém trocou o arquivo no caminho, e as conexões da equipe entram depois dela. Ela fica no cofre e só é pedida de novo se mudar.
 team-password-changed = A senha da equipe guardada no cofre não abre mais o arquivo: quem cuida do catálogo trocou a senha. Digite a nova.

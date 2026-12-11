@@ -284,7 +284,6 @@ team-remove-text = { $count ->
     [one] The catalog and its connection leave the sidebar.
    *[other] The catalog and its { $count } connections leave the sidebar.
 } Nothing changes at the source; you can add it again.
-team-legacy-removed = Team { $team } used a source Trinect no longer reads (git, sheet, command or CSV/JSON list) and left the sidebar. Ask whoever keeps the catalog for the address of the team file and add it again.
 team-password-title = Team password of { $team }
 team-password-text = The team file brings the group password sealed and comes signed. Type the team password, which whoever keeps the catalog passes on apart: it opens the passwords and checks that nobody changed the file on the way, and the team connections come in after it. It stays in the vault and is asked again only if it changes.
 team-password-changed = The team password kept in the vault no longer opens the file: whoever keeps the catalog changed it. Type the new one.
