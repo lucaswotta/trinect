@@ -54,6 +54,10 @@ quality-medium = Medium
 quality-high = High
 
 settings-known-hosts = known_hosts file
+settings-new-host-key = New host key
+settings-new-host-key-hint = With "Accept and record", the key of a machine never reached before goes into known_hosts without asking, and its fingerprint into the log. A key that differs from the recorded one always blocks the connection. A catalog group may set its own value.
+host-keys-ask = Ask
+host-keys-accept-new = Accept and record
 settings-keys-dir = Keys folder
 settings-keys-dir-hint = Keys with a relative path in the connections are looked up in the keys folder.
 
@@ -112,7 +116,6 @@ settings-theme-contrast-ok = Every pair is above its minimum.
 settings-theme-contrast-fail = { $pair }: { $ratio } (minimum { $minimum })
 settings-theme-export = Export TOML
 settings-theme-exported = Theme saved to { $path }.
-settings-theme-no-home = No home folder to save the theme in.
 settings-theme-import = Import theme
 settings-theme-import-hint = ~/theme.{ -app-name }-theme.toml
 settings-theme-import-button = Import
@@ -254,60 +257,26 @@ settings-vault-mismatch = The two passwords are not the same.
 settings-vault-created = Local vault created and unlocked.
 settings-vault-opened = Local vault unlocked.
 settings-vault-closed = Local vault locked.
-team-file-missing = file not found
-team-file-busy = the team file changed during the sync several times in a row; sync again
-team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor synced until the file loads.
-team-local-not-synced = { $team } was not synced: { $path } did not load, and syncing an empty copy would delete the team connections. Fix the file, or remove it to rebuild it from the last sync, and reopen Trinect.
-team-git-missing = git is not installed: a team catalog from a repository uses the system git.
-team-drop-group = Groups of your catalog do not go into the team catalog { $team }. Move the connections, one by one or picked.
+team-file-missing = file not found (is the network folder mounted?)
+team-file-empty = the file is empty (whoever publishes it may be writing it; try again)
+team-local-unreadable = team { $team }: { $error }. Its connections are not saved nor updated until the file loads.
+team-local-not-synced = { $team } was not updated: { $path } did not load, and updating an empty copy would lose what you changed in it. Fix the file, or remove it to rebuild it from the last update, and reopen Trinect.
 team-drop-group-ro = Groups of your catalog do not go into the team catalog { $team }. Move the connections, one by one or picked, to a group of yours.
 team-drop-ro = { $group } is read-only: it comes from the team catalog { $team }. Drop it in a group of yours, or ask who keeps that catalog to add the connection.
-settings-team-note = A TOML file in a shared folder or a git repository. It shows in its own section of the sidebar. Passwords never go nor come: each person keeps their own in the system vault. It syncs only when you ask.
+settings-team-note = The catalog someone of the team publishes from Trinect, read from an http(s) address or a path (local or on the network). It shows in the sidebar in a section of its own, read-only, and updates when the app opens or when you ask.
 team-none = No team catalog.
-team-kind-git = Git repository
-team-kind-folder = Shared folder
-team-kind-git-long = Git repository
-team-kind-csv = CSV spreadsheet
-team-kind-csv-long = Inventory CSV spreadsheet (read-only)
-team-kind-url = Web address
-team-kind-url-long = CSV or JSON list at an HTTPS address (read-only)
-team-kind-command = Command
-team-kind-command-long = CSV or JSON list printed by a command or script (read-only)
-team-json-no-list = the JSON holds no list of machines (a list, or "connections", "hosts" or "machines")
-team-command-timeout = the command ran past { $seconds } s and was stopped
-team-command-failed = the command ended with code { $code }: { $error }
-team-command-not-utf8 = the command's output is not UTF-8 text
-team-preview-title = Update { $team }?
-team-preview-added = { $count ->
-    [one] 1 new connection
-   *[other] { $count } new connections
-}
-team-preview-changed = { $count ->
-    [one] 1 changed connection
-   *[other] { $count } changed connections
-}
-team-preview-removed = { $count ->
-    [one] 1 connection leaves the catalog
-   *[other] { $count } connections leave the catalog
-}
-team-preview-apply = Apply
-team-preview-skipped = Team update not applied; the catalog stayed as it was.
-team-csv-no-host = no column of the sheet looks like the address (host, IP)
-team-kind-folder-long = TOML file in a shared folder
-team-mode-ro = Read-only
-team-mode-rw = Can edit
-team-syncing = Syncing…
-team-syncing-short = syncing…
-team-synced-at = Synced at { $at }
-team-never-synced = Not synced yet
+team-syncing = Updating…
+team-syncing-short = updating…
+team-synced-at = Updated at { $at }
+team-never-synced = Not updated yet
 team-state = { $state } · { $count ->
     [0] 0 connections
     [one] 1 connection
    *[other] { $count } connections
 }
-team-sync = Sync
-team-sync-now = Sync { $team } now
-team-last-sync = Last sync
+team-sync = Update now
+team-sync-now = Update { $team } now
+team-last-sync = Last update
 team-head = Team: { $team }
 team-remove-hint = Remove { $team } (its connections leave this app; nothing changes at the source)
 team-remove-text = { $count ->
@@ -315,58 +284,99 @@ team-remove-text = { $count ->
     [one] The catalog and its connection leave the sidebar.
    *[other] The catalog and its { $count } connections leave the sidebar.
 } Nothing changes at the source; you can add it again.
+team-password-title = Team password of { $team }
+team-password-text = The team file brings the group password sealed and comes signed. Type the team password, which whoever keeps the catalog passes on apart: it opens the passwords and checks that nobody changed the file on the way, and the team connections come in after it. It stays in the vault and is asked again only if it changes.
+team-password-changed = The team password kept in the vault no longer opens the file: whoever keeps the catalog changed it. Type the new one.
+team-password-hint = Team password
+team-password-later = Not now
+team-password-open = Open
+team-password-opening = Opening…
+team-password-wrong = Wrong team password. Nothing was saved.
+team-password-stored = Team password kept in the vault: the machines of { $team } use the group credential.
+import-password-title = Team password of { $path }
+import-password-text = The imported file brings sealed group passwords. Type the team password to keep them in the vault; the team password itself is not kept. Without it, the connections come in and the password is asked when connecting.
+import-password-stored = Group passwords kept in the vault.
+team-seal-damaged = the password sealed in the team file is damaged or was changed
+team-seal-tampered = the team file was changed after it was published, by hand or on the way; nothing of it came in. Whoever keeps the catalog publishes it again from Trinect.
+team-seal-missing = the team file came without a signature, but this team has a team password; nothing of it came in. Whoever keeps the catalog publishes it again with the team password.
+team-seal-short = The team password needs { $min } characters or more.
+team-seal-failed = could not seal the group password
+publish-menu = Publish for the team…
+publish-title = Publish { $group } for the team
+publish-note = The group becomes the team catalog: its subgroups show right under the team, and its credential holds for every machine. Whoever adds the address of the file in Settings > Catalog > Team catalogs only reads it; the app of the others never writes to it.
+publish-where = Where to write
+publish-to-path = A file on this computer or in a network folder
+publish-to-machine = A file on a machine of the catalog, over SFTP (e.g. the web server that serves the file)
+publish-pick-machine = Pick the machine
+publish-remote-hint = /var/www/html/trinect/team.toml
+publish-commands = Saved commands that go with it
+publish-password = Team password
+publish-password-hint = Pass it on to the others apart (in person or by message)
+publish-password-kept = Kept in the vault; type to change it
+publish-password-note = Seals the passwords of the group credentials in the file and signs the file: the app of the others refuses a file changed on the way. Without passwords in the group, it is optional.
+publish-password-confirm = Type the team password again
+publish-password-mismatch = The two team passwords are not the same.
+publish-path-hint = \\server\team\team.toml
+publish-go = Publish
+publish-running = Publishing…
+publish-needs-target = Pick where to write the file.
+publish-needs-password = Type the team password: the group passwords only go sealed.
+publish-done = { $count ->
+    [one] 1 connection
+   *[other] { $count } connections
+} of { $group } published to { $path }.
 team-remove = Remove
 team-add = Add team catalog…
 team-add-legend = Add team catalog
 team-name = Name
 team-name-hint = E.g.: Support L1
-team-source = Source
-team-path = Path or URL
-team-permission = Permission
-team-add-sync = Add and sync
-team-sync-failed = { $team } did not sync: { $error }
-team-synced-none = { $team } synced at { $at }: no changes.
-team-synced = { $team } synced at { $at }: { $received ->
-    [0] nothing received
-    [one] 1 connection received
-   *[other] { $received } connections received
-}{ $sent ->
-    [yes] , your changes sent.
-   *[no] .
-}
+team-path = Address or path
+team-add-sync = Add and update
+team-sync-failed = { $team } did not update: { $error }. The copy of the last update still holds.
+team-synced-none = { $team } updated at { $at }: no changes.
+team-synced = { $team } updated at { $at }: { $added ->
+    [one] 1 new connection
+   *[other] { $added } new connections
+}, { $changed } changed, { $removed } removed.
 team-ro-left-out = { $count ->
     [one] 1 from the team (read-only) was left out.
    *[other] { $count } from the team (read-only) were left out.
 }
-team-ro-connection = Read-only: copy it to your catalog to change it.
+team-ro-connection = The group of a team connection is the team's: to change the group, copy it to your catalog.
 team-ro-group = Read-only: renaming, moving and deleting are up to who keeps the catalog.
 team-copied-note = Copied from the team catalog { $team }.
-team-conflict-title = Conflict in { $name }
-team-conflict-text = You changed this connection and someone of the team { $team } did too, since the last sync.
-team-conflict-mine = Your version
-team-conflict-theirs = The team's
-team-conflict-deleted = deleted
 team-copy-to-mine = Copy to my catalog
-team-use-theirs = Use the team's
-team-keep-mine = Keep mine
-team-menu-head = { $team }, read-only
+team-menu-head = { $team }, of the team
 team-copy-host = Copy host
 team-copied-host = Copied: { $host }
-team-view-data = View the data…
-team-ro-menu-hint = To change it, copy it to your catalog.
+team-view-data = Edit on this computer…
+team-ro-menu-hint = Moving and deleting stay with whoever keeps the catalog; for that, copy it to your catalog.
 team-copied-to-mine = { $name } copied to your catalog, in No group.
 team-open-all = Open all ({ $count })
 team-check-group = Check the group state ({ $count })
 team-wall-group = Open the group wall
 team-ro-short = Read-only.
-team-rw-short = Can edit.
 team-ro-group-hint = Renaming, moving and deleting are up to who keeps the catalog
-team-rw-group-hint = Changes go to the team at the next sync
 team-group-ro-hint = Read-only: comes from the team catalog
-team-group-rw-hint = Team catalog: changes go to everyone at the sync
 team-form-title = Team connection
-team-form-ro = Read-only: comes from the team catalog { $team }. To change it, copy it to your catalog.
-team-form-rw = Team catalog { $team }: what you save goes to everyone at the next sync. The password stays in your vault only.
+team-form-local = Comes from the team catalog { $team }. What you change here holds on this computer only and stays at the next syncs; the rest follows the team. The group is the team's.
+team-form-adjusted = Adjusted locally: a field differs from the team catalog { $team } and holds on this computer only. The rest follows the team.
+team-form-revert = Back to the team's
+team-reverted = { $name } is back to the team catalog.
+team-revert-syncing = The team is updating right now. Try "Back to the team's" when it ends.
+team-migrate-title = Repeated connections in { $team }
+team-migrate-text = { $count ->
+    [one] 1 connection of yours has the host of one of the team.
+   *[other] { $count } connections of yours have the host of one of the team.
+} Remove yours? The favorite, the passwords of the connection, the picture and the layout go to the team one, and groups of yours left empty go too. Ctrl+Z undoes it.
+team-migrate-row = { $mine } ({ $group }) → { $theirs }
+team-migrate-more = and { $count } more
+team-migrate-keep = Keep mine
+team-migrate-remove = Remove mine
+team-migrated = { $count ->
+    [one] 1 connection of yours left
+   *[other] { $count } connections of yours left
+} for those of the team { $team }.
 settings-pane-connection = Connection
 settings-reconnect = When the connection drops
 settings-check-title = Machine state

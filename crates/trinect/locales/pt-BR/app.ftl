@@ -4,6 +4,8 @@
 -app-name = trinect
 
 app-no-config-dir = sem pasta de configuração: o catálogo não será salvo
+app-start-failed-title = { -app-name } não abriu
+app-start-failed = O { -app-name } não conseguiu abrir a janela neste computador. Último erro: { $error }. O log com os detalhes fica em { $folder }.
 app-font-missing = fonte { $font } não encontrada; o terminal usa a padrão
 app-catalog-not-saved = catálogo não salvo: { $error }
 app-settings-not-saved = configurações não salvas: { $error }
@@ -101,6 +103,10 @@ opener-quick-detail = conexão rápida
 opener-open-tab = { $host } · aba aberta
 opener-new = Nova conexão…
 tabs-close = Fechar a aba
+window-minimize = Minimizar
+window-maximize = Maximizar
+window-restore = Restaurar
+window-close = Fechar a janela
 app-session-closed = Sessão com { $name } fechada.
 app-snapshot-bad-id = id de conexão inválido
 app-snapshot-bad-file = arquivo de imagem inválido
@@ -235,6 +241,24 @@ app-check-scope-all = de todas as conexões
 app-check-scope-group = de { $group }
 app-check-empty = Nada para verificar aqui.
 app-check-cancelled = Verificação cancelada: { $done } de { $total } prontas.
+app-check-pictures = { $taken ->
+    [one] { $taken } imagem atualizada.
+   *[other] { $taken } imagens atualizadas.
+}
+app-check-pictures-missed = { $taken ->
+    [one] { $taken } imagem atualizada
+   *[other] { $taken } imagens atualizadas
+}; { $missed ->
+    [one] { $missed } falhou
+   *[other] { $missed } falharam
+}: { $reasons }.
+app-check-pictures-host-key = Para a chave de host, abra a máquina uma vez e aceite a chave, ou escolha "Aceitar e gravar" em Configurações > Conexão.
+app-picture-no-secret = { $count } sem senha ou credencial
+app-picture-host-key = { $count } com chave de host desconhecida ou mudada
+app-picture-login-refused = { $count } com login SSH recusado
+app-picture-vnc-refused = { $count } com senha VNC recusada
+app-picture-no-reply = { $count } sem resposta a tempo
+app-picture-other = { $count } por outro motivo (ver o log)
 
 session-jump-hint = SSH, SFTP e o túnel do VNC passam pelo salto { $jump } ({ $host }:{ $port }). Se o salto cair, esta sessão cai junto.
 session-vnc-tunnel = VNC pelo túnel SSH
@@ -408,3 +432,7 @@ close-title = Desconectar { $name }?
 close-stops = Desconectar interrompe:
 close-no-ask = Não perguntar de novo para esta sessão
 close-stay = Continuar conectado
+browse = Procurar…
+browse-file-title = Escolher arquivo
+browse-save-title = Salvar como
+browse-folder-title = Escolher pasta

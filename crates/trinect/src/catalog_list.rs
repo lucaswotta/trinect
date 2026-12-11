@@ -249,20 +249,13 @@ pub fn can_drop_connections(catalog: &Catalog, ids: &[String], target: &str) -> 
 pub fn drop_denied(catalog: &Catalog, group: bool, target: &str) -> Option<String> {
     let team = catalog.team_of(target)?;
     if group {
-        let key = if team.read_only() {
-            t!("team-drop-group-ro", team = team.name.as_str())
-        } else {
-            t!("team-drop-group", team = team.name.as_str())
-        };
-        return Some(key);
+        return Some(t!("team-drop-group-ro", team = team.name.as_str()));
     }
-    team.read_only().then(|| {
-        t!(
-            "team-drop-ro",
-            group = crate::team::inner_folder(target).replace('/', " / "),
-            team = team.name.as_str()
-        )
-    })
+    Some(t!(
+        "team-drop-ro",
+        group = crate::team::inner_folder(target).replace('/', " / "),
+        team = team.name.as_str()
+    ))
 }
 
 /// A group never drops on itself, on one of its subgroups, on the parent it
@@ -495,15 +488,7 @@ mod tests {
     #[test]
     fn team_sections_come_last_with_the_team_name() {
         let mut catalog = catalog();
-        catalog.teams = vec![crate::team::Source {
-            id: "n2".into(),
-            name: "Suporte N2".into(),
-            kind: crate::team::Kind::Folder,
-            source: String::new(),
-            mode: crate::team::Mode::Ro,
-            synced: None,
-            unloaded: false,
-        }];
+        catalog.teams = vec![crate::team::Source::new("n2".into(), "Suporte N2".into(), String::new())];
         let team = Catalog {
             connections: vec![connection("Sensor 01", "198.51.100.111", "Filial Norte/Docas")],
             ..Catalog::default()
@@ -517,40 +502,24 @@ mod tests {
     }
 
     #[test]
-    fn read_only_team_groups_refuse_drops() {
+    fn team_groups_refuse_drops() {
         let mut catalog = catalog();
-        catalog.teams = ["n2", "infra"]
-            .map(|id| crate::team::Source {
-                id: id.into(),
-                name: id.to_uppercase(),
-                kind: crate::team::Kind::Folder,
-                source: String::new(),
-                mode: if id == "n2" { crate::team::Mode::Ro } else { crate::team::Mode::Rw },
-                synced: None,
-                unloaded: false,
-            })
-            .to_vec();
-        let team = |folder: &str| Catalog {
-            connections: vec![connection("Sensor 01", "198.51.100.111", folder)],
+        catalog.teams = vec![crate::team::Source::new("n2".into(), "N2".into(), String::new())];
+        let team = Catalog {
+            connections: vec![connection("Sensor 01", "198.51.100.111", "Filial Norte")],
             ..Catalog::default()
         };
-        crate::team::attach(&mut catalog, "n2", &team("Filial Norte"));
-        crate::team::attach(&mut catalog, "infra", &team("Rede"));
+        crate::team::attach(&mut catalog, "n2", &team);
         let mine = catalog.connections[0].id.clone();
-        let id_in =
-            |folder: &str| catalog.connections.iter().find(|c| c.folder == folder).unwrap().id.clone();
-        let (ro, rw) = (id_in("@n2/Filial Norte"), id_in("@infra/Rede"));
+        let theirs = catalog.connections.iter().find(|c| c.folder == "@n2/Filial Norte").unwrap().id.clone();
         assert!(!can_drop_connections(&catalog, std::slice::from_ref(&mine), "@n2/Filial Norte"));
-        assert!(!can_drop_connections(&catalog, std::slice::from_ref(&ro), "Filiais"), "read-only stays put");
-        assert!(can_drop_connections(&catalog, std::slice::from_ref(&mine), "@infra/Rede"));
-        assert!(can_drop_connections(&catalog, std::slice::from_ref(&rw), "Filiais"));
-        assert!(!can_drop_group(&catalog, "Filiais", "@infra/Rede"));
+        assert!(!can_drop_connections(&catalog, std::slice::from_ref(&theirs), "Filiais"), "stays put");
+        assert!(!can_drop_group(&catalog, "Filiais", "@n2/Filial Norte"));
         assert!(!can_drop_group(&catalog, "@n2/Filial Norte", ""));
         assert!(
             drop_denied(&catalog, false, "@n2/Filial Norte").is_some_and(|why| why.contains("Filial Norte"))
         );
-        assert!(drop_denied(&catalog, false, "@infra/Rede").is_none());
-        assert!(drop_denied(&catalog, true, "@infra/Rede").is_some());
+        assert!(drop_denied(&catalog, true, "@n2/Filial Norte").is_some());
         assert!(drop_denied(&catalog, false, "Filiais").is_none());
     }
 

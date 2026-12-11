@@ -41,11 +41,25 @@ To see two machines side by side, or keep a screen on another monitor, hold the 
 - Each connection remembers the place and size of its window; when that monitor is gone, the window opens on the main screen.
 - On Wayland the compositor places the windows, and a tab comes back from another window by double click or by its menu.
 
+### Files over VNC
+
+With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files without SSH.
+
+- **Send**: drag files from the file manager onto the remote screen, copy them and paste with `Ctrl+V` while the screen has focus, or use "Send files…" in the files panel. They go to the folder the panel shows: at first the user's Desktop on UltraVNC and the public Desktop (`C:\Users\Public\Desktop`) on TightVNC, which runs as a service. A file of the same name is not replaced: the new one gets `(2)`.
+- **Download**: the folder icon in the VNC column bar opens the panel with the folders of the remote computer; a click on a file writes it to the downloads folder. The panel shows the progress, and "Cancel" stops without leaving half a file.
+- Files only: folders go through SFTP. A transfer cut by a dropped connection does not resume.
+- TigerVNC, RealVNC, x11vnc and the macOS VNC have no file transfer in an open protocol; dropping a file on their screen says so and points to SFTP. UltraVNC refuses when transfer is off in its options or when the session logged in with the view-only password.
+- With UltraVNC running as a service, a transfer while the station is locked or nobody is logged in makes the server close the connection, and Trinect reconnects. So the permission is asked only on the first file action, and connecting to a locked station is not affected.
+- Dropping on the VNC screen relies on Windows telling where the file landed. On Linux, use "Send files…" in the panel.
+- The `files` format of the RFB extended clipboard is not used: no known server implements it.
+
 ## 3. SFTP
 
-- **Upload**: drag files from the file manager onto the tree (X11 and Windows), or use "Upload files to this folder…" in a folder's menu. The queue shows the progress, and an interrupted transfer resumes where it stopped.
+- **Upload**: drag files from the file manager onto the tree (X11 and Windows), use "Upload files to this folder…" in a folder's menu, or "Upload files…" in the empty queue. The queue shows the progress, and an interrupted transfer resumes where it stopped.
+- **Wayland**: in a Wayland session, files dropped from the file manager do not reach the window. Use "Upload files…", or start Trinect with `WAYLAND_DISPLAY=` (empty) so it uses XWayland, where dropping files works: `WAYLAND_DISPLAY= trinect`.
 - **Download**: "Download" saves to the downloads folder, "Download to…" asks for the folder, and "Open folder" in the queue shows the file.
 - **Open in the editor**: a double click on a file opens it in the system's program; when it is saved, Trinect uploads it again.
+- **Drag out** (Windows): a file of the tree dragged past the window's edge is downloaded and, with the button still down, becomes a Windows drag: drop it on Explorer, the Desktop or another program. While it downloads, the drag label says "Downloading…" and the queue shows the progress; letting go before that cancels the drag and the download. The copy stays in a temporary folder of the session, deleted when the tab closes; the program it was dropped on must have copied or opened it by then. Folders do not go out this way. On Linux the window cannot start a drag into other programs (winit does not offer it); use "Download".
 - **Drag to the terminal**: an item of the tree dropped on the SSH column pastes its full path.
 - The tree follows the terminal's `cd`. With Debian's and Ubuntu's bash, which does not report the folder, Trinect reads it from the server's `/proc`.
 
@@ -58,7 +72,14 @@ To see two machines side by side, or keep a screen on another monitor, hold the 
 ## 5. Import and team catalogs
 
 - **From other programs**: catalog "…" menu > "Import from another program…" reads Remmina, mRemoteNG, PuTTY, MobaXterm and CSV; "Import from ~/.ssh/config…" reads the OpenSSH file. A preview shows what comes in and what already exists.
-- **Team catalog**: Settings > Catalog > Team catalogs. The source can be a TOML file in a shared folder, a `git` repository, a CSV sheet, a CSV or JSON list at an HTTPS address, or the output of a command. Folder and `git` can be edited by everyone; sheet, address and command are read-only, and each update first shows what enters, changes and leaves. The team shows in the sidebar, in a section of its own.
+- **From another Trinect**: "Import TOML catalog…" adds to your catalog the file that "Export catalog" or "Publish for the team" wrote. A connection with the same id, or with the same host in the same group, is updated instead of duplicated, and the favorite and last use stay yours; a saved command with the same name is updated too. Importing the same file again duplicates nothing, and "Undo" on the notice brings back the catalog from before. If the file carries sealed group passwords, the app asks for the team password to keep them in the vault.
+- **Team catalog**: Settings > Catalog > Team catalogs > "Add team catalog…", with a name and the address of the team file: `http://` or `https://`, or a local or network path. The file is the Trinect TOML, the same "Export catalog" writes. The team shows in the sidebar, in a section of its own with a lock: only whoever publishes the file creates, moves, renames groups or deletes connections. Trinect updates each team when it opens and when you click "Update now"; with the server down, the copy of the last update still holds.
+- **Joining a team**: at the first update, if a connection of yours has the host and ports of one of the team, the app lists the pairs and offers to remove yours. On removing, the favorite, the passwords of the connection, the picture and the layout go to the team connection (what it already has stays), and groups of yours left empty go too (a group with a credential, a saved command or a publish stays). "Undo" in the notice, or Ctrl+Z, brings it all back.
+- **Local adjustment**: in the menu of a team connection, "Edit on this computer…" opens the editor. What you change (name, host, ports, user, VNC, SSH, notes, inheriting the credential) holds on this computer only and stays at the next updates; the other fields follow the team. The group is the team's: to change the group, use "Copy to my catalog". A connection with a field that differs from the team file shows "Adjusted locally" in the editor, with "Back to the team's", which Ctrl+Z undoes.
+- **Publish for the team**: whoever keeps the catalog builds a group of their own and uses the group menu > "Publish for the team…". The group becomes the root of the file: its subgroups show right under the team, and the group credential holds for all its machines. The file goes to a path on this computer or on a network share, or, over SFTP, to a machine in the catalog (the web server that serves the address, for example). Saved commands of the group go along when ticked. Publish again after each change; colleagues get it when the app opens or with "Update now".
+- **Team password**: the passwords of the group credential never go open in the file. When publishing, type a team password of 8 characters or more, twice (it stays in your vault), and pass it to colleagues apart. It seals the passwords and signs the whole file: a file changed after it was published, by hand or on the way (served over `http://`, for example), does not come in, and the colleague sees a notice. Without passwords in the group, the team password is optional; with it, the file goes signed all the same. Each colleague types it once, when the app asks, and the team connections come in after it; it stays in their vault and is asked again only if it changes. Removing the team deletes from the vault its team password and its group passwords.
+- In a team group and on the team header, "Group default credentials…" lets you use a credential of your own in place of the published one; removing yours brings back the team's.
+- Teams from `git`, a CSV sheet, a command or a CSV/JSON list at an address, of earlier versions, leave the sidebar when 1.1.0 opens. Ask whoever keeps the catalog for the address of the team file. CSV stays in Import, as a one-off copy.
 
 ## 6. Shortcuts, themes, updates and files
 

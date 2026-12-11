@@ -128,3 +128,36 @@ wall-remove = Tirar { $name } do mural (desconecta esta tela)
 wall-ssh-error = SSH: { $error }
 wall-closed-by-server = Conexão encerrada pelo servidor
 wall-error-with-vault = { $error } ({ $vault })
+
+vnc-files-hint = Arquivos do computador remoto: enviar e baixar pelo VNC
+vnc-files-menu = Arquivos do computador remoto
+vnc-files-title = Arquivos
+vnc-files-title-via = Arquivos ({ $channel })
+vnc-files-close = Fechar o painel de arquivos
+vnc-files-unsupported = Este servidor VNC não recebe arquivos. Só UltraVNC e TightVNC transferem arquivos pelo VNC; para os outros, use o SFTP de uma conexão SSH.
+vnc-files-refused = O servidor VNC está com a transferência de arquivos desligada, ou a sessão entrou só para ver. Ligue a transferência nas opções do servidor ou use o SFTP de uma conexão SSH.
+vnc-files-no-folders = { $count ->
+    [one] A pasta { $name } não foi enviada: o VNC envia arquivos, não pastas. Use o SFTP para pastas.
+   *[other] { $count } pastas não foram enviadas: o VNC envia arquivos, não pastas. Use o SFTP para pastas.
+}
+vnc-files-drop = Solte para enviar para { $folder }
+vnc-files-send = Enviar arquivos…
+vnc-files-send-hint = Também dá para arrastar arquivos para a tela ou colar com Ctrl+V
+vnc-files-send-title = Enviar para { $folder }
+vnc-files-up = Pasta acima
+vnc-files-refresh = Atualizar
+vnc-files-home = Área de Trabalho do servidor
+vnc-files-drives = Unidades
+vnc-files-empty = Pasta vazia
+vnc-files-list-failed = Não foi possível abrir a pasta: { $error }
+vnc-files-open-hint = Abrir a pasta
+vnc-files-download-hint = Baixar para a pasta de downloads
+vnc-files-transfers = Transferências
+vnc-files-clear = Limpar
+vnc-files-sent = Enviado para { $folder }
+vnc-files-received = Concluído, { $size } na pasta de downloads
+vnc-files-rejected = o servidor recusou o arquivo
+vnc-files-inaccessible = o servidor não deixa ler esta pasta
+vnc-files-lost = a conexão VNC caiu
+vnc-files-no-answer = o servidor não respondeu
+vnc-files-too-large = a pasta tem itens demais para listar

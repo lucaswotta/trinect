@@ -54,6 +54,10 @@ quality-medium = Média
 quality-high = Alta
 
 settings-known-hosts = Arquivo known_hosts
+settings-new-host-key = Chave de host nova
+settings-new-host-key-hint = Com "Aceitar e gravar", a chave de uma máquina nunca acessada vai para o known_hosts sem perguntar, e a impressão digital fica no log. Uma chave diferente da gravada sempre bloqueia a conexão. Um grupo do catálogo pode definir o próprio valor.
+host-keys-ask = Perguntar
+host-keys-accept-new = Aceitar e gravar
 settings-keys-dir = Pasta das chaves
 settings-keys-dir-hint = Chaves com caminho relativo nas conexões são procuradas na pasta das chaves.
 
@@ -112,7 +116,6 @@ settings-theme-contrast-ok = Todos os pares passam do mínimo.
 settings-theme-contrast-fail = { $pair }: { $ratio } (mínimo { $minimum })
 settings-theme-export = Exportar TOML
 settings-theme-exported = Tema salvo em { $path }.
-settings-theme-no-home = Sem pasta pessoal para salvar o tema.
 settings-theme-import = Importar tema
 settings-theme-import-hint = ~/tema.{ -app-name }-theme.toml
 settings-theme-import-button = Importar
@@ -254,60 +257,26 @@ settings-vault-mismatch = As duas senhas não são iguais.
 settings-vault-created = Cofre local criado e desbloqueado.
 settings-vault-opened = Cofre local desbloqueado.
 settings-vault-closed = Cofre local bloqueado.
-team-file-missing = arquivo não encontrado
-team-file-busy = o arquivo da equipe mudou durante a sincronização várias vezes seguidas; sincronize de novo
-team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem sincronizadas até o arquivo carregar.
-team-local-not-synced = { $team } não foi sincronizada: { $path } não carregou, e sincronizar uma cópia vazia apagaria as conexões da equipe. Corrija o arquivo, ou remova-o para recriá-lo a partir da última sincronização, e abra o Trinect de novo.
-team-git-missing = O git não está instalado: o catálogo da equipe vindo de repositório usa o git do sistema.
-team-drop-group = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas.
+team-file-missing = arquivo não encontrado (a pasta de rede está montada?)
+team-file-empty = o arquivo está vazio (quem publica pode estar gravando; tente de novo)
+team-local-unreadable = equipe { $team }: { $error }. As conexões dela não são gravadas nem atualizadas até o arquivo carregar.
+team-local-not-synced = { $team } não foi atualizado: { $path } não carregou, e atualizar uma cópia vazia perderia o que você mudou nela. Corrija o arquivo, ou remova-o para recriá-lo a partir da última atualização, e abra o Trinect de novo.
 team-drop-group-ro = Grupos do seu catálogo não entram no catálogo da equipe { $team }. Mova as conexões, uma a uma ou selecionadas, para um grupo seu.
 team-drop-ro = { $group } é somente leitura: vem do catálogo da equipe { $team }. Solte num grupo seu, ou peça a quem cuida desse catálogo para incluir a conexão.
-settings-team-note = Um arquivo TOML numa pasta compartilhada ou num repositório git. Aparece na lateral em seção própria. Senhas nunca vão nem vêm: cada pessoa guarda a sua no cofre do sistema. Só sincroniza quando você pede.
+settings-team-note = O catálogo que alguém da equipe publica pelo Trinect, lido de um endereço http(s) ou de um caminho (local ou de rede). Aparece na lateral em seção própria, somente leitura, e sincroniza ao abrir o app ou quando você pede.
 team-none = Nenhum catálogo da equipe.
-team-kind-git = Repositório git
-team-kind-folder = Pasta compartilhada
-team-kind-git-long = Repositório git
-team-kind-folder-long = Arquivo TOML numa pasta compartilhada
-team-kind-csv = Planilha CSV
-team-kind-csv-long = Planilha CSV de inventário (somente leitura)
-team-kind-url = Endereço web
-team-kind-url-long = Lista CSV ou JSON num endereço HTTPS (somente leitura)
-team-kind-command = Comando
-team-kind-command-long = Lista CSV ou JSON impressa por um comando ou script (somente leitura)
-team-json-no-list = o JSON não traz uma lista de máquinas (uma lista, ou "connections", "hosts" ou "machines")
-team-command-timeout = o comando passou de { $seconds } s e foi interrompido
-team-command-failed = o comando terminou com o código { $code }: { $error }
-team-command-not-utf8 = a saída do comando não é texto UTF-8
-team-preview-title = Atualizar { $team }?
-team-preview-added = { $count ->
-    [one] 1 conexão nova
-   *[other] { $count } conexões novas
-}
-team-preview-changed = { $count ->
-    [one] 1 conexão alterada
-   *[other] { $count } conexões alteradas
-}
-team-preview-removed = { $count ->
-    [one] 1 conexão sai do catálogo
-   *[other] { $count } conexões saem do catálogo
-}
-team-preview-apply = Aplicar
-team-preview-skipped = Atualização da equipe não aplicada; o catálogo ficou como estava.
-team-csv-no-host = nenhuma coluna da planilha parece ser o endereço (host, IP)
-team-mode-ro = Somente leitura
-team-mode-rw = Pode editar
-team-syncing = Sincronizando…
-team-syncing-short = sincronizando…
-team-synced-at = Sincronizado às { $at }
-team-never-synced = Ainda não sincronizado
+team-syncing = Atualizando…
+team-syncing-short = atualizando…
+team-synced-at = Atualizado às { $at }
+team-never-synced = Ainda não atualizado
 team-state = { $state } · { $count ->
     [0] 0 conexões
     [one] 1 conexão
    *[other] { $count } conexões
 }
-team-sync = Sincronizar
-team-sync-now = Sincronizar { $team } agora
-team-last-sync = Última sincronização
+team-sync = Atualizar agora
+team-sync-now = Atualizar { $team } agora
+team-last-sync = Última atualização
 team-head = Equipe: { $team }
 team-remove-hint = Remover { $team } (as conexões dele somem daqui; nada muda na origem)
 team-remove-text = { $count ->
@@ -315,58 +284,105 @@ team-remove-text = { $count ->
     [one] O catálogo e a conexão dele saem da lateral.
    *[other] O catálogo e as { $count } conexões dele saem da lateral.
 } Nada muda na origem; dá para adicionar de novo.
+team-password-title = Senha da equipe { $team }
+team-password-text = O arquivo da equipe traz a senha do grupo selada e vem assinado. Digite a senha da equipe, que quem cuida do catálogo passa por fora: ela abre as senhas e confere que ninguém trocou o arquivo no caminho, e as conexões da equipe entram depois dela. Ela fica no cofre e só é pedida de novo se mudar.
+team-password-changed = A senha da equipe guardada no cofre não abre mais o arquivo: quem cuida do catálogo trocou a senha. Digite a nova.
+team-password-hint = Senha da equipe
+team-password-later = Agora não
+team-password-open = Abrir
+team-password-opening = Abrindo…
+team-password-wrong = Senha da equipe errada. Nada foi gravado.
+team-password-stored = Senha da equipe guardada no cofre: as máquinas de { $team } usam a credencial do grupo.
+import-password-title = Senha da equipe de { $path }
+import-password-text = O arquivo importado traz senhas de grupo seladas. Digite a senha da equipe para guardá-las no cofre; ela não fica guardada. Sem ela, as conexões entram e a senha é pedida ao conectar.
+import-password-stored = Senhas do grupo guardadas no cofre.
+team-seal-damaged = a senha selada no arquivo da equipe está danificada ou foi alterada
+team-seal-tampered = o arquivo da equipe foi alterado depois de publicado, à mão ou no caminho; nada dele entrou. Quem cuida do catálogo publica de novo pelo Trinect.
+team-seal-missing = o arquivo da equipe veio sem assinatura, mas esta equipe tem senha da equipe; nada dele entrou. Quem cuida do catálogo publica de novo com a senha da equipe.
+team-seal-short = A senha da equipe precisa de { $min } caracteres ou mais.
+team-seal-failed = não foi possível selar a senha do grupo
+publish-menu = Publicar para a equipe…
+publish-title = Publicar { $group } para a equipe
+publish-note = O grupo vira o catálogo da equipe: os subgrupos dele aparecem direto sob a equipe, e a credencial dele vale para todas as máquinas. Quem adiciona o endereço do arquivo em Configurações > Catálogo > Catálogos da equipe só lê; o app dos colegas nunca escreve nele.
+publish-where = Onde gravar
+publish-to-path = Arquivo neste computador ou numa pasta de rede
+publish-to-machine = Arquivo numa máquina do catálogo, por SFTP (ex.: o servidor web que serve o arquivo)
+publish-pick-machine = Escolha a máquina
+publish-remote-hint = /var/www/html/trinect/equipe.toml
+publish-commands = Comandos salvos que vão junto
+publish-password = Senha da equipe
+publish-password-hint = Passe aos colegas por fora (pessoalmente ou por mensagem)
+publish-password-kept = Guardada no cofre; digite para trocar
+publish-password-note = Sela no arquivo as senhas das credenciais do grupo e assina o arquivo: o app dos colegas recusa um arquivo trocado no caminho. Sem senhas no grupo, ela é opcional.
+publish-password-confirm = Repita a senha da equipe
+publish-password-mismatch = As duas senhas da equipe não são iguais.
+publish-path-hint = \\servidor\equipe\equipe.toml
+publish-go = Publicar
+publish-running = Publicando…
+publish-needs-target = Escolha onde gravar o arquivo.
+publish-needs-password = Digite a senha da equipe: as senhas do grupo só vão seladas.
+publish-done = { $count ->
+    [one] 1 conexão
+   *[other] { $count } conexões
+} de { $group } publicadas em { $path }.
 team-remove = Remover
 team-add = Adicionar catálogo da equipe…
 team-add-legend = Adicionar catálogo da equipe
 team-name = Nome
 team-name-hint = Ex.: Suporte N1
-team-source = Fonte
-team-path = Caminho ou URL
-team-permission = Permissão
-team-add-sync = Adicionar e sincronizar
-team-sync-failed = { $team } não sincronizou: { $error }
-team-synced-none = { $team } sincronizado às { $at }: nenhuma mudança.
-team-synced = { $team } sincronizado às { $at }: { $received ->
-    [0] nada recebido
-    [one] 1 conexão recebida
-   *[other] { $received } conexões recebidas
-}{ $sent ->
-    [yes] , suas mudanças enviadas.
-   *[no] .
-}
+team-path = Endereço ou caminho
+team-add-sync = Adicionar e atualizar
+team-sync-failed = { $team } não atualizou: { $error }. A cópia da última atualização continua valendo.
+team-synced-none = { $team } atualizado às { $at }: nenhuma mudança.
+team-synced = { $team } atualizado às { $at }: { $added ->
+    [one] 1 conexão nova
+   *[other] { $added } conexões novas
+}, { $changed ->
+    [one] 1 alterada
+   *[other] { $changed } alteradas
+}, { $removed ->
+    [one] 1 removida
+   *[other] { $removed } removidas
+}.
 team-ro-left-out = { $count ->
     [one] 1 da equipe (somente leitura) ficou de fora.
    *[other] { $count } da equipe (somente leitura) ficaram de fora.
 }
-team-ro-connection = Somente leitura: copie para o seu catálogo para mudar.
+team-ro-connection = O grupo de uma conexão da equipe é o da equipe: para mudar de grupo, copie para o seu catálogo.
 team-ro-group = Somente leitura: renomear, mover e excluir ficam com quem cuida do catálogo.
 team-copied-note = Copiada do catálogo da equipe { $team }.
-team-conflict-title = Conflito em { $name }
-team-conflict-text = Você mudou esta conexão e alguém da equipe { $team } também, desde a última sincronização.
-team-conflict-mine = Sua versão
-team-conflict-theirs = Da equipe
-team-conflict-deleted = excluída
 team-copy-to-mine = Copiar para o meu catálogo
-team-use-theirs = Usar a da equipe
-team-keep-mine = Manter a minha
-team-menu-head = { $team }, somente leitura
+team-menu-head = { $team }, da equipe
 team-copy-host = Copiar host
 team-copied-host = Copiado: { $host }
-team-view-data = Ver os dados…
-team-ro-menu-hint = Para mudar, copie para o seu catálogo.
+team-view-data = Editar neste computador…
+team-ro-menu-hint = Mover e excluir ficam com quem cuida do catálogo; para isso, copie para o seu catálogo.
 team-copied-to-mine = { $name } copiada para o seu catálogo, em Sem grupo.
 team-open-all = Abrir todas ({ $count })
 team-check-group = Verificar estado do grupo ({ $count })
 team-wall-group = Abrir mural do grupo
 team-ro-short = Somente leitura.
-team-rw-short = Pode editar.
 team-ro-group-hint = Renomear, mover e excluir ficam com quem cuida do catálogo
-team-rw-group-hint = As mudanças vão para a equipe na próxima sincronização
 team-group-ro-hint = Somente leitura: vem do catálogo da equipe
-team-group-rw-hint = Catálogo da equipe: mudanças vão para todos ao sincronizar
 team-form-title = Conexão da equipe
-team-form-ro = Somente leitura: vem do catálogo da equipe { $team }. Para mudar, copie para o seu catálogo.
-team-form-rw = Catálogo da equipe { $team }: o que você salvar vai para todos na próxima sincronização. A senha fica só no seu cofre.
+team-form-local = Vem do catálogo da equipe { $team }. O que você mudar aqui vale só neste computador e fica nas próximas sincronizações; o resto segue a equipe. O grupo é o da equipe.
+team-form-adjusted = Ajustada localmente: algum campo difere do catálogo da equipe { $team } e vale só neste computador. O resto segue a equipe.
+team-form-revert = Voltar ao da equipe
+team-reverted = { $name } voltou ao catálogo da equipe.
+team-revert-syncing = A equipe está atualizando agora. Tente "Voltar ao da equipe" quando terminar.
+team-migrate-title = Conexões repetidas em { $team }
+team-migrate-text = { $count ->
+    [one] 1 conexão sua tem o mesmo host de uma da equipe.
+   *[other] { $count } conexões suas têm o mesmo host de uma da equipe.
+} Remover as suas? O favorito, as senhas da conexão, a imagem e o layout passam para a da equipe, e grupos seus que ficarem vazios saem também. Ctrl+Z desfaz.
+team-migrate-row = { $mine } ({ $group }) → { $theirs }
+team-migrate-more = e mais { $count }
+team-migrate-keep = Manter as minhas
+team-migrate-remove = Remover as minhas
+team-migrated = { $count ->
+    [one] 1 conexão sua saiu
+   *[other] { $count } conexões suas saíram
+} em favor das da equipe { $team }.
 settings-pane-connection = Conexão
 settings-reconnect = Ao perder a conexão
 settings-check-title = Estado das máquinas

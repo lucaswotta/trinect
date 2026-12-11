@@ -41,11 +41,25 @@ Para ver duas máquinas lado a lado ou deixar uma tela noutro monitor, segure a 
 - Cada conexão lembra a posição e o tamanho da sua janela; se o monitor não existir mais, a janela abre na tela principal.
 - No Wayland quem decide a posição das janelas é o compositor, e uma aba volta de outra janela pelo duplo clique ou pelo menu.
 
+### Arquivos pelo VNC
+
+Com servidores UltraVNC e TightVNC 2, a coluna VNC envia e recebe arquivos sem SSH.
+
+- **Enviar**: arraste arquivos do gerenciador de arquivos para a tela remota, copie-os e cole com `Ctrl+V` com a tela em foco, ou use "Enviar arquivos…" no painel de arquivos. Eles vão para a pasta que o painel mostra: de início a Área de Trabalho do usuário no UltraVNC e a Área de Trabalho pública (`C:\Users\Public\Desktop`) no TightVNC, que roda como serviço. Um arquivo de mesmo nome não é substituído: o novo ganha `(2)`.
+- **Baixar**: o ícone de pasta na barra da coluna VNC abre o painel com as pastas do computador remoto; um clique num arquivo o grava na pasta de downloads. O painel mostra o andamento, e "Cancelar" interrompe sem deixar arquivo pela metade.
+- Só arquivos: pastas vão pelo SFTP. Uma transferência interrompida pela queda da conexão não continua de onde parou.
+- TigerVNC, RealVNC, x11vnc e o VNC do macOS não têm transferência de arquivos num protocolo aberto; soltar um arquivo na tela deles avisa e sugere o SFTP. O UltraVNC recusa quando a transferência está desligada nas opções dele ou quando a sessão entrou com a senha de só ver.
+- Com o UltraVNC rodando como serviço, transferir com a estação bloqueada ou sem usuário logado faz o servidor fechar a conexão, e o Trinect reconecta. Por isso a permissão só é pedida na primeira ação de arquivo, e conectar a uma estação bloqueada não é afetado.
+- Soltar na tela VNC depende de o Windows dizer onde o arquivo caiu. No Linux, use "Enviar arquivos…" no painel.
+- O formato `files` da área de transferência estendida do RFB não é usado: nenhum servidor conhecido o implementa.
+
 ## 3. SFTP
 
-- **Enviar**: arraste arquivos do gerenciador de arquivos para a árvore (X11 e Windows), ou use "Enviar arquivos para esta pasta…" no menu de uma pasta. A fila mostra o andamento, e uma transferência interrompida continua de onde parou.
+- **Enviar**: arraste arquivos do gerenciador de arquivos para a árvore (X11 e Windows), use "Enviar arquivos para esta pasta…" no menu de uma pasta ou "Enviar arquivos…" na fila vazia. A fila mostra o andamento, e uma transferência interrompida continua de onde parou.
+- **Wayland**: numa sessão Wayland, arquivos soltos do gerenciador de arquivos não chegam à janela. Use "Enviar arquivos…", ou abra o Trinect com `WAYLAND_DISPLAY=` (vazio) para que ele use o XWayland, onde soltar arquivos funciona: `WAYLAND_DISPLAY= trinect`.
 - **Baixar**: "Baixar" grava na pasta de downloads, "Baixar para…" pergunta a pasta, e "Abrir pasta" na fila mostra o arquivo.
 - **Abrir no editor**: duplo clique num arquivo o abre no programa do sistema; ao salvar, o Trinect reenvia para o servidor.
+- **Arrastar para fora** (Windows): um arquivo da árvore arrastado para fora da janela é baixado e, com o botão ainda pressionado, passa a ser um arraste do Windows: solte no Explorer, na Área de Trabalho ou noutro programa. Enquanto baixa, o rótulo do arraste diz "Baixando…" e a fila mostra o andamento; soltar antes disso cancela o arraste e o download. A cópia fica numa pasta temporária da sessão, apagada quando a aba fecha; o programa onde ela foi solta precisa tê-la copiado ou aberto antes disso. Pastas não saem assim. No Linux a janela não inicia arraste para outros programas (o winit não oferece); use "Baixar".
 - **Arrastar para o terminal**: um item da árvore solto na coluna SSH cola o caminho completo.
 - A árvore segue o `cd` do terminal. Com o bash do Debian e do Ubuntu, que não avisa a pasta, o Trinect a lê em `/proc` do servidor.
 
@@ -58,7 +72,14 @@ Para ver duas máquinas lado a lado ou deixar uma tela noutro monitor, segure a 
 ## 5. Importar e catálogo de equipe
 
 - **De outros programas**: menu "…" do catálogo > "Importar de outro programa…" lê Remmina, mRemoteNG, PuTTY, MobaXterm e CSV; "Importar do ~/.ssh/config…" lê o arquivo do OpenSSH. Uma prévia mostra o que entra e o que já existe.
-- **Catálogo de equipe**: Configurações > Catálogo > Catálogos da equipe. A fonte pode ser um arquivo TOML numa pasta compartilhada, um repositório `git`, uma planilha CSV, uma lista CSV ou JSON num endereço HTTPS, ou a saída de um comando. Pasta e `git` podem ser editados por todos; planilha, endereço e comando são somente leitura, e cada atualização mostra antes o que entra, muda e sai. A equipe aparece na lateral, numa seção própria.
+- **De outro Trinect**: "Importar catálogo TOML…" soma ao seu catálogo o arquivo que "Exportar catálogo" ou "Publicar para a equipe" gravou. Conexão com o mesmo id, ou com o mesmo host e as mesmas portas no mesmo grupo, é atualizada em vez de duplicada, e o favorito e o último uso continuam os seus; comando salvo com o mesmo nome também é atualizado. Importar o mesmo arquivo de novo não duplica nada, e "Desfazer" no aviso volta ao catálogo de antes. Se o arquivo trouxer senhas de grupo seladas, o app pede a senha da equipe para guardá-las no cofre.
+- **Catálogo de equipe**: Configurações > Catálogo > Catálogos da equipe > "Adicionar catálogo da equipe…", com um nome e o endereço do arquivo da equipe: `http://` ou `https://`, ou um caminho local ou de rede. O arquivo é o TOML do Trinect, o mesmo que "Exportar catálogo" grava. A equipe aparece na lateral, numa seção própria com cadeado: só quem publica o arquivo cria, move, renomeia grupos ou exclui conexões. O Trinect atualiza cada equipe ao abrir e quando você clica em "Atualizar agora"; com o servidor fora do ar, a cópia da última atualização continua valendo.
+- **Ao entrar na equipe**: na primeira atualização, se alguma conexão sua tem o mesmo host e as mesmas portas de uma da equipe, o app lista os pares e oferece remover as suas. Ao remover, o favorito, as senhas da conexão, a imagem e o layout passam para a conexão da equipe (o que ela já tem fica), e os seus grupos que ficarem vazios saem também (um grupo com credencial, comando salvo ou publicação fica). "Desfazer" no aviso, ou Ctrl+Z, traz tudo de volta.
+- **Ajuste local**: no menu de uma conexão da equipe, "Editar neste computador…" abre o editor. O que você mudar (nome, host, portas, usuário, VNC, SSH, notas, herança da credencial) vale só neste computador e fica nas próximas atualizações; os outros campos seguem a equipe. O grupo é o da equipe: para mudar de grupo, use "Copiar para o meu catálogo". Conexão com algum campo diferente do arquivo da equipe mostra "Ajustada localmente" no editor, com "Voltar ao da equipe", que Ctrl+Z desfaz.
+- **Publicar para a equipe**: quem cuida do catálogo monta um grupo próprio e usa o menu do grupo > "Publicar para a equipe…". O grupo vira a raiz do arquivo: os subgrupos aparecem direto sob a equipe, e a credencial do grupo vale para todas as máquinas dela. O arquivo vai para um caminho neste computador ou numa pasta de rede, ou, por SFTP, para uma máquina do catálogo (por exemplo o servidor web que serve o endereço). Comandos salvos do grupo vão junto quando marcados. Publique de novo a cada mudança; os colegas recebem ao abrir o app ou em "Atualizar agora".
+- **Senha da equipe**: as senhas da credencial do grupo nunca vão abertas no arquivo. Ao publicar, digite uma senha da equipe de 8 caracteres ou mais, duas vezes (fica no seu cofre), e passe-a aos colegas por fora. Ela sela as senhas e assina o arquivo inteiro: um arquivo alterado depois de publicado, à mão ou no caminho (por exemplo servido por `http://`), não entra, e o colega vê o aviso. Sem senhas no grupo, a senha da equipe é opcional; com ela, o arquivo vai assinado do mesmo jeito. Cada colega a digita uma vez, quando o app pede, e as conexões da equipe entram depois dela; ela fica no cofre dele e só é pedida de novo se mudar. Remover a equipe apaga do cofre a senha da equipe e as senhas de grupo dela.
+- No grupo de equipe e no cabeçalho da equipe, "Credenciais padrão do grupo…" deixa usar uma credencial sua no lugar da publicada; ao remover a sua, volta a da equipe.
+- Equipes de `git`, planilha CSV, comando ou lista CSV/JSON por endereço, das versões anteriores, saem da lateral ao abrir a 1.1.0. Peça a quem cuida do catálogo o endereço do arquivo da equipe. CSV continua em Importar, como cópia avulsa.
 
 ## 6. Atalhos, temas, atualizações e arquivos
 

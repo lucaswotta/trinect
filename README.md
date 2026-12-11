@@ -66,7 +66,7 @@ Também:
 - **SSH**: terminal com abas e comandos salvos, host de salto (ProxyJump) e redirecionamento de portas.
 - **SFTP**: baixar, enviar, renomear, permissões e dono; abrir no programa do sistema com reenvio a cada salvamento; transferências que retomam do byte onde pararam.
 - **Credenciais por grupo**: as conexões herdam usuário e senha do grupo.
-- **Importação** de `~/.ssh/config`, Remmina, mRemoteNG, PuTTY, MobaXterm e CSV. Catálogo de equipe lido de uma pasta, de um repositório `git` ou, somente leitura e com prévia das mudanças, de uma planilha CSV, de uma lista CSV ou JSON num endereço HTTPS ou da saída de um comando.
+- **Importação** de `~/.ssh/config`, Remmina, mRemoteNG, PuTTY, MobaXterm e CSV. Catálogo de equipe somente leitura, lido de um endereço `http(s)` ou de um caminho local ou de rede e atualizado ao abrir o app.
 - **Teclado capturado** na tela remota, com Alt+Tab e Super; o Ctrl direito (configurável) solta o teclado.
 - **Temas** do app e do terminal, editáveis e exportáveis em TOML. Interface em português do Brasil e inglês.
 

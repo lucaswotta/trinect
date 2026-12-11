@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, vec2};
+use tokio::runtime::Handle;
 
 use crate::catalog::{
     Connection, CredentialAuth, Forward, GroupCredential, Services, clean_folder, group_credential,
     inherited_login, parse_tags,
 };
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::detect::{Detect, Found};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
@@ -27,6 +28,8 @@ use crate::vault::{Change, Secret};
 
 const MESSAGE_HEIGHT: f32 = 36.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extensions of the CA certificate the system window offers.
+const CERTIFICATES: &[&str] = &["pem", "crt", "cer"];
 /// A port field, `style="width:80px"` of the mockup.
 const FIELD_PORT: f32 = 80.0;
 /// Two lines of notes, as `textarea rows="2"`.
@@ -345,6 +348,15 @@ pub enum FormResult {
         connect: bool,
     },
     Cancel,
+    /// "Voltar ao da equipe" of a team connection changed here.
+    Revert,
+}
+
+/// The team catalog a connection comes from.
+struct TeamOrigin {
+    name: String,
+    /// A field of it differs here from the team file.
+    adjusted: bool,
 }
 
 pub struct ConnectionForm {
@@ -360,9 +372,9 @@ pub struct ConnectionForm {
     test: Option<ConnectionTest>,
     /// Focus goes to the first field of the pane on the next frame.
     focus_pane: bool,
-    /// The team catalog the connection comes from, and whether it is
-    /// read-only there.
-    team: Option<(String, bool)>,
+    team: Option<TeamOrigin>,
+    /// "Voltar ao da equipe" was clicked this frame.
+    revert: bool,
     /// The connection was just duplicated: the title says so.
     copy: bool,
     /// The group credentials of the catalog, as the app last gave them.
@@ -397,6 +409,7 @@ impl ConnectionForm {
             test: None,
             focus_pane: true,
             team: None,
+            revert: false,
             copy: false,
             credentials: None,
             fields: Vec::new(),
@@ -414,7 +427,7 @@ impl ConnectionForm {
         let host = self.draft.connection.host.trim().to_string();
         let ports = (parse_port(&self.draft.ssh_port), parse_port(&self.draft.vnc_port));
         let (Some(ssh), Some(vnc)) = ports else { return };
-        if host.is_empty() || self.read_only() {
+        if host.is_empty() {
             self.detect = None;
             return;
         }
@@ -492,15 +505,12 @@ impl ConnectionForm {
         self
     }
 
-    /// A connection of the team catalog `name`: the editor says so and,
-    /// when `read_only`, only shows the data.
-    pub fn with_team(mut self, name: String, read_only: bool) -> Self {
-        self.team = Some((name, read_only));
+    /// A connection of the team catalog `name`: what changes here stays on
+    /// this computer, and the group is the team's. `adjusted` when a field
+    /// already differs from the team file.
+    pub fn with_team(mut self, name: String, adjusted: bool) -> Self {
+        self.team = Some(TeamOrigin { name, adjusted });
         self
-    }
-
-    fn read_only(&self) -> bool {
-        self.team.as_ref().is_some_and(|(_, read_only)| *read_only)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -539,6 +549,16 @@ impl ConnectionForm {
 
     fn error(&self, field: Field) -> Option<&str> {
         self.errors.iter().find(|(f, _)| *f == field).map(|(_, text)| text.as_str())
+    }
+
+    /// The connection as it was when the editor opened.
+    pub fn initial(&self) -> &Connection {
+        &self.initial.connection
+    }
+
+    /// The id of the connection being edited.
+    pub fn id(&self) -> &str {
+        &self.initial.connection.id
     }
 
     /// The group the connection had when the editor opened.
@@ -586,6 +606,7 @@ impl ConnectionForm {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
+        runtime: &Handle,
         folders: &[(String, String)],
         credentials: &BTreeMap<String, GroupCredential>,
     ) -> FormResult {
@@ -603,7 +624,7 @@ impl ConnectionForm {
         let mut close = false;
         let modal =
             components::dialog_fixed(ctx, egui::Id::unique("connection-form"), style::DIALOG_WIDE, |ui| {
-                let title = if self.read_only() {
+                let title = if self.team.is_some() {
                     t!("team-form-title")
                 } else if self.is_new {
                     t!("catalog-form-new")
@@ -628,7 +649,10 @@ impl ConnectionForm {
                 let mut child = ui.new_child(
                     egui::UiBuilder::new().max_rect(pane).layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                self.pane_ui(&mut child, folders, pane);
+                self.pane_ui(&mut child, runtime, folders, pane);
+                if std::mem::take(&mut self.revert) {
+                    result = FormResult::Revert;
+                }
                 ui.allocate_rect(body, Sense::hover());
                 if message {
                     result = self.message_ui(ui);
@@ -638,7 +662,7 @@ impl ConnectionForm {
                 }
             });
         let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.is_none());
-        if enter && typing && matches!(result, FormResult::Open) && !self.unsaved && !self.read_only() {
+        if enter && typing && matches!(result, FormResult::Open) && !self.unsaved {
             result = self.save(false);
         }
         // A click on the veil does not close a form, only Esc and the X do.
@@ -675,7 +699,13 @@ impl ConnectionForm {
         }
     }
 
-    fn pane_ui(&mut self, ui: &mut egui::Ui, folders: &[(String, String)], rect: egui::Rect) {
+    fn pane_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        runtime: &Handle,
+        folders: &[(String, String)],
+        rect: egui::Rect,
+    ) {
         egui::ScrollArea::vertical()
             .id_salt("editor-pane")
             .max_height(rect.height())
@@ -686,21 +716,30 @@ impl ConnectionForm {
                     .show(ui, |ui| {
                         ui.set_width(rect.width() - 2.0 * style::SPACE_6);
                         ui.spacing_mut().item_spacing = vec2(style::SPACE_2, style::SPACE_4);
-                        if let Some((team, read_only)) = &self.team {
-                            let (icon, text) = if *read_only {
-                                (Icon::Lock, t!("team-form-ro", team = team.as_str()))
+                        if let Some(team) = &self.team {
+                            let team_name = team.name.as_str();
+                            if team.adjusted {
+                                components::note_box(
+                                    ui,
+                                    Icon::Edit,
+                                    &t!("team-form-adjusted", team = team_name),
+                                );
+                                let revert = components::button(t!("team-form-revert")).icon(Icon::Refresh);
+                                self.revert |= ui.add(revert).clicked();
                             } else {
-                                (Icon::Users, t!("team-form-rw", team = team.as_str()))
-                            };
-                            components::note_box(ui, icon, &text);
+                                components::note_box(
+                                    ui,
+                                    Icon::Lock,
+                                    &t!("team-form-local", team = team_name),
+                                );
+                            }
                         }
-                        // The `fieldset disabled` of the mockup: the data shows, nothing edits.
-                        ui.add_enabled_ui(!self.read_only(), |ui| match self.pane {
+                        match self.pane {
                             Pane::General => self.general_ui(ui, folders),
-                            Pane::Ssh => self.ssh_ui(ui, folders),
+                            Pane::Ssh => self.ssh_ui(ui, runtime, folders),
                             Pane::Ports => self.ports_ui(ui),
-                            Pane::Vnc => self.vnc_ui(ui),
-                        });
+                            Pane::Vnc => self.vnc_ui(ui, runtime),
+                        }
                     });
             });
     }
@@ -771,16 +810,19 @@ impl ConnectionForm {
                     Some((_, label)) => label.clone(),
                     None => folder.clone(),
                 };
-                egui::ComboBox::from_id_salt("editor-folder")
-                    .selected_text(shown)
-                    .width(ui.available_width())
-                    .height(f32::INFINITY)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(folder, String::new(), t!("editor-no-group"));
-                        for (path, label) in folders {
-                            ui.selectable_value(folder, path.clone(), label);
-                        }
-                    });
+                // The group of a team connection is the team's.
+                ui.add_enabled_ui(self.team.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("editor-folder")
+                        .selected_text(shown)
+                        .width(ui.available_width())
+                        .height(f32::INFINITY)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(folder, String::new(), t!("editor-no-group"));
+                            for (path, label) in folders {
+                                ui.selectable_value(folder, path.clone(), label);
+                            }
+                        });
+                });
                 ui.end_row();
                 self.text_row(ui, &t!("catalog-form-tags"), None, false, |draft| {
                     egui::TextEdit::singleline(&mut draft.tags)
@@ -825,7 +867,7 @@ impl ConnectionForm {
         });
     }
 
-    fn ssh_ui(&mut self, ui: &mut egui::Ui, folders: &[(String, String)]) {
+    fn ssh_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, folders: &[(String, String)]) {
         if let Some((group, credential)) = self.group_credential() {
             let label = folders
                 .iter()
@@ -865,7 +907,7 @@ impl ConnectionForm {
                     components::form_hint(ui, &t!("editor-password-vault"));
                 }
                 Auth::Key => {
-                    self.key_file_row(ui);
+                    self.key_file_row(ui, runtime);
                     let hint = if self.is_new { t!("editor-passphrase-hint") } else { saved_hint.clone() };
                     secret_row(ui, &t!("editor-key-passphrase"), &mut self.secrets[2], &hint);
                 }
@@ -951,20 +993,27 @@ impl ConnectionForm {
             });
     }
 
-    /// "Arquivo da chave" with "Escolher…", which lists the private keys
-    /// of the keys folder.
-    fn key_file_row(&mut self, ui: &mut egui::Ui) {
+    /// "Arquivo da chave" with "Procurar…" and "Escolher…", which lists the
+    /// private keys of the keys folder.
+    fn key_file_row(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         components::form_label(ui, &t!("editor-key-file"));
         let error = self.error(Field::KeyFile).map(str::to_string);
         ui.horizontal(|ui| {
             let pick_width = 87.0;
-            let edit = egui::TextEdit::singleline(&mut self.draft.key_file)
-                .hint_text(
-                    egui::RichText::new(t!("editor-key-file-hint")).font(style::monospace(style::TEXT_BODY)),
-                )
-                .font(style::monospace(style::TEXT_BODY))
-                .desired_width(ui.available_width() - pick_width - style::SPACE_2);
-            let response = components::form_field(ui, edit, error.is_some());
+            let room = vec2(ui.available_width() - pick_width - style::SPACE_2, style::CONTROL_HEIGHT);
+            let response = ui
+                .allocate_ui(room, |ui| {
+                    components::path_field(
+                        ui,
+                        runtime,
+                        "editor-key-file",
+                        &mut self.draft.key_file,
+                        PathPick::File(&[]),
+                        Some(&t!("editor-key-file-hint")),
+                        error.is_some(),
+                    )
+                })
+                .inner;
             self.focus_and_clear(&response, Some(Field::KeyFile), false);
             let keys = private_keys();
             let pick = ui.add_enabled(!keys.is_empty(), components::button(t!("editor-key-pick")));
@@ -1161,7 +1210,7 @@ impl ConnectionForm {
         }
     }
 
-    fn vnc_ui(&mut self, ui: &mut egui::Ui) {
+    fn vnc_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         let saved_hint = if self.is_new { String::new() } else { t!("catalog-form-saved-hint") };
         let uses_ssh = self.draft.connection.services.uses_ssh_login();
         components::form_grid(ui, "editor-vnc", |ui| {
@@ -1176,11 +1225,18 @@ impl ConnectionForm {
                     .desired_width(f32::INFINITY)
             });
             secret_row(ui, &t!("catalog-form-password"), &mut self.secrets[0], &saved_hint);
-            self.text_row(ui, &t!("editor-vnc-ca"), None, false, |draft| {
-                egui::TextEdit::singleline(&mut draft.connection.vnc.ca_file)
-                    .hint_text(t!("editor-vnc-ca-hint"))
-                    .desired_width(f32::INFINITY)
-            });
+            components::form_label(ui, &t!("editor-vnc-ca"));
+            let response = components::path_field(
+                ui,
+                runtime,
+                "editor-vnc-ca",
+                &mut self.draft.connection.vnc.ca_file,
+                PathPick::File(CERTIFICATES),
+                Some(&t!("editor-vnc-ca-hint")),
+                false,
+            );
+            self.focus_and_clear(&response, None, false);
+            ui.end_row();
             if let Some(group) = self.credential_group() {
                 let label = group.replace('/', " / ");
                 if !uses_ssh {
@@ -1510,6 +1566,8 @@ pub struct GroupCredentialForm {
     forwards: String,
     /// The first line of `forwards` that does not read, from 1.
     bad_forward: Option<usize>,
+    /// Not edited here; kept as the catalog file has it.
+    host_keys: Option<crate::prefs::HostKeys>,
     existed: bool,
     hops: Vec<Hop>,
     inheriting: usize,
@@ -1540,6 +1598,7 @@ impl GroupCredentialForm {
                 .collect::<Vec<_>>()
                 .join("\n"),
             bad_forward: None,
+            host_keys: credential.host_keys,
             existed: saved.is_some(),
             hops: Hop::list(&catalog.connections, ""),
             inheriting: catalog.connections.iter().filter(|c| c.inherit && c.in_folder(group)).count(),
@@ -1551,7 +1610,7 @@ impl GroupCredentialForm {
         &self.group
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> GroupCredentialResult {
+    pub fn show(&mut self, ctx: &egui::Context, runtime: &Handle) -> GroupCredentialResult {
         let mut result = GroupCredentialResult::Open;
         let title = t!("group-credential-title", group = self.label.as_str());
         let response = components::dialog(ctx, egui::Id::unique("group-credential"), style::DIALOG_M, |ui| {
@@ -1602,15 +1661,13 @@ impl GroupCredentialForm {
                         }
                         Auth::Key => {
                             components::form_label(ui, &t!("editor-key-file"));
-                            components::form_field(
+                            components::path_field(
                                 ui,
-                                egui::TextEdit::singleline(&mut self.key_file)
-                                    .hint_text(
-                                        egui::RichText::new(t!("editor-key-file-hint"))
-                                            .font(style::monospace(style::TEXT_BODY)),
-                                    )
-                                    .font(style::monospace(style::TEXT_BODY))
-                                    .desired_width(f32::INFINITY),
+                                runtime,
+                                "group-credential-key",
+                                &mut self.key_file,
+                                PathPick::File(&[]),
+                                Some(&t!("editor-key-file-hint")),
                                 false,
                             );
                             ui.end_row();
@@ -1719,6 +1776,7 @@ impl GroupCredentialForm {
                             .then(|| PathBuf::from(self.key_file.trim())),
                         jump: self.jump.clone(),
                         forwards: forwards.unwrap_or_default(),
+                        host_keys: self.host_keys,
                     };
                     let ssh_password = (self.auth == Auth::Password && !self.password.is_empty())
                         .then(|| self.password.clone());
@@ -2164,6 +2222,7 @@ mod tests {
                 key_file: Some("~/.ssh/filial117".into()),
                 jump: String::new(),
                 forwards: Vec::new(),
+                host_keys: None,
             },
         )]);
         let mut form = ConnectionForm::new(connection, true, &[]);
@@ -2270,10 +2329,13 @@ mod tests {
         let (state, _) = vnc_test("RFB 004.001", &[2, 13, 128]);
         assert_eq!(state, ProbeState::Failed(crate::failure::proprietary_security(&[13, 128])));
 
+        // TightVNC 1.3 offers its own type alone.
         let (state, _) = vnc_test("RFB 003.008", &[1, 16]);
+        assert_eq!(state, ProbeState::Answered(t!("editor-test-answered", server = "RFB 3.8")));
+        let (state, _) = vnc_test("RFB 003.008", &[1, 17]);
         assert_eq!(
             state,
-            ProbeState::Failed(t!("editor-test-no-security", server = "RFB 3.8", types = "16"))
+            ProbeState::Failed(t!("editor-test-no-security", server = "RFB 3.8", types = "17"))
         );
 
         let (state, written) = vnc_test("RFB 003.003", &[0, 0, 0, 0, 0, 0, 0, 4, b'b', b'u', b's', b'y']);

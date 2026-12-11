@@ -1,80 +1,43 @@
-//! Team catalogs: a catalog TOML in a shared folder or a git repository,
-//! or a spreadsheet (CSV) kept elsewhere, read-only,
-//! shown in the sidebar under groups prefixed with `@<id>/`. Synced only
-//! when the user asks. Passwords never travel: `Connection` has no field
-//! for them, and unknown fields of the shared file are dropped on read.
+//! Team catalogs: a catalog TOML, as "Exportar catálogo" writes it, read
+//! from an `http(s)://` address or a path (local or of the network) and
+//! shown in the sidebar under groups prefixed with `@<id>/`. The app never
+//! writes the team file: whoever keeps it publishes it. Synced when the
+//! app opens and when the user asks.
 //!
 //! Each team keeps, under `teams/<id>/` of the configuration folder,
-//! `local.toml` (the copy shown, with the user's edits and favorites),
-//! `base.toml` (the shared file as of the last sync, for the three-way
-//! merge) and, for git, `repo/` (a clone driven by the system `git`, which
-//! already has the user's credentials).
+//! `local.toml` (the copy shown, with what this person changed here) and
+//! `base.toml` (the team file as of the last sync). A field that differs
+//! between the two was changed here and keeps its value at the next sync.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, Catalog, Connection, FOLDER_SEPARATOR};
 use crate::i18n::t;
 
-/// The file read from and written to a team git repository.
-pub const REPO_FILE: &str = "catalog.toml";
-/// Group of the team connections the shared file leaves without one, as
+/// Group of the team connections the team file leaves without one, as
 /// `addTeam` of the mockup.
 pub const DEFAULT_GROUP: &str = "Geral";
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    #[default]
-    Folder,
-    Git,
-    /// A CSV kept by an inventory or a spreadsheet, read as the import
-    /// reads it. Always read-only: the app never writes the sheet.
-    Csv,
-    /// A CSV or JSON list served at an HTTPS address, read-only as a sheet.
-    Url,
-    /// The CSV or JSON printed by a command or script of this machine,
-    /// read-only as a sheet.
-    Command,
-}
-
-impl Kind {
-    /// A list kept elsewhere (an inventory, a spreadsheet, a script): read
-    /// only, with a preview of the changes before they apply.
-    pub fn is_sheet(self) -> bool {
-        matches!(self, Self::Csv | Self::Url | Self::Command)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// "Somente leitura": nothing of it changes here but the favorites.
-    Ro,
-    /// "Pode editar": edits go to everyone at the next sync.
-    Rw,
-}
 
 #[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub id: String,
     pub name: String,
-    pub kind: Kind,
-    /// Path of the TOML or CSV file, or the URL or path of the git
-    /// repository.
+    /// `http(s)://` address or path of the team file.
     #[serde(rename = "src")]
     pub source: String,
-    pub mode: Mode,
     /// Unix seconds of the last sync that ended well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced: Option<u64>,
+    /// `kind` of the teams of Trinect 1.0. Of those, only `folder` read a
+    /// catalog TOML; the others (`git`, `csv`, `url`, `command`) are
+    /// removed when the app opens.
+    #[serde(default, rename = "kind", skip_serializing)]
+    legacy_kind: Option<String>,
     /// `local.toml` did not load at startup. The team then has no
-    /// connections here, so it is neither written, synced nor edited: an
-    /// empty copy would read, at the next sync, as every team connection
-    /// deleted here.
+    /// connections here, so it is neither written nor synced: an empty
+    /// copy would read, at the next sync, as every change made here gone.
     #[serde(skip)]
     pub unloaded: bool,
 }
@@ -83,21 +46,25 @@ pub struct Source {
 /// windows comparing their team lists must not see it as a change.
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
-        (&self.id, &self.name, self.kind, &self.source, self.mode, self.synced)
-            == (&other.id, &other.name, other.kind, &other.source, other.mode, other.synced)
+        (&self.id, &self.name, &self.source, self.synced, &self.legacy_kind)
+            == (&other.id, &other.name, &other.source, other.synced, &other.legacy_kind)
     }
 }
 
 impl Source {
-    /// Nothing of it changes here but the favorites: a read-only team, or
-    /// one whose `local.toml` did not load.
-    pub fn read_only(&self) -> bool {
-        self.mode == Mode::Ro || self.kind.is_sheet() || self.unloaded
+    pub fn new(id: String, name: String, source: String) -> Self {
+        Self { id, name, source, synced: None, legacy_kind: None, unloaded: false }
     }
 
     /// `@id`, the root of its groups in the app catalog.
     pub fn root(&self) -> String {
         format!("@{}", self.id)
+    }
+
+    /// A team of Trinect 1.0 read from git, a sheet, a list at an address
+    /// or a command, sources this version no longer reads.
+    pub fn is_legacy(&self) -> bool {
+        self.legacy_kind.as_deref().is_some_and(|kind| kind != "folder")
     }
 }
 
@@ -106,7 +73,8 @@ pub fn team_id(folder: &str) -> Option<&str> {
     folder.strip_prefix('@').map(|rest| rest.split(FOLDER_SEPARATOR).next().unwrap_or(rest))
 }
 
-/// `@n2/Filial Norte` as `Filial Norte`, the path inside the team file.
+/// `@n2/Filial Norte` as `Filial Norte`, the path inside the team file;
+/// `@n2` alone, the root of the team, as the empty path.
 pub fn inner_folder(folder: &str) -> &str {
     match folder.strip_prefix('@') {
         Some(rest) => rest.split_once(FOLDER_SEPARATOR).map_or("", |(_, inner)| inner),
@@ -114,19 +82,155 @@ pub fn inner_folder(folder: &str) -> &str {
     }
 }
 
+/// Where a connection of the team file lands: one at the root of the file
+/// goes to `DEFAULT_GROUP`, since `@id` alone is the head of the team.
 fn prefixed(id: &str, folder: &str) -> String {
     let folder = if folder.is_empty() { DEFAULT_GROUP } else { folder };
     format!("@{id}{FOLDER_SEPARATOR}{folder}")
 }
 
-/// The connection as it goes to the team: the favorite and the last use
+/// Where a group setting or a command scope of the team file lands: the
+/// root of the file is `@id`, which holds every group of the team.
+fn scoped(id: &str, folder: &str) -> String {
+    if folder.is_empty() { format!("@{id}") } else { format!("@{id}{FOLDER_SEPARATOR}{folder}") }
+}
+
+/// Start of the vault id of a group credential a person set on a group of
+/// a team, apart from the ids the team file brings.
+const OWN_CREDENTIAL: &str = "own-";
+
+pub fn own_credential_id() -> String {
+    format!("{OWN_CREDENTIAL}{}", catalog::new_id())
+}
+
+/// A group credential set here, not one of the team file.
+pub fn is_own_credential(credential: &catalog::GroupCredential) -> bool {
+    credential.id.starts_with(OWN_CREDENTIAL)
+}
+
+/// The id a group credential of the file of team `team` takes here: the
+/// file comes from someone else, and the same id in a catalog of here, as
+/// that of whoever published it, would have its passwords written over.
+pub fn credential_id(team: &str, id: &str) -> String {
+    format!("{team}-{id}")
+}
+
+/// The connection as the team file has it: the favorite and the last use
 /// are of each person.
 pub fn shared(connection: &Connection) -> Connection {
     Connection { favorite: false, last_used: None, ..connection.clone() }
 }
 
-fn shared_catalog(part: &Catalog) -> Catalog {
-    Catalog { connections: part.connections.iter().map(shared).collect(), ..part.clone() }
+/// The connection as a person may adjust it here: favorite and last use
+/// are always of each person, and a connection that inherits takes its
+/// login from the credential of its group, which may be one set here.
+fn adjustable(connection: &Connection) -> Connection {
+    let mut adjustable = shared(connection);
+    if adjustable.inherit && !adjustable.inherited_vaults.is_empty() {
+        adjustable.ssh.user.clear();
+        adjustable.ssh.key_file = None;
+        adjustable.ssh.jump.clear();
+    }
+    // Worked out from the group credentials, which may be one set here.
+    adjustable.inherited_vaults.clear();
+    adjustable.group_forwards.clear();
+    adjustable.group_host_keys = None;
+    adjustable
+}
+
+/// Connection `id` of `local` (the copy here, as `part` gives it) has a
+/// field changed here that differs from `base`, the team file of the last
+/// sync: "ajustada localmente".
+pub fn adjusted(base: &Catalog, local: &Catalog, id: &str) -> bool {
+    match (base.get(id), local.get(id)) {
+        (Some(team), Some(mine)) => adjustable(team) != adjustable(mine),
+        _ => false,
+    }
+}
+
+/// Connection `id` as the team file of the last sync has it, where
+/// `current` shows it: "Voltar ao da equipe". Favorite and last use stay.
+pub fn reverted(base: &Catalog, current: &Connection) -> Option<Connection> {
+    let team = base.get(&current.id)?;
+    Some(Connection {
+        folder: current.folder.clone(),
+        favorite: current.favorite,
+        last_used: current.last_used,
+        ..team.clone()
+    })
+}
+
+/// The personal connections with the host and ports of a connection of
+/// team `team`, each with that one: offered to leave when one joins the
+/// team. Two containers on one host differ by the port; none when the
+/// team has more than one such connection.
+pub fn duplicates(catalog: &Catalog, team: &str) -> Vec<(String, String)> {
+    let theirs: Vec<&Connection> =
+        catalog.connections.iter().filter(|connection| team_id(&connection.folder) == Some(team)).collect();
+    catalog
+        .connections
+        .iter()
+        .filter(|mine| team_id(&mine.folder).is_none() && !mine.host.trim().is_empty())
+        .filter_map(|mine| {
+            let ports = |c: &Connection| (c.ssh.port, c.vnc.port);
+            let same: Vec<&Connection> = theirs
+                .iter()
+                .copied()
+                .filter(|team| team.host.trim().eq_ignore_ascii_case(mine.host.trim()))
+                .filter(|team| ports(team) == ports(mine))
+                .collect();
+            match same.as_slice() {
+                [found] => Some((mine.id.clone(), found.id.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Takes out the personal connections of `pairs` (see `duplicates`),
+/// their favorite and last use passing to the team connection, and the
+/// personal groups they leave empty, unless something else is kept for
+/// that group (a credential, a command, a publish). Returns the ids
+/// taken out.
+pub fn migrate(catalog: &mut Catalog, pairs: &[(String, String)]) -> Vec<String> {
+    let mut removed = Vec::new();
+    let mut left = std::collections::BTreeSet::new();
+    for (mine, theirs) in pairs {
+        let Some(personal) = catalog.get(mine).filter(|c| team_id(&c.folder).is_none()).cloned() else {
+            continue;
+        };
+        let Some(team) = catalog.connections.iter_mut().find(|c| c.id == *theirs) else { continue };
+        team.favorite |= personal.favorite;
+        team.last_used = team.last_used.max(personal.last_used);
+        catalog.remove(mine);
+        let mut folder = personal.folder.as_str();
+        while !folder.is_empty() {
+            left.insert(folder.to_string());
+            folder = folder.rsplit_once(FOLDER_SEPARATOR).map_or("", |(parent, _)| parent);
+        }
+        removed.push(mine.clone());
+    }
+    // Deepest first, so a parent sees its subgroups already gone.
+    let mut folders: Vec<String> = left.into_iter().collect();
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.matches(FOLDER_SEPARATOR).count()));
+    for folder in folders {
+        let within = |path: &str| catalog::is_within(path, &folder);
+        let kept = catalog.connections.iter().any(|c| c.in_folder(&folder))
+            || catalog.folders.iter().any(|path| *path != folder && within(path))
+            || catalog.folder_credentials.keys().any(|path| within(path))
+            || catalog.publish.keys().any(|path| within(path))
+            || catalog.commands.iter().any(|command| !command.scope.is_empty() && within(&command.scope));
+        if !kept {
+            catalog.delete_folder(&folder, "");
+        }
+    }
+    catalog.normalize();
+    removed
+}
+
+/// The team file as of the last sync.
+pub fn load_base(team_dir: &Path) -> Result<Catalog, String> {
+    Catalog::load(&team_dir.join("base.toml"))
 }
 
 /// The part of the app catalog that belongs to team `id`, with the paths
@@ -135,17 +239,23 @@ pub fn part(catalog: &Catalog, id: &str) -> Catalog {
     let mine = |folder: &str| team_id(folder) == Some(id);
     let mut part = Catalog {
         folders: catalog.folders.iter().filter(|f| mine(f)).map(|f| inner_folder(f).to_string()).collect(),
-        folder_colors: catalog
-            .folder_colors
-            .iter()
-            .filter(|(f, _)| mine(f))
-            .map(|(f, color)| (inner_folder(f).to_string(), color.clone()))
-            .collect(),
+        folder_colors: catalog.folder_colors.iter().filter(|(f, _)| mine(f)).map(inner).collect(),
+        folder_credentials: catalog.folder_credentials.iter().filter(|(f, _)| mine(f)).map(inner).collect(),
+        folder_sftp: catalog.folder_sftp.iter().filter(|(f, _)| mine(f)).map(inner).collect(),
         connections: catalog
             .connections
             .iter()
             .filter(|c| mine(&c.folder))
             .map(|c| Connection { folder: inner_folder(&c.folder).to_string(), ..c.clone() })
+            .collect(),
+        commands: catalog
+            .commands
+            .iter()
+            .filter(|command| mine(&command.scope))
+            .map(|command| catalog::SavedCommand {
+                scope: inner_folder(&command.scope).to_string(),
+                ..command.clone()
+            })
             .collect(),
         ..Catalog::default()
     };
@@ -153,13 +263,39 @@ pub fn part(catalog: &Catalog, id: &str) -> Catalog {
     part
 }
 
-/// Takes every group, color and connection of team `id` out of the app
-/// catalog.
+/// A group setting of the app catalog keyed by its path inside the team.
+fn inner<T: Clone>((folder, value): (&String, &T)) -> (String, T) {
+    (inner_folder(folder).to_string(), value.clone())
+}
+
+/// Takes every group, group setting, command and connection of team `id`
+/// out of the app catalog. "Abrir em Só ver" stays: it is of this person.
 pub fn detach(catalog: &mut Catalog, id: &str) {
     let mine = |folder: &str| team_id(folder) == Some(id);
     catalog.connections.retain(|c| !mine(&c.folder));
     catalog.folders.retain(|f| !mine(f));
     catalog.folder_colors.retain(|f, _| !mine(f));
+    catalog.folder_credentials.retain(|f, _| !mine(f));
+    catalog.folder_sftp.retain(|f, _| !mine(f));
+    catalog.commands.retain(|command| !mine(&command.scope));
+}
+
+/// The vault ids of the group credentials of team `id`, those of the team
+/// file and those set here, which leave with the team; an id also used
+/// outside the team stays.
+pub fn vault_ids(catalog: &Catalog, id: &str) -> Vec<String> {
+    let outside: Vec<&str> = catalog
+        .folder_credentials
+        .iter()
+        .filter(|(folder, _)| team_id(folder) != Some(id))
+        .map(|(_, credential)| credential.id.as_str())
+        .collect();
+    part(catalog, id)
+        .folder_credentials
+        .values()
+        .filter(|credential| !credential.id.is_empty() && !outside.contains(&credential.id.as_str()))
+        .map(catalog::GroupCredential::vault_id)
+        .collect()
 }
 
 /// Puts `part` in the app catalog as team `id`, in place of what it had.
@@ -168,6 +304,15 @@ pub fn attach(catalog: &mut Catalog, id: &str, part: &Catalog) {
     detach(catalog, id);
     catalog.folders.extend(part.folders.iter().map(|f| prefixed(id, f)));
     catalog.folder_colors.extend(part.folder_colors.iter().map(|(f, c)| (prefixed(id, f), c.clone())));
+    catalog
+        .folder_credentials
+        .extend(part.folder_credentials.iter().map(|(f, c)| (scoped(id, f), c.clone())));
+    catalog.folder_sftp.extend(part.folder_sftp.iter().map(|(f, s)| (scoped(id, f), s.clone())));
+    catalog.commands.extend(
+        part.commands
+            .iter()
+            .map(|command| catalog::SavedCommand { scope: scoped(id, &command.scope), ..command.clone() }),
+    );
     for connection in &part.connections {
         if catalog.get(&connection.id).is_none() {
             catalog
@@ -178,83 +323,29 @@ pub fn attach(catalog: &mut Catalog, id: &str, part: &Catalog) {
     catalog.normalize();
 }
 
-/// A connection changed here and in the team since the last sync; `None`
-/// is a deletion.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Conflict {
-    pub id: String,
-    pub mine: Option<Connection>,
-    pub theirs: Option<Connection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Merge {
-    /// The new local copy, with "mine" wherever there is a conflict.
-    pub merged: Catalog,
-    pub conflicts: Vec<Conflict>,
-}
-
-/// Three-way merge by connection id. `base` is the shared file as of the
-/// last sync, `local` the copy here and `remote` the shared file now. A
-/// read-only team takes `remote` as it is. The favorite and the last use
-/// stay those of `local` and never count as a change.
-pub fn merge(base: &Catalog, local: &Catalog, remote: &Catalog, mode: Mode) -> Merge {
-    let personal: BTreeMap<&str, &Connection> =
-        local.connections.iter().map(|c| (c.id.as_str(), c)).collect();
-    let keep_personal = |connection: Connection| match personal.get(connection.id.as_str()) {
-        Some(mine) => Connection { favorite: mine.favorite, last_used: mine.last_used, ..connection },
-        None => connection,
-    };
-    if mode == Mode::Ro {
-        let mut merged = remote.clone();
-        merged.connections = remote.connections.iter().cloned().map(keep_personal).collect();
-        merged.normalize();
-        return Merge { merged, conflicts: Vec::new() };
+/// The team file `remote` as it shows here. Which connections, groups and
+/// commands exist comes from the team; a field of a connection that
+/// differs between `local` (the copy here) and `base` (the team file at
+/// the last sync) was changed here and keeps the value of here, and so
+/// does a group credential set here. The favorite and the last use are
+/// always of here.
+pub fn merge(base: &Catalog, local: &Catalog, remote: &Catalog) -> Catalog {
+    let mut merged = remote.clone();
+    for connection in &mut merged.connections {
+        let Some(mine) = local.get(&connection.id) else { continue };
+        if let Some(old) = base.get(&connection.id) {
+            *connection = catalog::merge_connection(&shared(old), &shared(mine), connection);
+        }
+        connection.favorite = mine.favorite;
+        connection.last_used = mine.last_used;
     }
-    let find = |catalog: &Catalog, id: &str| catalog.get(id).map(shared);
-    let mut ids: Vec<&str> = remote.connections.iter().map(|c| c.id.as_str()).collect();
-    for connection in &local.connections {
-        if !ids.contains(&connection.id.as_str()) {
-            ids.push(&connection.id);
+    for (group, mine) in &local.folder_credentials {
+        if base.folder_credentials.get(group) != Some(mine) {
+            merged.folder_credentials.insert(group.clone(), mine.clone());
         }
     }
-    let mut connections = Vec::new();
-    let mut conflicts = Vec::new();
-    for id in ids {
-        let (b, l, r) = (find(base, id), find(local, id), find(remote, id));
-        let chosen = if l == b || l == r {
-            r
-        } else if r == b {
-            l
-        } else {
-            conflicts.push(Conflict { id: id.to_string(), mine: l.clone(), theirs: r });
-            l
-        };
-        connections.extend(chosen.map(keep_personal));
-    }
-    let set = |catalog: &Catalog| catalog.folders.iter().cloned().collect::<BTreeSet<_>>();
-    let (base_folders, local_folders) = (set(base), set(local));
-    let mut folders = set(remote);
-    folders.extend(local_folders.difference(&base_folders).cloned());
-    folders.retain(|f| local_folders.contains(f) || !base_folders.contains(f));
-    let mut folder_colors = remote.folder_colors.clone();
-    for (folder, color) in &local.folder_colors {
-        if base.folder_colors.get(folder) != Some(color) {
-            folder_colors.insert(folder.clone(), color.clone());
-        }
-    }
-    let mut merged = Catalog {
-        folders: folders.into_iter().collect(),
-        folder_colors,
-        folder_credentials: Default::default(),
-        folder_sftp: Default::default(),
-        view_only_folders: Default::default(),
-        connections,
-        commands: remote.commands.clone(),
-        teams: Vec::new(),
-    };
     merged.normalize();
-    Merge { merged, conflicts }
+    merged
 }
 
 /// Where a team keeps its files in the configuration folder.
@@ -263,8 +354,7 @@ pub fn dir(config_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// A missing `local.toml` is rebuilt from `base.toml`, the team file as of
-/// the last sync: an empty copy would read, at the next sync, as every
-/// team connection deleted here.
+/// the last sync.
 pub fn load_local(team_dir: &Path) -> Result<Catalog, String> {
     let local = local_path(team_dir);
     if !local.exists() {
@@ -283,80 +373,83 @@ pub fn open_local(team_dir: &Path) -> Result<(catalog::Store<Catalog>, Catalog),
     catalog::Store::read(local_path(team_dir), |_| load_local(team_dir))
 }
 
-/// Writes the shared file a sync settled on as the base of the next merge.
-/// The interface calls it after `local.toml` holds the sync's result: a
-/// base ahead of the local copy would read, at the next sync, the
-/// connections that came from the team as deleted here.
+/// Writes the team file a sync read as the base of the next merge. The
+/// interface calls it after `local.toml` holds the sync's result: a base
+/// ahead of the local copy would read, at the next sync, the fields that
+/// came from the team as changed here.
 pub fn save_base(team_dir: &Path, synced: &Synced) -> Result<(), String> {
-    match &synced.base {
-        Some(base) => base.save(&team_dir.join("base.toml")),
-        None => Ok(()),
-    }
+    synced.base.save(&team_dir.join("base.toml"))
 }
 
-/// What one sync did, sent back to the interface.
+/// What one sync read, sent back to the interface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Synced {
-    pub merge: Merge,
-    /// Connections that came or changed from the team.
-    pub received: usize,
-    /// The shared file was written (and pushed, for git).
-    pub published: bool,
-    /// The new `base.toml`, for `save_base`; none while conflicts wait.
-    pub base: Option<Catalog>,
+    /// The new local copy.
+    pub merged: Catalog,
+    /// The team file as read, the new `base.toml`, for `save_base`.
+    pub base: Catalog,
+    /// The sealed group passwords of the team file.
+    pub locked: Option<crate::team_seal::Locked>,
+    /// What became of them, once the caller tried the vault.
+    pub unlock: Option<crate::team_seal::Unlock>,
 }
 
-/// Reads the shared file, merges it with `local` and, when the team may be
-/// edited and something of here is new, writes it back. Nothing is written
-/// while there is a conflict: the interface asks first and syncs again.
-/// `local.toml` and `base.toml` are left to the interface: this runs while
-/// the user may edit the team, and a write here would drop that edit.
+/// Reads the team file and merges it with `local`. `local.toml` and
+/// `base.toml` are left to the interface: this runs while the user may
+/// change the team copy, and a write here would drop that change.
 pub fn sync(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
-    sync_with(source, team_dir, local, || {})
+    let base = load_base(team_dir)?;
+    let (remote, locked) = fetch(&source.id, &source.source)?;
+    Ok(Synced { merged: merge(&base, local, &remote), base: remote, locked, unlock: None })
 }
 
-/// Times a sync merges again because someone else wrote the shared file
-/// between the read and the write here.
-const SYNC_ATTEMPTS: usize = 5;
+/// The source is read over HTTP, not as a path.
+fn is_address(source: &str) -> bool {
+    let lower = source.trim().to_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
 
-/// `sync`, calling `before_publish` right before the shared file is
-/// written, where a test plays the other person.
-fn sync_with(
-    source: &Source,
-    team_dir: &Path,
-    local: &Catalog,
-    mut before_publish: impl FnMut(),
-) -> Result<Synced, String> {
-    let base = Catalog::load(&team_dir.join("base.toml"))?;
-    for _ in 0..SYNC_ATTEMPTS {
-        let (remote, seen) = fetch(source, team_dir, &base)?;
-        let mode = if source.read_only() { Mode::Ro } else { source.mode };
-        let merge = merge(&base, local, &remote, mode);
-        let received = merge
-            .merged
-            .connections
-            .iter()
-            .filter(|c| local.get(&c.id).map(shared).as_ref() != Some(&shared(c)))
-            .count();
-        if !merge.conflicts.is_empty() {
-            return Ok(Synced { merge, received, published: false, base: None });
-        }
-        let outgoing = shared_catalog(&merge.merged);
-        let published = !source.read_only() && outgoing != shared_catalog(&remote);
-        if published {
-            before_publish();
-            if !publish(source, team_dir, &outgoing, seen.as_deref())? {
-                continue;
-            }
-        }
-        return Ok(Synced { merge, received, published, base: Some(outgoing) });
+/// The team file at `source`, without what is of each person, and its
+/// sealed passwords. A file that is not there is an error, never an empty
+/// team: a share not mounted would read as every team connection gone.
+fn fetch(team: &str, source: &str) -> Result<(Catalog, Option<crate::team_seal::Locked>), String> {
+    let text = if is_address(source) {
+        crate::http::get_text(source.trim())?
+    } else {
+        let file = catalog::expand_home(source);
+        std::fs::read_to_string(&file).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("{}: {}", file.display(), t!("team-file-missing")),
+            _ => format!("{}: {error}", file.display()),
+        })?
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    // A file being written at this moment reads empty: not an empty team.
+    if text.trim().is_empty() {
+        return Err(format!("{}: {}", source.trim(), t!("team-file-empty")));
     }
-    Err(format!("{}: {}", source.source, t!("team-file-busy")))
+    let mut remote = Catalog::from_toml(text).map_err(|error| format!("{}: {error}", source.trim()))?;
+    let locked = crate::team_seal::Locked::read(Some(team), text)
+        .map_err(|error| format!("{}: {error}", source.trim()))?;
+    remote.teams.clear();
+    remote.view_only_folders.clear();
+    remote.publish.clear();
+    for credential in remote.folder_credentials.values_mut() {
+        credential.id = credential_id(team, &credential.id);
+    }
+    remote.connections = remote.connections.iter().map(shared).collect();
+    // As `attach` shows them, so the copy here and the file compare the
+    // same folder.
+    for connection in &mut remote.connections {
+        if connection.folder.is_empty() {
+            connection.folder = DEFAULT_GROUP.to_string();
+        }
+    }
+    remote.normalize();
+    Ok((remote, locked))
 }
 
-/// What a sync of a list kept elsewhere would change here, by connection
-/// name, for the preview before it applies. Favorites and last use are of
-/// each person and never count.
+/// What a sync changed here, by connection name, for the notice after it.
+/// Favorites and last use are of each person and never count.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Changes {
     pub added: Vec<String>,
@@ -390,299 +483,10 @@ pub fn changes(before: &Catalog, after: &Catalog) -> Changes {
     found
 }
 
-/// After a conflict, the team version becomes the base for these ids, so
-/// the next merge keeps whatever the user chose for each.
-pub fn settle(team_dir: &Path, conflicts: &[Conflict]) -> Result<(), String> {
-    let path = team_dir.join("base.toml");
-    let mut base = Catalog::load(&path)?;
-    for conflict in conflicts {
-        base.remove(&conflict.id);
-        if let Some(theirs) = &conflict.theirs {
-            base.connections.push(theirs.clone());
-        }
-    }
-    base.save(&path)
-}
-
-/// The shared file and, for a folder, its text as read (`None` when there
-/// is none yet), to tell at the write whether someone else changed it.
-fn fetch(source: &Source, team_dir: &Path, base: &Catalog) -> Result<(Catalog, Option<String>), String> {
-    let (mut remote, seen) = match source.kind {
-        Kind::Folder => {
-            let file = Path::new(&source.source);
-            match std::fs::read_to_string(file) {
-                Ok(text) => {
-                    let remote =
-                        Catalog::from_toml(&text).map_err(|error| format!("{}: {error}", file.display()))?;
-                    (remote, Some(text))
-                }
-                // Only an editable team never synced with connections may
-                // start the file. Otherwise a share not mounted would read
-                // as every team connection deleted.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && source.mode == Mode::Rw
-                        && base.connections.is_empty() =>
-                {
-                    (Catalog::default(), None)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {}", file.display(), t!("team-file-missing")));
-                }
-                Err(error) => return Err(format!("{}: {error}", file.display())),
-            }
-        }
-        Kind::Git => {
-            pull(&source.source, &team_dir.join("repo"))?;
-            (Catalog::load(&team_dir.join("repo").join(REPO_FILE))?, None)
-        }
-        Kind::Csv => {
-            let file = catalog::expand_home(&source.source);
-            let table = crate::import::read_csv(&file)?;
-            (sheet_catalog(&table).map_err(|error| format!("{}: {error}", file.display()))?, None)
-        }
-        Kind::Url => {
-            let text = crate::http::get_text(&source.source)?;
-            (sheet_text(&text).map_err(|error| format!("{}: {error}", source.source))?, None)
-        }
-        Kind::Command => {
-            let text = run_command(&source.source)?;
-            (sheet_text(&text).map_err(|error| format!("{}: {error}", source.source))?, None)
-        }
-    };
-    remote.teams.clear();
-    Ok((remote, seen))
-}
-
-/// A list as text: JSON when it starts as JSON, CSV otherwise.
-fn sheet_text(text: &str) -> Result<Catalog, String> {
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        sheet_catalog(&json_table(trimmed)?)
-    } else {
-        sheet_catalog(&crate::import::parse_csv(text))
-    }
-}
-
-/// A JSON list of machines as a sheet: an array of objects, or an object
-/// whose `connections`, `hosts` or `machines` holds one. Each key is a
-/// column, guessed as a CSV head is; numbers and booleans become text.
-fn json_table(text: &str) -> Result<crate::import::CsvTable, String> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let list = match &value {
-        serde_json::Value::Array(list) => list,
-        serde_json::Value::Object(object) => ["connections", "hosts", "machines"]
-            .iter()
-            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_array))
-            .ok_or_else(|| t!("team-json-no-list"))?,
-        _ => return Err(t!("team-json-no-list")),
-    };
-    let mut head: Vec<String> = Vec::new();
-    for row in list.iter().filter_map(serde_json::Value::as_object) {
-        for key in row.keys() {
-            if !head.contains(key) {
-                head.push(key.clone());
-            }
-        }
-    }
-    let cell = |value: Option<&serde_json::Value>| match value {
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(serde_json::Value::Null) | None => String::new(),
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_owned))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Some(other) => other.to_string(),
-    };
-    let rows = list
-        .iter()
-        .filter_map(serde_json::Value::as_object)
-        .map(|row| head.iter().map(|key| cell(row.get(key))).collect())
-        .collect();
-    Ok(crate::import::CsvTable { separator: ',', head, rows })
-}
-
-/// How long a list command may run before it is stopped.
-const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Runs the command line through the system shell and returns what it
-/// printed; a command that fails or runs past `COMMAND_TIMEOUT` is an
-/// error with what it wrote to stderr.
-fn run_command(line: &str) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", line]);
-        command
-    } else {
-        let mut command = Command::new("sh");
-        command.args(["-c", line]);
-        command
-    };
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{line}: {error}"))?;
-    // Read while it runs: a full pipe would stop the command.
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        stdout.read_to_end(&mut text).map(|_| text)
-    });
-    let err = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| format!("{line}: {error}"))? {
-            break status;
-        }
-        if started.elapsed() > COMMAND_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "{line}: {}",
-                t!("team-command-timeout", seconds = COMMAND_TIMEOUT.as_secs())
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let output =
-        out.join().map_err(|_| format!("{line}: stdout"))?.map_err(|error| format!("{line}: {error}"))?;
-    let errors = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().to_owned();
-    if !status.success() {
-        let code = status.code().map_or_else(|| "?".into(), |code| code.to_string());
-        return Err(format!("{line}: {}", t!("team-command-failed", code = code, error = errors.as_str())));
-    }
-    String::from_utf8(output).map_err(|_| format!("{line}: {}", t!("team-command-not-utf8")))
-}
-
-/// The connections of a sheet, its columns guessed from the head row as
-/// the import does. Each id comes from the host and the group, so a row
-/// keeps its favorite, passwords and thumbnail from one sync to the next
-/// while its name or ports change in the sheet.
-fn sheet_catalog(table: &crate::import::CsvTable) -> Result<Catalog, String> {
-    let fields: Vec<_> = table.head.iter().map(|name| crate::import::guess_field(name)).collect();
-    if !fields.contains(&crate::import::Field::Host) {
-        return Err(t!("team-csv-no-host"));
-    }
-    let entries = crate::import::csv_entries(table, &fields);
-    let (rows, _) = crate::import::plan(&entries, &Catalog::default());
-    let mut sheet = Catalog::default();
-    for row in &rows {
-        let mut connection = crate::import::row_connection(row);
-        connection.id = format!("csv-{:016x}", fnv1a(&format!("{}\0{}", row.host.to_lowercase(), row.group)));
-        connection.folder = catalog::clean_folder(&row.group);
-        if !connection.folder.is_empty() && !sheet.folders.contains(&connection.folder) {
-            sheet.folders.push(connection.folder.clone());
-        }
-        sheet.connections.push(connection);
-    }
-    sheet.normalize();
-    Ok(sheet)
-}
-
-/// FNV-1a, whose value does not change between Rust releases as the
-/// standard hasher may: the ids it makes are kept in `local.toml`.
-fn fnv1a(text: &str) -> u64 {
-    text.bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
-}
-
-/// Writes the shared file; `false`, writing nothing, when a shared folder
-/// no longer holds `seen`: a folder has no lock, so the write is checked
-/// against what was merged instead of erasing what someone else published.
-fn publish(source: &Source, team_dir: &Path, outgoing: &Catalog, seen: Option<&str>) -> Result<bool, String> {
-    match source.kind {
-        Kind::Folder => {
-            let file = Path::new(&source.source);
-            let now = match std::fs::read_to_string(file) {
-                Ok(text) => Some(text),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(format!("{}: {error}", file.display())),
-            };
-            if now.as_deref() != seen {
-                return Ok(false);
-            }
-            // Never creates the folder: a share not mounted would get a
-            // file of its own at the empty mount point.
-            catalog::replace_file(file, &outgoing.to_toml()).map(|()| true)
-        }
-        Kind::Git => {
-            let repo = team_dir.join("repo");
-            catalog::write_atomically(&repo.join(REPO_FILE), &outgoing.to_toml())?;
-            git(Some(&repo), &["add", REPO_FILE])?;
-            let mut commit = vec!["commit", "--quiet", "-m", "Update the team catalog from Trinect"];
-            if git(Some(&repo), &["config", "user.email"]).is_err() {
-                commit.splice(0..0, ["-c", "user.name=Trinect", "-c", "user.email=trinect@localhost"]);
-            }
-            git(Some(&repo), &commit)?;
-            git(Some(&repo), &["push", "--quiet"]).map(|_| true)
-        }
-        // `sync` never publishes a read-only team.
-        Kind::Csv | Kind::Url | Kind::Command => Ok(false),
-    }
-}
-
-/// Clones on the first sync; afterwards takes the remote branch as it is.
-/// The clone only ever holds the last pushed commit, so a push refused
-/// because someone pushed first is simply fetched again on the next sync.
-fn pull(url: &str, repo: &Path) -> Result<(), String> {
-    if !repo.join(".git").exists() {
-        if repo.exists() {
-            std::fs::remove_dir_all(repo).map_err(|error| format!("{}: {error}", repo.display()))?;
-        }
-        let target = repo.to_string_lossy();
-        return git(None, &["clone", "--quiet", url, &target]).map(drop);
-    }
-    git(Some(repo), &["fetch", "--quiet"])?;
-    // An empty remote has no branch yet: the file is created on the first
-    // push.
-    if git(Some(repo), &["rev-parse", "--verify", "--quiet", "@{u}"]).is_ok() {
-        git(Some(repo), &["reset", "--hard", "--quiet", "@{u}"])?;
-    }
-    Ok(())
-}
-
-/// Runs the system `git`, never waiting for a password on the terminal.
-fn git(repo: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    // The app has no console on Windows: git would open one of its own.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(
-        &mut command,
-        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-    );
-    if let Some(repo) = repo {
-        command.arg("-C").arg(repo);
-    }
-    let output = command.args(args).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            t!("team-git-missing")
-        } else {
-            format!("git: {error}")
-        }
-    })?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reason = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("");
-    Err(format!("git {}: {reason}", args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Services, SshSettings};
+    use crate::catalog::{GroupCredential, SavedCommand, Services, SshSettings};
 
     fn conn(id: &str, folder: &str, port: u16) -> Connection {
         Connection {
@@ -702,41 +506,6 @@ mod tests {
         catalog
     }
 
-    /// `sync`, then the files written as the interface writes them.
-    fn sync_here(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
-        let synced = sync(source, team_dir, local)?;
-        store(team_dir, &synced);
-        Ok(synced)
-    }
-
-    fn store(team_dir: &Path, synced: &Synced) {
-        if synced.base.is_some() {
-            synced.merge.merged.save(&local_path(team_dir)).unwrap();
-        }
-        save_base(team_dir, synced).unwrap();
-    }
-
-    #[test]
-    fn a_sync_leaves_the_local_copy_to_the_interface() {
-        let dir = temp("local-untouched");
-        let file = dir.join("equipe.toml");
-        let source = folder_team(&file);
-        let team_dir = dir.join("state");
-        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
-        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        // Renamed here while the sync below reads the team file.
-        let mut renamed = first.merge.merged.clone();
-        renamed.connections[0].name = "Caixa 1".into();
-        renamed.save(&local_path(&team_dir)).unwrap();
-        let base_before = std::fs::read_to_string(team_dir.join("base.toml")).unwrap();
-        cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]).save(&file).unwrap();
-        let synced = sync(&source, &team_dir, &first.merge.merged).unwrap();
-        assert!(synced.merge.merged.get("b").is_some());
-        assert_eq!(load_local(&team_dir).unwrap().get("a").unwrap().name, "Caixa 1");
-        assert_eq!(std::fs::read_to_string(team_dir.join("base.toml")).unwrap(), base_before);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("trinect-team-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -744,93 +513,131 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn three_way_merge_keeps_both_sides_and_flags_conflicts() {
-        let base = cat(vec![
-            conn("a", "Rede", 22),
-            conn("b", "Rede", 22),
-            conn("c", "Rede", 22),
-            conn("d", "Rede", 22),
-        ]);
-        // Here: a edited, c edited, d deleted, e added.
-        let local = cat(vec![
-            Connection { favorite: true, ..conn("a", "Rede", 2201) },
-            conn("b", "Rede", 22),
-            conn("c", "Rede", 2203),
-            conn("e", "Lab", 22),
-        ]);
-        // In the team: b edited, c edited differently, d kept, f added.
-        let remote = cat(vec![
-            conn("a", "Rede", 22),
-            conn("b", "Rede", 2202),
-            conn("c", "Rede", 2222),
-            conn("d", "Rede", 22),
-            conn("f", "Rede", 22),
-        ]);
-        let Merge { merged, conflicts } = merge(&base, &local, &remote, Mode::Rw);
-        let port = |id: &str| merged.get(id).map(|c| c.ssh.port);
-        assert_eq!(port("a"), Some(2201));
-        assert!(merged.get("a").unwrap().favorite, "the favorite stays");
-        assert_eq!(port("b"), Some(2202));
-        assert_eq!(port("c"), Some(2203), "mine until the user decides");
-        assert_eq!(port("d"), None, "deleted here, untouched there");
-        assert_eq!((port("e"), port("f")), (Some(22), Some(22)));
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].theirs.as_ref().unwrap().ssh.port, 2222);
-        assert_eq!(merged.folders, ["Lab", "Rede"]);
+    fn team(file: &Path) -> Source {
+        Source::new("n2".into(), "N2".into(), file.to_string_lossy().into_owned())
+    }
+
+    /// `sync`, then the files written as the interface writes them.
+    fn sync_here(source: &Source, team_dir: &Path, local: &Catalog) -> Result<Synced, String> {
+        let synced = sync(source, team_dir, local)?;
+        synced.merged.save(&local_path(team_dir)).unwrap();
+        save_base(team_dir, &synced).unwrap();
+        Ok(synced)
     }
 
     #[test]
-    fn a_missing_local_copy_is_rebuilt_from_the_last_sync_and_deletes_nothing() {
-        let shared = temp("local-missing-shared").join("catalog.toml");
-        let team_dir = temp("local-missing");
-        let source = Source {
-            id: "n2".into(),
-            name: "N2".into(),
-            kind: Kind::Folder,
-            source: shared.to_string_lossy().into_owned(),
-            mode: Mode::Rw,
-            synced: None,
-            unloaded: false,
-        };
-        let team = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]);
-        team.save(&shared).unwrap();
-        team.save(&team_dir.join("base.toml")).unwrap();
+    fn a_sync_leaves_both_copies_to_the_interface() {
+        let dir = temp("local-untouched");
+        let file = dir.join("equipe.toml");
+        let source = team(&file);
+        let team_dir = dir.join("state");
+        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
+        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
+        let mut favorite = first.merged.clone();
+        favorite.connections[0].favorite = true;
+        favorite.save(&local_path(&team_dir)).unwrap();
+        let base_before = std::fs::read_to_string(team_dir.join("base.toml")).unwrap();
+        cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]).save(&file).unwrap();
+        let synced = sync(&source, &team_dir, &first.merged).unwrap();
+        assert!(synced.merged.get("b").is_some());
+        assert!(load_local(&team_dir).unwrap().get("a").unwrap().favorite);
+        assert_eq!(std::fs::read_to_string(team_dir.join("base.toml")).unwrap(), base_before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_field_changed_here_wins_over_the_team_and_the_rest_follows_it() {
+        let base = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22), conn("c", "Rede", 22)]);
+        // Here: the port of a, and b a favorite.
+        let mut local = base.clone();
+        local.connections[0].ssh.port = 2201;
+        local.connections[1].favorite = true;
+        // The team: the name and the port of a, the user of b, c gone, d new.
+        let mut a = conn("a", "Rede", 2222);
+        a.name = "Caixa 1".into();
+        let mut b = conn("b", "Rede", 22);
+        b.ssh.user = "root".into();
+        let remote = cat(vec![a, b, conn("d", "Lab", 22)]);
+        let merged = merge(&base, &local, &remote);
+        let a = merged.get("a").unwrap();
+        assert_eq!((a.name.as_str(), a.ssh.port), ("Caixa 1", 2201));
+        let b = merged.get("b").unwrap();
+        assert_eq!((b.ssh.user.as_str(), b.favorite), ("root", true));
+        assert!(merged.get("c").is_none(), "gone from the team, gone here");
+        assert!(merged.get("d").is_some());
+        // Back to the team value: the field follows the team again.
+        let back = merge(&remote, &merged, &remote);
+        assert_eq!(back.get("a").unwrap().ssh.port, 2201);
+        let mut reset = merged.clone();
+        reset.connections.iter_mut().find(|c| c.id == "a").unwrap().ssh.port = 2222;
+        let mut later = remote.clone();
+        later.connections.iter_mut().find(|c| c.id == "a").unwrap().ssh.port = 2300;
+        assert_eq!(merge(&remote, &reset, &later).get("a").unwrap().ssh.port, 2300);
+    }
+
+    #[test]
+    fn a_group_credential_set_here_stays_and_the_team_one_follows_the_file() {
+        let credential =
+            |user: &str| GroupCredential { id: user.into(), user: user.into(), ..Default::default() };
+        let mut base = cat(vec![conn("a", "Loja 1", 22), conn("b", "Loja 2", 22)]);
+        base.folder_credentials.insert(String::new(), credential("root"));
+        base.normalize();
+        let mut local = base.clone();
+        local.folder_credentials.insert("Loja 2".into(), credential("suporte"));
+        let mut remote = base.clone();
+        remote.folder_credentials.insert(String::new(), credential("admin"));
+        let merged = merge(&base, &local, &remote);
+        assert_eq!(merged.folder_credentials[""].user, "admin");
+        assert_eq!(merged.folder_credentials["Loja 2"].user, "suporte");
+    }
+
+    #[test]
+    fn a_missing_local_copy_is_rebuilt_from_the_last_sync() {
+        let dir = temp("local-missing");
+        let file = dir.join("catalog.toml");
+        let team_dir = dir.join("state");
+        let shared = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22)]);
+        shared.save(&file).unwrap();
+        shared.save(&team_dir.join("base.toml")).unwrap();
         let local = load_local(&team_dir).unwrap();
         assert_eq!(local.connections.len(), 2, "rebuilt from base.toml");
-        let synced = sync_here(&source, &team_dir, &local).unwrap();
-        assert!(!synced.published);
-        assert_eq!(Catalog::load(&shared).unwrap().connections.len(), 2, "the team keeps its connections");
-        std::fs::remove_dir_all(&team_dir).unwrap();
-        std::fs::remove_dir_all(shared.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn a_favorite_alone_is_no_change_and_read_only_takes_the_team() {
-        let base = cat(vec![conn("a", "Rede", 22)]);
-        let local = cat(vec![Connection { favorite: true, last_used: Some(9), ..conn("a", "Rede", 2201) }]);
-        let remote = cat(vec![conn("a", "Rede", 2222)]);
-        let Merge { merged, conflicts } = merge(&base, &local, &remote, Mode::Ro);
-        assert!(conflicts.is_empty());
-        let a = merged.get("a").unwrap();
-        assert_eq!((a.ssh.port, a.favorite, a.last_used), (2222, true, Some(9)));
-        let favorite_only = cat(vec![Connection { favorite: true, ..conn("a", "Rede", 22) }]);
-        let merge = merge(&base, &favorite_only, &base, Mode::Rw);
-        assert!(merge.conflicts.is_empty() && merge.merged.get("a").unwrap().favorite);
+        let synced = sync_here(&team(&file), &team_dir, &local).unwrap();
+        assert_eq!(synced.merged.connections.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn attach_and_part_round_trip_under_the_team_prefix() {
         let mut app = cat(vec![conn("p", "Filiais", 22)]);
-        let team = cat(vec![conn("t1", "Filial Norte", 22), conn("t2", "", 22)]);
-        attach(&mut app, "n2", &team);
+        let mut shared = cat(vec![conn("t1", "Filial Norte", 22), conn("t2", "", 22)]);
+        shared
+            .folder_credentials
+            .insert(String::new(), GroupCredential { user: "root".into(), ..Default::default() });
+        shared.commands = vec![
+            SavedCommand { name: "Todas".into(), command: "uptime".into(), ..Default::default() },
+            SavedCommand {
+                name: "Norte".into(),
+                command: "df".into(),
+                scope: "Filial Norte".into(),
+                ..Default::default()
+            },
+        ];
+        shared.normalize();
+        attach(&mut app, "n2", &shared);
         assert_eq!(app.folders, ["@n2/Filial Norte", "@n2/Geral", "Filiais"]);
         assert_eq!(app.get("t1").unwrap().folder, "@n2/Filial Norte");
+        assert!(app.folder_credentials.contains_key("@n2"));
+        let scopes: Vec<&str> = app.commands.iter().map(|c| c.scope.as_str()).collect();
+        assert_eq!(scopes, ["@n2", "@n2/Filial Norte"]);
+        assert!(app.commands[0].applies_to("@n2/Geral") && !app.commands[0].applies_to("Filiais"));
         let back = part(&app, "n2");
         assert_eq!(back.get("t2").unwrap().folder, "Geral");
         assert_eq!(back.connections.len(), 2);
+        assert_eq!(back.folder_credentials[""].user, "root");
+        assert_eq!(back.commands, shared.commands);
         detach(&mut app, "n2");
         assert_eq!((app.connections.len(), app.folders.len()), (1, 1));
+        assert!(app.folder_credentials.is_empty() && app.commands.is_empty());
         assert_eq!(
             (team_id("@n2/Filial Norte"), inner_folder("@n2/Filial Norte/A")),
             (Some("n2"), "Filial Norte/A")
@@ -838,229 +645,192 @@ mod tests {
     }
 
     #[test]
-    fn written_team_file_has_no_password_nor_personal_fields() {
-        let dir = temp("nopw");
-        let file = dir.join("catalog.toml");
-        std::fs::write(
-            &file,
-            "[[connection]]\nid = \"a\"\nname = \"Firewall\"\nhost = \"198.51.100.2\"\nfolder = \"Rede\"\npassword = \"s3cret-pw\"\n",
-        )
-        .unwrap();
-        let source = Source {
-            id: "infra".into(),
-            name: "Infra".into(),
-            kind: Kind::Folder,
-            source: file.to_string_lossy().into(),
-            mode: Mode::Rw,
-            synced: None,
-            unloaded: false,
-        };
-        let team_dir = dir.join("state");
-        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        assert_eq!((first.received, first.published), (1, false), "nothing of here to send yet");
-        let mut local = first.merge.merged;
-        local.connections[0].favorite = true;
-        local.connections.push(Connection { last_used: Some(7), ..conn("b", "Rede", 22) });
-        let second = sync_here(&source, &team_dir, &local).unwrap();
-        assert!(second.published);
-        let written = std::fs::read_to_string(&file).unwrap();
-        for word in ["s3cret", "password", "favorite", "last_used"] {
-            assert!(!written.contains(word), "{word} in {written}");
-        }
-        assert!(written.contains("Estação b"));
-        assert!(load_local(&team_dir).unwrap().get("a").unwrap().favorite);
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn the_passwords_of_a_team_leave_with_it_and_those_used_outside_stay() {
+        let credential =
+            |id: &str| GroupCredential { id: id.into(), user: "root".into(), ..Default::default() };
+        let mut app = cat(vec![
+            conn("p", "Filiais", 22),
+            conn("t1", "@n2/Loja 1", 22),
+            conn("t2", "@n2/Loja 2", 22),
+            conn("u1", "@n3/Loja 1", 22),
+        ]);
+        app.folder_credentials.insert("Filiais".into(), credential("comum"));
+        app.folder_credentials.insert("@n2".into(), credential("n2-g"));
+        app.folder_credentials.insert("@n2/Loja 1".into(), credential("own-1"));
+        app.folder_credentials.insert("@n2/Loja 2".into(), credential("comum"));
+        app.folder_credentials.insert("@n3".into(), credential("n3-g"));
+        app.normalize();
+        assert_eq!(vault_ids(&app, "n2"), ["group-n2-g", "group-own-1"]);
     }
 
     #[test]
-    fn read_only_folder_is_never_written() {
+    fn a_connection_changed_here_shows_adjusted_and_goes_back_to_the_team() {
+        let mut base =
+            cat(vec![Connection { inherit: true, ..conn("a", "Rede", 22) }, conn("b", "Rede", 22)]);
+        let credential = |id: &str, user: &str| GroupCredential {
+            id: id.into(),
+            user: user.into(),
+            host_keys: Some(crate::prefs::HostKeys::AcceptNew),
+            ..Default::default()
+        };
+        base.folder_credentials.insert(String::new(), credential("n2-g", "root"));
+        base.normalize();
+        let mut local = base.clone();
+        local.connections[1].favorite = true;
+        // A credential of one's own on the team root gives another login,
+        // vault and host keys: not a change of the connections.
+        local.folder_credentials.insert(String::new(), credential("own-1", "suporte"));
+        local.normalize();
+        assert_eq!(local.get("a").unwrap().ssh.user, "suporte");
+        assert!(!adjusted(&base, &local, "a") && !adjusted(&base, &local, "b"));
+        local.connections[1].ssh.port = 2201;
+        assert!(adjusted(&base, &local, "b"));
+        let shown = Connection { folder: "@n2/Rede".into(), ..local.connections[1].clone() };
+        let back = reverted(&base, &shown).unwrap();
+        assert_eq!((back.ssh.port, back.folder.as_str(), back.favorite), (22, "@n2/Rede", true));
+    }
+
+    #[test]
+    fn the_personal_copies_of_team_machines_leave_with_their_empty_groups() {
+        let mut app = cat(vec![
+            Connection { favorite: true, last_used: Some(7), ..conn("p1", "Lojas/Loja 1", 22) },
+            Connection { host: "192.0.2.99".into(), ..conn("p2", "Lojas/Loja 2", 22) },
+            Connection { host: "192.0.2.50".into(), ..conn("p5", "Lojas/Loja 2", 2200) },
+            Connection { host: "192.0.2.50".into(), ..conn("p3", "Outra", 22) },
+            conn("p4", "Mantida", 22),
+        ]);
+        app.folder_credentials.insert(
+            "Mantida".into(),
+            GroupCredential { id: "m".into(), user: "root".into(), ..Default::default() },
+        );
+        let mut team = cat(vec![
+            conn("t1", "Loja 1", 22),
+            Connection { host: "192.0.2.50".into(), ..conn("t2", "A", 22) },
+            Connection { host: "192.0.2.50".into(), ..conn("t3", "B", 2222) },
+        ]);
+        team.normalize();
+        attach(&mut app, "n2", &team);
+        // p1 and p4 share the host of t1; p3 that of t2 and t3, told apart
+        // by the port; p5 has that host on a port of none of them.
+        let pairs = duplicates(&app, "n2");
+        assert_eq!(
+            pairs,
+            [("p1".into(), "t1".into()), ("p3".into(), "t2".into()), ("p4".into(), "t1".into())]
+        );
+        let removed = migrate(&mut app, &pairs);
+        assert_eq!(removed, ["p1", "p3", "p4"]);
+        let t1 = app.get("t1").unwrap();
+        assert_eq!((t1.favorite, t1.last_used), (true, Some(7)));
+        assert!(
+            app.folders.contains(&"Lojas/Loja 2".to_string()) && app.folders.contains(&"Lojas".to_string())
+        );
+        assert!(!app.folders.iter().any(|f| f == "Lojas/Loja 1" || f == "Outra"));
+        assert!(app.folders.contains(&"Mantida".to_string()), "its credential keeps it");
+    }
+
+    #[test]
+    fn team_connections_follow_the_credential_of_the_team_root() {
+        let mut app = Catalog::default();
+        let mut shared = cat(vec![Connection { inherit: true, ..conn("t1", "Loja 1", 22) }]);
+        let root = GroupCredential { id: "g".into(), user: "root".into(), ..Default::default() };
+        shared.folder_credentials.insert(String::new(), root);
+        shared.normalize();
+        assert_eq!(shared.connections[0].ssh.user, "root", "inside the team file");
+        attach(&mut app, "n2", &shared);
+        let t1 = app.get("t1").unwrap();
+        assert_eq!(
+            (t1.ssh.user.as_str(), t1.inherited_vaults.as_slice()),
+            ("root", ["group-g".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn the_team_file_is_read_and_never_written() {
         let dir = temp("ro");
         let file = dir.join("catalog.toml");
-        let shared_text = cat(vec![conn("a", "Rede", 22)]).to_toml();
-        std::fs::write(&file, &shared_text).unwrap();
-        let source = Source {
-            id: "n2".into(),
-            name: "N2".into(),
-            kind: Kind::Folder,
-            source: file.to_string_lossy().into(),
-            mode: Mode::Ro,
-            synced: None,
-            unloaded: false,
-        };
-        let edited = cat(vec![conn("a", "Rede", 2201), conn("x", "Rede", 22)]);
-        let synced = sync_here(&source, &dir.join("state"), &edited).unwrap();
-        assert!(!synced.published);
-        assert_eq!(synced.merge.merged.connections.len(), 1);
-        assert_eq!(synced.merge.merged.get("a").unwrap().ssh.port, 22);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), shared_text);
-        let missing = Source { source: dir.join("nada.toml").to_string_lossy().into(), ..source };
-        assert!(sync(&missing, &dir.join("state2"), &Catalog::default()).is_err());
+        let text = cat(vec![conn("a", "Rede", 22)]).to_toml();
+        std::fs::write(&file, &text).unwrap();
+        let team_dir = dir.join("state");
+        let first = sync_here(&team(&file), &team_dir, &Catalog::default()).unwrap();
+        let mut local = first.merged;
+        local.connections[0].ssh.port = 2201;
+        local.connections.push(conn("b", "Rede", 22));
+        let second = sync_here(&team(&file), &team_dir, &local).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert!(second.merged.get("b").is_none(), "only the team adds connections");
+        assert_eq!(second.merged.get("a").unwrap().ssh.port, 2201);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn folder_team(file: &Path) -> Source {
-        Source {
-            id: "n2".into(),
-            name: "N2".into(),
-            kind: Kind::Folder,
-            source: file.to_string_lossy().into(),
-            mode: Mode::Rw,
-            synced: None,
-            unloaded: false,
-        }
-    }
-
     #[test]
-    fn an_editable_folder_gone_after_a_sync_is_an_error_and_deletes_nothing() {
-        let dir = temp("unmounted");
-        let mount = dir.join("rede");
-        let file = mount.join("equipe.toml");
-        std::fs::create_dir_all(&mount).unwrap();
-        let source = folder_team(&file);
-        let team_dir = dir.join("state");
+    fn a_team_file_that_is_gone_is_an_error_and_removes_nothing() {
+        let dir = temp("gone");
+        let file = dir.join("catalog.toml");
         cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
-        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        let local_text = std::fs::read_to_string(local_path(&team_dir)).unwrap();
-        // The share is unmounted; a connection was made here meanwhile.
-        std::fs::remove_dir_all(&mount).unwrap();
-        let mut local = first.merge.merged;
-        local.connections.push(conn("x", "Rede", 22));
-        let error = sync_here(&source, &team_dir, &local).unwrap_err();
+        let team_dir = dir.join("state");
+        let first = sync_here(&team(&file), &team_dir, &Catalog::default()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let error = sync(&team(&file), &team_dir, &first.merged).unwrap_err();
         assert!(error.contains(&t!("team-file-missing")), "{error}");
-        assert!(!mount.exists(), "the mount point gets no file of its own");
-        assert_eq!(std::fs::read_to_string(local_path(&team_dir)).unwrap(), local_text);
-        assert_eq!(Catalog::load(&team_dir.join("base.toml")).unwrap().connections.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn the_first_sync_of_an_editable_folder_creates_the_file() {
-        let dir = temp("first-publish");
-        let file = dir.join("equipe.toml");
-        let synced =
-            sync(&folder_team(&file), &dir.join("state"), &cat(vec![conn("x", "Rede", 22)])).unwrap();
-        assert!(synced.published);
-        assert!(Catalog::load(&file).unwrap().get("x").is_some());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_folder_written_by_someone_else_during_the_sync_is_merged_again() {
-        let dir = temp("two-people");
-        let file = dir.join("equipe.toml");
-        let source = folder_team(&file);
+    fn a_connection_at_the_root_of_the_file_follows_the_team_when_it_moves() {
+        let dir = temp("root");
+        let file = dir.join("catalog.toml");
         let team_dir = dir.join("state");
-        cat(vec![conn("a", "Rede", 22)]).save(&file).unwrap();
-        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        let mut local = first.merge.merged;
-        local.connections.push(conn("x", "Rede", 22));
-        // B publishes `y` between this read and this write.
-        let mut other = Some(cat(vec![conn("a", "Rede", 22), conn("y", "Rede", 22)]));
-        let synced = sync_with(&source, &team_dir, &local, || {
-            if let Some(theirs) = other.take() {
-                theirs.save(&file).unwrap();
-            }
-        })
-        .unwrap();
-        store(&team_dir, &synced);
-        assert!(synced.published && other.is_none());
-        let shared = Catalog::load(&file).unwrap();
-        assert!(shared.get("x").is_some() && shared.get("y").is_some(), "neither side is lost");
-        assert!(load_local(&team_dir).unwrap().get("y").is_some());
-        // The next sync here keeps `x`: it is in the file it merges with.
-        let again = sync_here(&source, &team_dir, &synced.merge.merged).unwrap();
-        assert!(again.merge.merged.get("x").is_some() && !again.published);
+        cat(vec![conn("a", "", 22)]).save(&file).unwrap();
+        let first = sync_here(&team(&file), &team_dir, &Catalog::default()).unwrap();
+        assert_eq!(first.merged.get("a").unwrap().folder, DEFAULT_GROUP);
+        let mut shown = Catalog::default();
+        attach(&mut shown, "n2", &first.merged);
+        let local = part(&shown, "n2");
+        cat(vec![conn("a", "Loja 1", 22)]).save(&file).unwrap();
+        let second = sync_here(&team(&file), &team_dir, &local).unwrap();
+        assert_eq!(second.merged.get("a").unwrap().folder, "Loja 1");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_sheet_updates_the_team_and_keeps_what_is_of_each_person() {
-        let dir = temp("sheet");
-        let file = dir.join("maquinas.csv");
-        let source = Source { kind: Kind::Csv, mode: Mode::Rw, ..folder_team(&file) };
-        assert!(source.read_only(), "a sheet is never written");
-        let team_dir = dir.join("state");
-        std::fs::write(
-            &file,
-            "Nome;Host;Grupo;Usuario\nPDV 1;192.0.2.10;Loja 1;op\nPDV 2;192.0.2.11;Loja 1;op\n",
-        )
-        .unwrap();
-        let first = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        assert_eq!(first.merge.merged.connections.len(), 2);
-        let id = first.merge.merged.connections.iter().find(|c| c.host == "192.0.2.10").unwrap().id.clone();
-        let mut local = first.merge.merged.clone();
-        local.connections.iter_mut().find(|c| c.id == id).unwrap().favorite = true;
-        // The inventory renames PDV 1 and drops PDV 2.
-        std::fs::write(&file, "Nome;Host;Grupo;Usuario\nCaixa 1;192.0.2.10;Loja 1;op\n").unwrap();
-        let second = sync_here(&source, &team_dir, &local).unwrap();
-        let merged = &second.merge.merged;
-        assert_eq!(merged.connections.len(), 1);
-        let kept = merged.get(&id).expect("same row, same id");
-        assert_eq!((kept.name.as_str(), kept.favorite, kept.folder.as_str()), ("Caixa 1", true, "Loja 1"));
-        assert!(!second.published);
-        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2, "the sheet is not written");
-        std::fs::write(&file, "Nome;Obs\nPDV;x\n").unwrap();
-        let error = sync_here(&source, &team_dir, &local).unwrap_err();
-        assert!(error.contains(&t!("team-csv-no-host")), "{error}");
+    fn an_empty_team_file_is_an_error() {
+        let dir = temp("empty");
+        let file = dir.join("catalog.toml");
+        std::fs::write(&file, "\n").unwrap();
+        let error = sync(&team(&file), &dir.join("state"), &Catalog::default()).unwrap_err();
+        assert!(error.contains(&t!("team-file-empty")), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_json_list_reads_as_a_sheet_of_its_keys() {
-        let text = r#"{"machines": [
-            {"name": "PDV 1", "host": "192.0.2.10", "group": "Loja 1", "port": 2222, "tags": ["pdv", "loja"]},
-            {"host": "192.0.2.11", "group": "Loja 1", "obs": null}
-        ]}"#;
-        let table = json_table(text).unwrap();
-        // The keys of each object in name order, then the new ones of the
-        // next objects.
-        assert_eq!(table.head, ["group", "host", "name", "port", "tags", "obs"]);
-        assert_eq!(table.rows[0][3], "2222");
-        assert_eq!(table.rows[0][4], "pdv loja");
-        assert_eq!(table.rows[1][2], "", "a missing key is an empty cell");
-        let sheet = sheet_text(text).unwrap();
-        assert_eq!(sheet.connections.len(), 2);
-        assert_eq!(sheet.connections[0].folder, "Loja 1");
-        // A bare list too, and CSV when the text is not JSON.
-        assert_eq!(sheet_text(r#"[{"ip": "192.0.2.5"}]"#).unwrap().connections[0].host, "192.0.2.5");
-        assert_eq!(sheet_text("host;nome\n192.0.2.6;x\n").unwrap().connections[0].host, "192.0.2.6");
-        assert_eq!(json_table(r#"{"other": 1}"#).unwrap_err(), t!("team-json-no-list"));
-        assert!(json_table("[1, 2").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_command_team_reads_what_the_command_prints() {
-        let dir = temp("command");
-        let team_dir = dir.join("state");
-        let list = dir.join("list.json");
-        std::fs::write(&list, r#"[{"name": "web", "host": "192.0.2.20"}]"#).unwrap();
-        let source = Source {
-            kind: Kind::Command,
-            source: format!("cat '{}'", list.display()),
-            ..folder_team(&dir.join("unused.toml"))
-        };
-        assert!(source.read_only());
-        let synced = sync_here(&source, &team_dir, &Catalog::default()).unwrap();
-        assert_eq!(synced.merge.merged.connections[0].host, "192.0.2.20");
-        assert!(!synced.published);
-
-        let failing = Source { source: "echo nada >&2; exit 3".into(), ..source.clone() };
-        let error = sync_here(&failing, &team_dir, &Catalog::default()).unwrap_err();
-        assert!(error.contains('3') && error.contains("nada"), "{error}");
+    fn personal_fields_of_the_team_file_are_left_out() {
+        let dir = temp("personal");
+        let file = dir.join("catalog.toml");
+        let mut shared =
+            cat(vec![Connection { favorite: true, last_used: Some(9), ..conn("a", "Rede", 22) }]);
+        shared.view_only_folders.insert("Rede".into());
+        shared.publish.insert("Rede".into(), crate::team_publish::Publish::default());
+        shared.save(&file).unwrap();
+        let synced = sync(&team(&file), &dir.join("state"), &Catalog::default()).unwrap();
+        let a = synced.merged.get("a").unwrap();
+        assert_eq!((a.favorite, a.last_used), (false, None));
+        assert!(synced.merged.view_only_folders.is_empty());
+        assert!(synced.merged.publish.is_empty(), "where whoever published it writes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_url_team_reads_the_list_served_there() {
+    fn a_team_file_is_read_from_an_address() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let mut shared = cat(vec![conn("a", "Loja 1", 22)]);
+        shared.folder_colors.insert("Loja 1".into(), "#0f8b8d".into());
+        let body = shared.to_toml();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 1024];
             let _ = stream.read(&mut request).unwrap();
-            let body = "Nome,Host\nweb,192.0.2.30\n";
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -1068,19 +838,29 @@ mod tests {
             stream.write_all(reply.as_bytes()).unwrap();
         });
         let dir = temp("url");
-        let source = Source {
-            kind: Kind::Url,
-            source: format!("http://{address}/maquinas.csv"),
-            ..folder_team(&dir.join("unused.toml"))
-        };
-        let synced = sync_here(&source, &dir.join("state"), &Catalog::default()).unwrap();
+        let source = Source::new("n2".into(), "N2".into(), format!("http://{address}/equipe.toml"));
+        let synced = sync(&source, &dir.join("state"), &Catalog::default()).unwrap();
         server.join().unwrap();
-        assert_eq!(synced.merge.merged.connections[0].host, "192.0.2.30");
+        assert_eq!(synced.merged.connections[0].host, "192.0.2.20");
+        assert_eq!(synced.merged.folder_colors["Loja 1"], "#0f8b8d");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn the_preview_names_what_enters_changes_and_leaves() {
+    fn teams_of_trinect_1_0_read_and_only_a_folder_stays() {
+        let catalog = Catalog::from_toml(
+            "[[team]]\nid = \"a\"\nname = \"A\"\nkind = \"folder\"\nsrc = \"/mnt/a.toml\"\nmode = \"rw\"\n\n\
+             [[team]]\nid = \"b\"\nname = \"B\"\nkind = \"git\"\nsrc = \"https://git.example.org/b.git\"\nmode = \"rw\"\n",
+        )
+        .unwrap();
+        let legacy: Vec<bool> = catalog.teams.iter().map(Source::is_legacy).collect();
+        assert_eq!(legacy, [false, true]);
+        let written = catalog.to_toml();
+        assert!(!written.contains("kind") && !written.contains("mode"), "{written}");
+    }
+
+    #[test]
+    fn the_notice_names_what_enters_changes_and_leaves() {
         let before = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 22), conn("c", "Rede", 22)]);
         let mut after = cat(vec![conn("a", "Rede", 22), conn("b", "Rede", 2222), conn("d", "Rede", 22)]);
         // A favorite is of each person: no change.
@@ -1093,55 +873,5 @@ mod tests {
         assert_eq!(found.changed, names(&["b"]));
         assert_eq!(found.removed, names(&["c"]));
         assert!(changes(&before, &before).is_empty());
-    }
-
-    fn sh(dir: &Path, args: &[&str]) {
-        let status = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-
-    /// Two people on one local bare repository: what one pushes, the other
-    /// receives; a conflict holds the push until it is settled.
-    #[test]
-    fn git_team_round_trip_between_two_people() {
-        let dir = temp("git");
-        let remote = dir.join("remote.git");
-        sh(&dir, &["init", "--quiet", "--bare", "-b", "main", remote.to_str().unwrap()]);
-        let seed = dir.join("seed");
-        sh(&dir, &["clone", "--quiet", remote.to_str().unwrap(), seed.to_str().unwrap()]);
-        std::fs::write(seed.join(REPO_FILE), cat(vec![conn("a", "Rede", 22)]).to_toml()).unwrap();
-        sh(&seed, &["add", REPO_FILE]);
-        sh(&seed, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "-m", "seed"]);
-        sh(&seed, &["push", "--quiet", "origin", "main"]);
-        let source = Source {
-            id: "g".into(),
-            name: "Git".into(),
-            kind: Kind::Git,
-            source: remote.to_string_lossy().into(),
-            mode: Mode::Rw,
-            synced: None,
-            unloaded: false,
-        };
-        let (ana, bia) = (dir.join("ana"), dir.join("bia"));
-        let ana_copy = sync_here(&source, &ana, &Catalog::default()).unwrap().merge.merged;
-        let bia_copy = sync_here(&source, &bia, &Catalog::default()).unwrap().merge.merged;
-        assert_eq!(ana_copy.connections.len(), 1);
-        // Ana changes the port and pushes.
-        let mut ana_edit = ana_copy.clone();
-        ana_edit.connections[0].ssh.port = 2201;
-        assert!(sync_here(&source, &ana, &ana_edit).unwrap().published);
-        // Bia changes it too: conflict, nothing pushed.
-        let mut bia_edit = bia_copy.clone();
-        bia_edit.connections[0].ssh.port = 2202;
-        let held = sync_here(&source, &bia, &bia_edit).unwrap();
-        assert_eq!((held.merge.conflicts.len(), held.published), (1, false));
-        // She keeps hers: settled, then synced again it is pushed.
-        settle(&bia, &held.merge.conflicts).unwrap();
-        let pushed = sync_here(&source, &bia, &held.merge.merged).unwrap();
-        assert!(pushed.published && pushed.merge.conflicts.is_empty());
-        let ana_after = sync_here(&source, &ana, &ana_edit).unwrap();
-        assert_eq!(ana_after.merge.merged.get("a").unwrap().ssh.port, 2202);
-        assert_eq!(ana_after.received, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

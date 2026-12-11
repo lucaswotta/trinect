@@ -4,6 +4,8 @@
 -app-name = trinect
 
 app-no-config-dir = no configuration folder: the catalog will not be saved
+app-start-failed-title = { -app-name } did not open
+app-start-failed = { -app-name } could not open its window on this computer. Last error: { $error }. The log with the details is in { $folder }.
 app-font-missing = font { $font } not found; the terminal uses the default
 app-catalog-not-saved = catalog not saved: { $error }
 app-settings-not-saved = settings not saved: { $error }
@@ -101,6 +103,10 @@ opener-quick-detail = quick connection
 opener-open-tab = { $host } · tab open
 opener-new = New connection…
 tabs-close = Close the tab
+window-minimize = Minimize
+window-maximize = Maximize
+window-restore = Restore
+window-close = Close the window
 app-session-closed = Session with { $name } closed.
 app-snapshot-bad-id = invalid connection id
 app-snapshot-bad-file = invalid picture file
@@ -235,6 +241,21 @@ app-check-scope-all = of every connection
 app-check-scope-group = of { $group }
 app-check-empty = Nothing to check here.
 app-check-cancelled = Check cancelled: { $done } of { $total } done.
+app-check-pictures = { $taken ->
+    [one] { $taken } picture updated.
+   *[other] { $taken } pictures updated.
+}
+app-check-pictures-missed = { $taken ->
+    [one] { $taken } picture updated
+   *[other] { $taken } pictures updated
+}; { $missed } failed: { $reasons }.
+app-check-pictures-host-key = For the host key, open the machine once and accept its key, or pick "Accept and record" in Settings > Connection.
+app-picture-no-secret = { $count } without password or credential
+app-picture-host-key = { $count } with an unknown or changed host key
+app-picture-login-refused = { $count } with the SSH login refused
+app-picture-vnc-refused = { $count } with the VNC password refused
+app-picture-no-reply = { $count } without an answer in time
+app-picture-other = { $count } for another reason (see the log)
 
 session-jump-hint = SSH, SFTP and the VNC tunnel go through the jump { $jump } ({ $host }:{ $port }). If the jump drops, this session drops with it.
 session-vnc-tunnel = VNC through the SSH tunnel
@@ -405,3 +426,7 @@ close-title = Disconnect { $name }?
 close-stops = Disconnecting stops:
 close-no-ask = Do not ask again for this session
 close-stay = Stay connected
+browse = Browse…
+browse-file-title = Choose a file
+browse-save-title = Save as
+browse-folder-title = Choose a folder

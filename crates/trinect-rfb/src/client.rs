@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +20,7 @@ use crate::encoding::hextile;
 use crate::encoding::tight::{Tight, TightRect};
 use crate::encoding::zrle::Zrle;
 use crate::encoding::{self as enc, Encoding};
+use crate::files::{self, Command as FileCommand, FileEvent, Files, Incoming, TransferId};
 use crate::framebuffer::{Framebuffer, Rect, Screen};
 use crate::ra2::{self, RA2, RA2_256, RA2NE, RA2NE_256};
 use crate::vencrypt::{self, TlsConfig};
@@ -34,6 +36,13 @@ const SECURITY_ARD: u8 = 30;
 const MAX_ARD_KEY: usize = 512;
 /// UltraVNC's MS-Logon II: a Windows account instead of the VNC password.
 const SECURITY_MS_LOGON_II: u8 = 113;
+/// TightVNC's own type: None or the VNC password inside, and afterwards
+/// the list of the server's extensions, file transfer among them.
+const SECURITY_TIGHT: u8 = 16;
+const TIGHT_AUTH_NONE: u32 = 1;
+const TIGHT_AUTH_VNC: u32 = 2;
+/// Most capabilities read from one list of a Tight server.
+const MAX_TIGHT_CAPABILITIES: u32 = 1024;
 
 /// Largest remote desktop accepted, per side and in area. 16384 px fits
 /// four 4K monitors side by side; 64 Mpx is 256 MiB of RGBA. The server
@@ -283,6 +292,8 @@ pub enum Event {
         failures: u32,
         error: Error,
     },
+    /// Files over the VNC connection; see `Session::upload_file`.
+    Files(FileEvent),
     Disconnected(Option<Error>),
 }
 
@@ -311,6 +322,8 @@ pub struct Session {
     pub cursor: Arc<Mutex<Option<Cursor>>>,
     rect_counts: Arc<Mutex<BTreeMap<i32, u64>>>,
     input: mpsc::UnboundedSender<Vec<u8>>,
+    files: mpsc::UnboundedSender<FileCommand>,
+    next_transfer: AtomicU64,
     retry: Arc<Notify>,
     // Dropping the session drops this sender, which stops the session task.
     _shutdown: oneshot::Sender<()>,
@@ -321,6 +334,40 @@ impl Session {
     /// has ended, which the caller learns through `Event`.
     pub fn send(&self, input: Input) {
         let _ = self.input.send(encode_input(&input));
+    }
+
+    /// Asks for the listing of a folder on the server, answered with
+    /// `FileEvent::Listing`; an empty path lists the drives.
+    /// Asks for `FileEvent::Ready` with the folder uploads go to by
+    /// default, or `FileEvent::Refused`; UltraVNC asks the server's
+    /// permission now if no file action did.
+    pub fn files_home(&self) {
+        let _ = self.files.send(FileCommand::Home);
+    }
+
+    pub fn list_files(&self, path: Vec<String>) {
+        let _ = self.files.send(FileCommand::List(path));
+    }
+
+    /// Sends a local file to the folder `dir` on the server, or to the
+    /// home folder of `FileEvent::Ready` when `dir` is empty. A file of the
+    /// same name there is kept and the new one gets a number.
+    pub fn upload_file(&self, local: PathBuf, dir: Vec<String>) -> TransferId {
+        let id = self.next_transfer.fetch_add(1, Ordering::Relaxed);
+        let _ = self.files.send(FileCommand::Upload { id, local, dir });
+        id
+    }
+
+    /// Writes the server's file `remote` to `local`, through `local` plus
+    /// ".part" until the last byte.
+    pub fn download_file(&self, remote: Vec<String>, local: PathBuf) -> TransferId {
+        let id = self.next_transfer.fetch_add(1, Ordering::Relaxed);
+        let _ = self.files.send(FileCommand::Download { id, remote, local });
+        id
+    }
+
+    pub fn cancel_transfer(&self, id: TransferId) {
+        let _ = self.files.send(FileCommand::Cancel(id));
     }
 
     /// After `Event::GaveUp`, tries again at once with the backoff reset.
@@ -350,6 +397,8 @@ struct Handshake {
     name: String,
     security: String,
     encrypted: bool,
+    /// A TightVNC server listed its file transfer messages.
+    tight_files: bool,
 }
 
 /// Performs the RFB handshake over `stream` and spawns the session task on
@@ -400,6 +449,7 @@ fn start(
         rect_counts: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (files_tx, files_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let retry = Arc::new(Notify::new());
     let session = Session {
@@ -410,10 +460,12 @@ fn start(
         cursor: Arc::clone(&shared.cursor),
         rect_counts: Arc::clone(&shared.rect_counts),
         input: input_tx,
+        files: files_tx,
+        next_transfer: AtomicU64::new(1),
         retry: Arc::clone(&retry),
         _shutdown: shutdown_tx,
     };
-    let control = Control { input: input_rx, retry, shutdown: shutdown_rx };
+    let control = Control { input: input_rx, files: Files::new(files_rx), retry, shutdown: shutdown_rx };
     let on_panic = Arc::clone(&on_event);
     let task = tokio::spawn(supervise(handshake, dialer, config, policy, shared, control, on_event));
     // A bug in a decoder must end the session with a reason; otherwise the
@@ -431,6 +483,7 @@ fn start(
 /// What the `Session` handle controls in the session task.
 struct Control {
     input: mpsc::UnboundedReceiver<Vec<u8>>,
+    files: Files,
     retry: Arc<Notify>,
     shutdown: oneshot::Receiver<()>,
 }
@@ -486,11 +539,12 @@ async fn supervise(
             &config,
             policy.dead_after,
             &shared,
-            &mut control.input,
+            &mut control,
             &received_update,
             on_event.as_ref(),
         )
         .await;
+        control.files.connection_lost(on_event.as_ref());
         let error = match result {
             // The input channel closed: the session was dropped.
             Ok(()) => return,
@@ -565,6 +619,7 @@ async fn handshake(
     if encrypted_only && !encrypted {
         return Err(Error::EncryptionWithdrawn(Vec::new()));
     }
+    let tight = security.starts_with("Tight");
 
     stream.write_u8(u8::from(config.shared)).await?;
     stream.flush().await?;
@@ -574,7 +629,43 @@ async fn handshake(
     let mut server_format = [0u8; 16];
     stream.read_exact(&mut server_format).await?;
     let name = read_string(&mut stream).await?;
-    Ok(Handshake { transport: stream, width, height, name, security, encrypted })
+    let tight_files = if tight { read_tight_capabilities(&mut stream).await? } else { false };
+    Ok(Handshake { transport: stream, width, height, name, security, encrypted, tight_files })
+}
+
+/// The lists a Tight server sends after its name: the server and client
+/// messages and the encodings it knows, 16 bytes each. True when the
+/// client messages include file transfer, which the server lists only
+/// when it is on and the session may write.
+async fn read_tight_capabilities<S: AsyncRead + Unpin>(stream: &mut S) -> Result<bool, Error> {
+    let server_messages = u32::from(stream.read_u16().await?);
+    let client_messages = u32::from(stream.read_u16().await?);
+    let encodings = u32::from(stream.read_u16().await?);
+    stream.read_u16().await?;
+    let mut client_codes = Vec::new();
+    for (list, count) in [server_messages, client_messages, encodings].into_iter().enumerate() {
+        for capability in read_capabilities(stream, count).await? {
+            if list == 1 {
+                client_codes.push(capability);
+            }
+        }
+    }
+    Ok(files::TIGHT_FILE_CAPABILITIES.iter().all(|code| client_codes.contains(code)))
+}
+
+/// `count` capabilities of 16 bytes, of which the code, the first 4, is
+/// what the client compares; the vendor and name only label it.
+async fn read_capabilities<S: AsyncRead + Unpin>(stream: &mut S, count: u32) -> Result<Vec<u32>, Error> {
+    if count > MAX_TIGHT_CAPABILITIES {
+        return Err(Error::Protocol(format!("{count} Tight capabilities")));
+    }
+    let mut codes = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut capability = [0u8; 16];
+        stream.read_exact(&mut capability).await?;
+        codes.push(u32::from_be_bytes([capability[0], capability[1], capability[2], capability[3]]));
+    }
+    Ok(codes)
 }
 
 async fn negotiate_version<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<u8, Error> {
@@ -621,6 +712,7 @@ pub fn is_supported_security(kind: u32) -> bool {
         RA2NE_256,
         SECURITY_MS_LOGON_II,
         SECURITY_ARD,
+        SECURITY_TIGHT,
     ]
     .into_iter()
     .any(|known| u32::from(known) == kind)
@@ -655,7 +747,8 @@ async fn authenticate(
         let mut offered = vec![0u8; usize::from(count)];
         stream.read_exact(&mut offered).await?;
         let usable = |kind: &u8| offered.contains(kind);
-        let Some(chosen) = preference(config).into_iter().filter(|kind| allowed(*kind)).find(usable) else {
+        let preferred = preference(config).into_iter().filter(|kind| allowed(*kind)).find(usable);
+        let Some(chosen) = tight_offer(&offered).filter(|kind| allowed(*kind)).or(preferred) else {
             let offered = offered.iter().copied().map(u32::from).collect();
             return Err(match preference(config).iter().any(usable) {
                 true => refusal(offered, config, encrypted_only),
@@ -698,6 +791,10 @@ async fn authenticate(
             check_security_result(&mut stream, minor).await?;
             Ok((stream, "Apple Remote Desktop".into(), false))
         }
+        SECURITY_TIGHT => {
+            let inner = tight(&mut stream, minor, config).await?;
+            Ok((stream, format!("Tight {inner}"), false))
+        }
         RA2 | RA2NE | RA2_256 | RA2NE_256 => {
             let mut stream = ra2::negotiate(stream, security, config).await?;
             check_security_result(&mut stream, minor).await?;
@@ -706,6 +803,57 @@ async fn authenticate(
         }
         other => Err(Error::NoSupportedSecurity(vec![u32::from(other)])),
     }
+}
+
+/// The Tight type when the server offers it next to nothing but None and
+/// the VNC password, as TightVNC 2 does: inside it the same two, plus the
+/// file transfer the plain types lack. Next to anything else (TurboVNC
+/// offers it with VeNCrypt and Unix logins) the usual preference holds.
+fn tight_offer(offered: &[u8]) -> Option<u8> {
+    let plain = [SECURITY_NONE, SECURITY_VNC, SECURITY_TIGHT];
+    (offered.contains(&SECURITY_TIGHT) && offered.iter().all(|kind| plain.contains(kind)))
+        .then_some(SECURITY_TIGHT)
+}
+
+/// The Tight type: tunnels (none taken) and the authentications inside,
+/// of which the client takes the VNC password or None. Returns the one
+/// taken.
+async fn tight<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    minor: u8,
+    config: &Config,
+) -> Result<&'static str, Error> {
+    let tunnels = stream.read_u32().await?;
+    if tunnels > 0 {
+        read_capabilities(stream, tunnels).await?;
+        // NOTUNNEL, which every server that lists tunnels includes.
+        stream.write_u32(0).await?;
+        stream.flush().await?;
+    }
+    let count = stream.read_u32().await?;
+    let auth = if count == 0 {
+        TIGHT_AUTH_NONE
+    } else {
+        let offered = read_capabilities(stream, count).await?;
+        let vnc = offered.contains(&TIGHT_AUTH_VNC);
+        let none = offered.contains(&TIGHT_AUTH_NONE);
+        let auth = match (vnc, none) {
+            (true, false) => TIGHT_AUTH_VNC,
+            (true, true) if config.password.is_some() => TIGHT_AUTH_VNC,
+            (_, true) => TIGHT_AUTH_NONE,
+            (false, false) => return Err(Error::NoSupportedSecurity(offered)),
+        };
+        stream.write_u32(auth).await?;
+        auth
+    };
+    if auth == TIGHT_AUTH_VNC {
+        vnc_auth(stream, config.password.as_deref()).await?;
+    }
+    // As with the plain types, 3.3 and 3.7 send no result for None.
+    if minor == 8 || auth != TIGHT_AUTH_NONE {
+        check_security_result(stream, minor).await?;
+    }
+    Ok(if auth == TIGHT_AUTH_VNC { "VNC" } else { "None" })
 }
 
 /// Whether the client may authenticate with `kind`, a type it supports.
@@ -878,6 +1026,9 @@ fn setup_messages(config: &Config, width: u16, height: u16) -> Vec<u8> {
         if config.encodings.is_empty() { &Encoding::DEFAULT_ORDER[..] } else { &config.encodings[..] };
     let mut encodings: Vec<i32> = preferred.iter().map(|encoding| encoding.code()).collect();
     encodings.extend([enc::EXTENDED_DESKTOP_SIZE, enc::DESKTOP_SIZE, enc::CURSOR, enc::LAST_RECT]);
+    // UltraVNC answers with its file transfer version; other servers
+    // ignore the number.
+    encodings.push(files::ULTRA_FT_VERSION_ENCODING);
     if let Some(quality) = config.jpeg_quality {
         encodings.push(enc::JPEG_QUALITY_0 + i32::from(quality.min(9)));
     }
@@ -923,11 +1074,13 @@ async fn run_connection(
     config: &Config,
     dead_after: Duration,
     shared: &Shared,
-    input: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    control: &mut Control,
     received_update: &AtomicBool,
     on_event: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<(), Error> {
+    let Control { input, files, .. } = control;
     let (width, height) = (handshake.width, handshake.height);
+    let tight_files = handshake.tight_files;
     {
         let mut fb = shared.framebuffer.lock().expect("framebuffer lock poisoned");
         // After a reconnect to the same screen, keep showing the old picture
@@ -959,13 +1112,25 @@ async fn run_connection(
             None => std::future::pending().await,
         }
     };
+    // File messages from the server go to the file task without waiting,
+    // so the reader never waits for the file side; the task's own messages wait
+    // behind the input, a block at a time.
+    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+    let (file_out_tx, mut file_out_rx) = mpsc::channel(FILE_BLOCKS_QUEUED);
+    let reading =
+        Reading { shared, next_request, received_update, files: &incoming_tx, tight_files, on_event };
+    let file_link = files::Link { incoming: &mut incoming_rx, out: &file_out_tx, on_event };
     tokio::select! {
-        result = read_loop(&mut reader, shared, &mut decoders, next_request, received_update, on_event) => result,
-        result = write_loop(&mut writer, &mut requests_rx, input) => result,
+        result = read_loop(&mut reader, &mut decoders, reading) => result,
+        result = write_loop(&mut writer, &mut requests_rx, input, &mut file_out_rx) => result,
         error = watchdog(started, &last_received, &requests_tx, dead_after) => Err(error),
+        result = files::run(files, tight_files, file_link) => result,
         () = pace => Ok(()),
     }
 }
+
+/// File blocks waiting for the socket: at UltraVNC's 32 KiB, 256 KiB.
+const FILE_BLOCKS_QUEUED: usize = 8;
 
 /// Where the request for the next update goes once one arrives.
 #[derive(Clone, Copy)]
@@ -1051,6 +1216,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     writer: &mut W,
     requests: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     input: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    files: &mut mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), Error> {
     loop {
         let message = tokio::select! {
@@ -1060,6 +1226,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 Some(message) => message,
                 None => return Ok(()),
             },
+            Some(message) = files.recv() => message,
         };
         writer.write_all(&message).await?;
         writer.flush().await?;
@@ -1077,14 +1244,24 @@ struct UpdateOutcome {
     cursor_changed: bool,
 }
 
+/// What the read loop updates and where it sends what it reads.
+struct Reading<'a> {
+    shared: &'a Shared,
+    next_request: NextRequest<'a>,
+    received_update: &'a AtomicBool,
+    files: &'a mpsc::UnboundedSender<Incoming>,
+    /// The server is TightVNC with file transfer, whose replies start
+    /// with 0xFC.
+    tight_files: bool,
+    on_event: &'a (dyn Fn(Event) + Send + Sync),
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(
     reader: &mut R,
-    shared: &Shared,
     decoders: &mut Decoders,
-    next_request: NextRequest<'_>,
-    received_update: &AtomicBool,
-    on_event: &(dyn Fn(Event) + Send + Sync),
+    reading: Reading<'_>,
 ) -> Result<(), Error> {
+    let Reading { shared, next_request, received_update, files, tight_files, on_event } = reading;
     loop {
         match reader.read_u8().await? {
             0 => {
@@ -1134,6 +1311,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     reader.read_exact(&mut bytes).await?;
                     on_event(Event::CutText(latin1_to_string(&bytes)));
                 }
+            }
+            files::ULTRA_MESSAGE => {
+                let message = files::read_ultra(reader).await?;
+                let _ = files.send(Incoming::Ultra(message));
+            }
+            files::TIGHT_MESSAGE if tight_files => {
+                let reply = files::read_tight(reader).await?;
+                let _ = files.send(Incoming::Tight(reply));
             }
             other => return Err(Error::Protocol(format!("unknown server message {other}"))),
         }

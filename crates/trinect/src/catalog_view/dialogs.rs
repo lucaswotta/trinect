@@ -831,15 +831,7 @@ mod tests {
             ],
             ..Catalog::default()
         };
-        catalog.teams.push(crate::team::Source {
-            id: "n2".into(),
-            name: "Suporte N2".into(),
-            kind: crate::team::Kind::Folder,
-            source: String::new(),
-            mode: crate::team::Mode::Ro,
-            synced: None,
-            unloaded: false,
-        });
+        catalog.teams.push(crate::team::Source::new("n2".into(), "Suporte N2".into(), String::new()));
         catalog.normalize();
         assert_eq!(
             delete_destinations(&catalog, "Filiais/Filial 117"),

@@ -1,5 +1,5 @@
 ; Windows installer. Built by .github/workflows/release.yml:
-;   iscc /DAppVersion=1.0.0 /DStageDir=<folder with trinect.exe> /O<out> trinect.iss
+;   iscc /DAppVersion=1.1.0 /DStageDir=<folder with trinect.exe> /O<out> trinect.iss
 
 #ifndef AppVersion
   #error Pass /DAppVersion=<version>

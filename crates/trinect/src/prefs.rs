@@ -38,6 +38,9 @@ pub struct Preferences {
     pub thumbnail_quality: ThumbnailQuality,
     /// `None` uses Trinect's own file in the config folder.
     pub known_hosts: Option<PathBuf>,
+    /// What an SSH host key never seen does; a group of the catalog may
+    /// say otherwise (`GroupCredential::host_keys`).
+    pub host_keys: HostKeys,
     /// Where relative key files of the connections are taken from; `None`
     /// is `~/.ssh`.
     pub ssh_keys_dir: Option<PathBuf>,
@@ -164,6 +167,7 @@ impl Default for Preferences {
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
+            host_keys: HostKeys::Ask,
             ssh_keys_dir: None,
             terminal_font: None,
             terminal_font_size: 14.0,
@@ -204,6 +208,32 @@ impl Language {
             Language::PtBr => t!("language-pt-br"),
             Language::En => t!("language-en"),
         }
+    }
+}
+
+/// "Chave de host nova": an SSH host key never seen is asked about or, as
+/// `StrictHostKeyChecking=accept-new`, recorded without asking. A key
+/// that differs from the recorded one is refused either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostKeys {
+    Ask,
+    AcceptNew,
+}
+
+impl HostKeys {
+    pub const ALL: [HostKeys; 2] = [HostKeys::Ask, HostKeys::AcceptNew];
+
+    pub fn label(self) -> String {
+        match self {
+            HostKeys::Ask => t!("host-keys-ask"),
+            HostKeys::AcceptNew => t!("host-keys-accept-new"),
+        }
+    }
+
+    /// The group's choice, when it has one, over the preference.
+    pub fn accept_new(preference: HostKeys, group: Option<HostKeys>) -> bool {
+        group.unwrap_or(preference) == HostKeys::AcceptNew
     }
 }
 
@@ -499,6 +529,7 @@ mod tests {
             verbose_log: true,
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),
+            host_keys: HostKeys::AcceptNew,
             ssh_keys_dir: None,
             terminal_font: Some("DejaVu Sans Mono".into()),
             terminal_font_size: 12.5,
@@ -529,6 +560,7 @@ mod tests {
             update_checked: Some(1_765_000_000),
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
+        assert!(text.contains("host_keys = \"accept-new\""), "{text}");
         assert_eq!(toml::from_str::<Preferences>(&text).unwrap(), prefs);
         assert_eq!(prefs.release_key(), egui::Key::Pause);
         assert_eq!(prefs.zoom(), 1.1);
@@ -538,6 +570,7 @@ mod tests {
 
         let defaults: Preferences = toml::from_str("theme = \"light\"").unwrap();
         assert_eq!(defaults, Preferences { theme: theme::LIGHT.into(), ..Preferences::default() });
+        assert_eq!(defaults.host_keys, HostKeys::Ask, "asks unless told otherwise");
         assert_eq!(Preferences::default().app_theme().name, theme::DARK);
         let unknown =
             Preferences { theme: "apagado".into(), terminal_theme: "apagado".into(), ..defaults.clone() };

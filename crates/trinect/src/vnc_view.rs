@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{
@@ -9,6 +10,7 @@ use trinect_rfb::{Changes, Framebuffer, Input, Screen, Session, keysym};
 
 use crate::grab::KeyboardGrab;
 use crate::keyboard::{ReleaseTap, modifier_changes, shortcut_keysym, special_keysym};
+use crate::vnc_files::VncFiles;
 
 const WHEEL_UP: u8 = 1 << 3;
 const WHEEL_DOWN: u8 = 1 << 4;
@@ -90,6 +92,16 @@ pub struct VncView {
     clipboard: String,
     /// Frames left in which a Paste event answers our own clipboard read.
     clipboard_probe: u8,
+    /// Files moved to and from the server, and their panel.
+    pub files: VncFiles,
+    /// A V press reached the screen, or Ctrl+V brought text, since the last
+    /// V release. Without either, egui took Ctrl+V on a clipboard with no
+    /// text, which may hold copied files.
+    v_seen: bool,
+    /// Reads the files copied on this machine; tests read none.
+    clipboard_files: fn() -> Vec<PathBuf>,
+    /// Files pasted with Ctrl+V this frame, sent after the input.
+    pasted: Vec<PathBuf>,
     was_focused: bool,
     window_was_focused: bool,
     /// Shared with the session task, which repaints on a new frame only
@@ -121,6 +133,10 @@ impl VncView {
             remote_cursor: None,
             clipboard: String::new(),
             clipboard_probe: 0,
+            files: VncFiles::new(),
+            v_seen: false,
+            clipboard_files: crate::vnc_files::clipboard_files,
+            pasted: Vec::new(),
             was_focused: false,
             window_was_focused: false,
             shown: Shown::default(),
@@ -200,6 +216,10 @@ impl VncView {
         }
         self.was_focused = focused;
         self.window_was_focused = window_focused;
+        let pasted = std::mem::take(&mut self.pasted);
+        if !pasted.is_empty() {
+            self.files.send(session, pasted);
+        }
     }
 
     fn sync_texture(&mut self, ctx: &egui::Context, session: &Session) {
@@ -350,8 +370,23 @@ impl VncView {
                     self.release_keys(session);
                     return false;
                 }
+                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. }
+                    if !self.v_seen && modifiers.command =>
+                {
+                    self.sync_modifiers(session, modifiers);
+                    let files = (self.clipboard_files)();
+                    if !files.is_empty() {
+                        self.pasted = files;
+                    } else if modifiers.command {
+                        // Nothing to paste here: the server pastes what it has.
+                        tap(session, u32::from('v'));
+                    }
+                }
                 egui::Event::Key { key, pressed, modifiers, .. } => {
                     self.sync_modifiers(session, modifiers);
+                    if key == Key::V {
+                        self.v_seen = pressed;
+                    }
                     if let Some(sym) = special_keysym(key) {
                         self.send_key(session, sym, pressed);
                     } else if pressed
@@ -370,7 +405,14 @@ impl VncView {
                 }
                 egui::Event::Copy => tap(session, copy_key),
                 egui::Event::Cut => tap(session, cut_key),
+                egui::Event::PasteImage(_) => {
+                    self.v_seen = true;
+                    tap(session, paste_key);
+                }
                 egui::Event::Paste(text) => {
+                    if self.last_modifiers.command && !answers_probe {
+                        self.v_seen = true;
+                    }
                     if self.clipboard_sync && text != self.clipboard {
                         session.send(Input::CutText(text.clone()));
                         self.clipboard = text;
@@ -616,6 +658,12 @@ mod tests {
     /// Clicks the view, plays `frames` and returns every input message the
     /// client sent, pointer events included.
     fn play_view(view_only: bool, frames: Vec<Frame>) -> Vec<Sent> {
+        run_view(view_only, Vec::new, frames).0
+    }
+
+    /// `play_view` with `copied` as the files on this machine's clipboard;
+    /// returns the view too, with what it has to say.
+    fn run_view(view_only: bool, copied: fn() -> Vec<PathBuf>, frames: Vec<Frame>) -> (Vec<Sent>, VncView) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (client_io, mut server) = duplex(1 << 16);
         let server_task = runtime.spawn(async move {
@@ -639,6 +687,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut view = VncView::new(Key::ControlRight);
         view.view_only = view_only;
+        view.clipboard_files = copied;
         let mut grab = KeyboardGrab::unavailable();
         let center = Pos2::new(400.0, 300.0);
         let click = vec![
@@ -675,7 +724,7 @@ mod tests {
         }
         drop(session);
         let bytes = runtime.block_on(server_task).unwrap();
-        parse_client_messages(&bytes)
+        (parse_client_messages(&bytes), view)
     }
 
     fn parse_client_messages(bytes: &[u8]) -> Vec<Sent> {
@@ -823,6 +872,46 @@ mod tests {
             vec![
                 Sent::Key(keysym::CONTROL_L, true),
                 Sent::CutText("olá".into()),
+                Sent::Key(v, true),
+                Sent::Key(v, false),
+                Sent::Key(keysym::CONTROL_L, false),
+            ]
+        );
+    }
+
+    /// egui takes Ctrl+V without a key event when the clipboard has no
+    /// text; only the release of V arrives.
+    fn ctrl_v_without_text() -> Vec<Frame> {
+        vec![
+            frame(Modifiers::NONE, vec![]),
+            frame(Modifiers::NONE, vec![]),
+            frame(CTRL, vec![]),
+            frame(CTRL, vec![key(Key::V, false, CTRL)]),
+            frame(Modifiers::NONE, vec![]),
+        ]
+    }
+
+    #[test]
+    fn ctrl_v_of_copied_files_sends_files_not_the_key() {
+        let copied = || vec![PathBuf::from("relatorio.pdf")];
+        let (sent, mut view) = run_view(false, copied, ctrl_v_without_text());
+        let keys: Vec<Sent> = sent.into_iter().filter(|sent| !matches!(sent, Sent::Pointer(_))).collect();
+        let ctrl = |down| Sent::Key(keysym::CONTROL_L, down);
+        assert_eq!(keys, vec![ctrl(true), ctrl(false)]);
+        // The scripted server has no file extension, which the app says.
+        let notices = view.files.take_notices();
+        assert_eq!(notices, vec![(crate::notices::Kind::Warn, crate::i18n::t!("vnc-files-unsupported"))]);
+    }
+
+    #[test]
+    fn ctrl_v_of_nothing_lets_the_server_paste() {
+        let (sent, _) = run_view(false, Vec::new, ctrl_v_without_text());
+        let keys: Vec<Sent> = sent.into_iter().filter(|sent| !matches!(sent, Sent::Pointer(_))).collect();
+        let v = u32::from('v');
+        assert_eq!(
+            keys,
+            vec![
+                Sent::Key(keysym::CONTROL_L, true),
                 Sent::Key(v, true),
                 Sent::Key(v, false),
                 Sent::Key(keysym::CONTROL_L, false),

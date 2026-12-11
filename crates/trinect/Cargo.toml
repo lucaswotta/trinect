@@ -12,12 +12,16 @@ rust-version.workspace = true
 trinect-rfb.workspace = true
 trinect-ssh.workspace = true
 tokio = { workspace = true, features = ["fs"] }
-eframe = "0.37"
+# glow is the renderer tried last, when wgpu cannot start on the GPU.
+eframe = { version = "0.37", features = ["glow"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
 directories = "6.0"
 rfd = "0.17"
+# Already built by egui-winit; reads the files copied in the file manager
+# for Ctrl+V on the VNC screen, which egui's clipboard does not.
+arboard = { version = "3.7", default-features = false }
 # Already built by epaint; writes the last screen of each connection.
 png = "0.18"
 # Local date and hour of a kept screen ("imagem de hoje 14:32").
@@ -49,6 +53,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # The in-process SSH server of the trinect-ssh tests, for the forwards;
 # already built for trinect-ssh, with the same features.
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+# The SFTP errors a listing gets, to test which ones reopen the channel;
+# already built for trinect-ssh.
+russh-sftp = "4.0"
 
 # Keyboard capture uses the crates winit already links: no new code is built.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -58,6 +65,15 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 x11-dl = "2.21"
 
 [target.'cfg(windows)'.dependencies]
+# Already built by wgpu; the shell's drag of files out of the SFTP tree,
+# which windows-sys cannot call (COM methods).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

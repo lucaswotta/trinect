@@ -3,9 +3,12 @@
 //! contrast pairs checked as the colors change. Nothing reaches the app
 //! until Save.
 
-use eframe::egui::{self, Color32};
+use std::path::PathBuf;
 
-use crate::components;
+use eframe::egui::{self, Color32};
+use tokio::runtime::Handle;
+
+use crate::components::{self, PathPick};
 use crate::i18n::t;
 use crate::icons::Icon;
 use crate::prefs::Preferences;
@@ -163,7 +166,8 @@ pub fn save(prefs: &mut Preferences, draft: AppTheme) {
 /// A button of the footer row.
 enum Footer {
     Import,
-    Export,
+    /// The file chosen in the system window.
+    Export(PathBuf),
     Cancel,
     Save,
 }
@@ -211,7 +215,7 @@ impl ThemeEditor {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut Preferences) -> Outcome {
+    pub fn show(&mut self, ctx: &egui::Context, runtime: &Handle, prefs: &mut Preferences) -> Outcome {
         let mut outcome = Outcome::Open;
         let failures = self.draft.contrast_failures();
         let response =
@@ -235,7 +239,7 @@ impl ThemeEditor {
                         .max_rect(list.shrink2(egui::vec2(style::SPACE_3, style::SPACE_3)))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                self.list_ui(&mut left, &failures);
+                self.list_ui(&mut left, runtime, &failures);
                 let side = egui::Rect::from_min_max(egui::pos2(list.right(), body.top()), body.max);
                 let mut right = ui.new_child(
                     egui::UiBuilder::new()
@@ -256,11 +260,14 @@ impl ThemeEditor {
                         if ui.add(import.on(importing)).clicked() {
                             left = Some(Footer::Import);
                         }
-                        if ui
-                            .add(components::button(t!("settings-theme-export")).icon(Icon::Export))
-                            .clicked()
+                        let export = components::button(t!("settings-theme-export")).icon(Icon::Export);
+                        let home = std::env::home_dir().unwrap_or_default();
+                        let suggested = home.join(self.draft.file_name()).display().to_string();
+                        let pick = PathPick::Save(&["toml"]);
+                        if let Some(path) =
+                            components::browse(ui, export, runtime, "theme-export", pick, &suggested)
                         {
-                            left = Some(Footer::Export);
+                            left = Some(Footer::Export(path));
                         }
                     },
                     |ui| {
@@ -279,8 +286,8 @@ impl ThemeEditor {
                         self.import = if importing { None } else { Some(String::new()) };
                         self.import_error = None;
                     }
-                    Some(Footer::Export) => {
-                        self.message = Some(crate::settings_view::export_theme(&self.draft))
+                    Some(Footer::Export(path)) => {
+                        self.message = Some(crate::settings_view::export_theme(&self.draft, &path))
                     }
                     Some(Footer::Save) if failures.is_empty() || self.confirm => {
                         save(prefs, self.draft.clone());
@@ -296,7 +303,7 @@ impl ThemeEditor {
         outcome
     }
 
-    fn list_ui(&mut self, ui: &mut egui::Ui, failures: &[theme::Failure]) {
+    fn list_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, failures: &[theme::Failure]) {
         let current = theme::current(ui.ctx());
         ui.spacing_mut().item_spacing.y = style::SPACE_2;
         egui::Grid::new("theme-editor-head")
@@ -316,7 +323,7 @@ impl ThemeEditor {
                 }
                 ui.end_row();
             });
-        self.import_ui(ui);
+        self.import_ui(ui, runtime);
         egui::ScrollArea::vertical().id_salt("theme-editor-tokens").max_height(ui.available_height()).show(
             ui,
             |ui| {
@@ -569,18 +576,18 @@ impl ThemeEditor {
 
     /// The path row of "Importar tema TOML": the file's colors replace the
     /// draft, still to be saved.
-    fn import_ui(&mut self, ui: &mut egui::Ui) {
+    fn import_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle) {
         let Some(path) = &mut self.import else { return };
         let mut imported = None;
         ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(path)
-                .hint_text(
-                    egui::RichText::new(t!("settings-theme-import-hint"))
-                        .font(style::monospace(style::TEXT_BODY)),
-                )
-                .font(style::monospace(style::TEXT_BODY))
-                .desired_width(ui.available_width() - 90.0);
-            let field = components::field(ui, edit, None);
+            let room = egui::vec2(ui.available_width() - 90.0, style::CONTROL_HEIGHT);
+            let hint = t!("settings-theme-import-hint");
+            let field = ui
+                .allocate_ui(room, |ui| {
+                    let pick = PathPick::File(&["toml"]);
+                    components::path_field(ui, runtime, "theme-import", path, pick, Some(&hint), false)
+                })
+                .inner;
             if path.is_empty() && ui.memory(|memory| memory.focused().is_none()) {
                 field.request_focus();
             }

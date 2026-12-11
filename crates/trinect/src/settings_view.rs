@@ -4,16 +4,17 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, KeyboardShortcut};
+use tokio::runtime::Handle;
 use trinect_ssh::known_hosts;
 
 use crate::catalog::{Catalog, SavedCommand};
 use crate::catalog_view::CatalogAction;
-use crate::components;
+use crate::components::{self, PathPick};
 use crate::fonts::MonoFont;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::prefs::{
-    LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
+    HostKeys, LAYOUT_WIDTH_MAX, Language, Layout, OPEN_MANY_ASK, Preferences, RELEASE_KEYS, SCROLLBACK_LINES,
     ThumbnailQuality, UI_SCALES, release_key_label,
 };
 use crate::session_layout;
@@ -111,9 +112,7 @@ pub enum TeamRequest {
 #[derive(Default)]
 struct TeamForm {
     name: String,
-    kind: crate::team::Kind,
     source: String,
-    editable: bool,
     /// Add was pressed with a field empty.
     tried: bool,
 }
@@ -170,12 +169,13 @@ impl SettingsView {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
+        runtime: &Handle,
         prefs: &mut Preferences,
         fonts: Option<&[MonoFont]>,
         catalog: &mut Catalog,
     ) -> bool {
         if let Some(editor) = &mut self.editor {
-            match editor.show(ctx, prefs) {
+            match editor.show(ctx, runtime, prefs) {
                 Outcome::Open => {}
                 Outcome::Close => self.editor = None,
                 Outcome::Saved(message) => {
@@ -218,7 +218,7 @@ impl SettingsView {
                             .show(ui, |ui| {
                                 ui.set_width(pane.width() - 2.0 * style::SPACE_6);
                                 ui.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, style::SPACE_4);
-                                self.pane_ui(ui, prefs, fonts, catalog);
+                                self.pane_ui(ui, runtime, prefs, fonts, catalog);
                             });
                     });
                 ui.allocate_rect(body, egui::Sense::hover());
@@ -343,6 +343,7 @@ impl SettingsView {
     fn pane_ui(
         &mut self,
         ui: &mut egui::Ui,
+        runtime: &Handle,
         prefs: &mut Preferences,
         fonts: Option<&[MonoFont]>,
         catalog: &mut Catalog,
@@ -352,15 +353,15 @@ impl SettingsView {
             Pane::Session => self.layout_ui(ui, prefs),
             Pane::Terminal => self.terminal_ui(ui, prefs, fonts),
             Pane::Keyboard => self.keyboard_ui(ui, prefs),
-            Pane::Commands => self.commands_ui(ui, catalog),
+            Pane::Commands => self.commands_ui(ui, runtime, catalog),
             Pane::Connection => {
-                self.connection_ui(ui, prefs, catalog);
+                self.connection_ui(ui, runtime, prefs, catalog);
                 self.local_vault_ui(ui);
                 self.host_keys_ui(ui, prefs);
             }
             Pane::Catalog => {
                 self.data_ui(ui);
-                self.team_ui(ui, catalog);
+                self.team_ui(ui, runtime, catalog);
             }
             Pane::Updates => updates_ui(ui, prefs),
             Pane::About => self.about_ui(ui, prefs),
@@ -544,7 +545,13 @@ impl SettingsView {
 
     /// The `conexao` pane: what happens to a connection and the machine
     /// state test, then the VNC picture and the SSH files.
-    fn connection_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences, catalog: &Catalog) {
+    fn connection_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        runtime: &Handle,
+        prefs: &mut Preferences,
+        catalog: &Catalog,
+    ) {
         components::form_grid(ui, "connection", |ui| {
             components::form_label(ui, &t!("settings-reconnect"));
             components::checkbox(ui, &mut prefs.auto_reconnect, t!("settings-auto-reconnect-hint"));
@@ -622,7 +629,7 @@ impl SettingsView {
                 thumbnail_rows(ui, prefs);
             });
         });
-        self.ssh_ui(ui, prefs);
+        self.ssh_ui(ui, runtime, prefs);
     }
 
     /// "Cofre local de senhas": created, unlocked or locked here, for
@@ -701,7 +708,7 @@ impl SettingsView {
         self.vault_confirm.clear();
     }
 
-    fn ssh_ui(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
+    fn ssh_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, prefs: &mut Preferences) {
         let default_known_hosts = known_hosts::default_path().map(|path| path.display().to_string());
         let default_keys = std::env::home_dir().map(|home| home.join(".ssh").display().to_string());
         ui.vertical(|ui| {
@@ -723,15 +730,26 @@ impl SettingsView {
                     self.host_keys = None;
                 }
                 ui.end_row();
+                components::form_label(ui, &t!("settings-new-host-key"));
+                egui::ComboBox::from_id_salt("host-keys")
+                    .width(SELECT_M)
+                    .selected_text(prefs.host_keys.label())
+                    .show_ui(ui, |ui| {
+                        for host_keys in HostKeys::ALL {
+                            ui.selectable_value(&mut prefs.host_keys, host_keys, host_keys.label());
+                        }
+                    });
+                ui.end_row();
+                components::form_hint(ui, &t!("settings-new-host-key-hint"));
                 components::form_label(ui, &t!("settings-keys-dir"));
-                let field = components::field(
+                let field = components::path_field(
                     ui,
-                    egui::TextEdit::singleline(&mut self.keys_dir_text)
-                        .hint_text(default_keys.unwrap_or_default())
-                        .font(egui::TextStyle::Monospace)
-                        .clip_text(true)
-                        .desired_width(f32::INFINITY),
-                    None,
+                    runtime,
+                    "settings-keys-dir",
+                    &mut self.keys_dir_text,
+                    PathPick::Folder,
+                    default_keys.as_deref(),
+                    false,
                 );
                 if field.changed() {
                     prefs.ssh_keys_dir = path_or_none(&self.keys_dir_text);
@@ -793,8 +811,7 @@ impl SettingsView {
 
     /// The `equipe` pane of the mockup: one row per source in one box, then
     /// the form to add one.
-    fn team_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
-        use crate::team::{Kind, Mode, Source};
+    fn team_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &Catalog) {
         let theme = theme::current(ui.ctx());
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -842,34 +859,11 @@ impl SettingsView {
                                 ui.spacing_mut().item_spacing.y = style::SPACE_1;
                                 let caption =
                                     |text: String| egui::RichText::new(text).size(style::TEXT_CAPTION);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(
-                                        egui::RichText::new(&source.name)
-                                            .font(style::strong(style::TEXT_CAPTION))
-                                            .color(theme.text_strong.color32()),
-                                    );
-                                    let kind = match source.kind {
-                                        Kind::Git => t!("team-kind-git"),
-                                        Kind::Folder => t!("team-kind-folder"),
-                                        Kind::Csv => t!("team-kind-csv"),
-                                        Kind::Url => t!("team-kind-url"),
-                                        Kind::Command => t!("team-kind-command"),
-                                    };
-                                    let mode = if source.mode == Mode::Ro {
-                                        t!("team-mode-ro")
-                                    } else {
-                                        t!("team-mode-rw")
-                                    };
-                                    ui.label(
-                                        caption(format!(
-                                            " · {} · {}",
-                                            kind.to_lowercase(),
-                                            mode.to_lowercase()
-                                        ))
-                                        .color(theme.text_weak.color32()),
-                                    );
-                                });
+                                ui.label(
+                                    egui::RichText::new(&source.name)
+                                        .font(style::strong(style::TEXT_CAPTION))
+                                        .color(theme.text_strong.color32()),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&source.source)
@@ -980,57 +974,25 @@ impl SettingsView {
                         components::field_error(ui, &missing);
                         ui.end_row();
                     }
-                    components::form_label(ui, &t!("team-source"));
-                    let kind_label = |kind: Kind| match kind {
-                        Kind::Folder => t!("team-kind-folder-long"),
-                        Kind::Git => t!("team-kind-git-long"),
-                        Kind::Csv => t!("team-kind-csv-long"),
-                        Kind::Url => t!("team-kind-url-long"),
-                        Kind::Command => t!("team-kind-command-long"),
-                    };
-                    egui::ComboBox::from_id_salt("team-kind")
-                        .width(TEAM_FIELD)
-                        .selected_text(kind_label(form.kind))
-                        .show_ui(ui, |ui| {
-                            for kind in [Kind::Folder, Kind::Git, Kind::Csv, Kind::Url, Kind::Command] {
-                                ui.selectable_value(&mut form.kind, kind, kind_label(kind));
-                            }
-                        });
-                    ui.end_row();
                     components::form_label(ui, &t!("team-path"));
-                    let hint = match form.kind {
-                        Kind::Git => "https://git.example.org/equipe/catalogo.git",
-                        Kind::Folder => "/mnt/rede/equipe/catalogo.toml",
-                        Kind::Csv => "/mnt/rede/inventario/maquinas.csv",
-                        Kind::Url => "https://inventario.example.org/maquinas.json",
-                        Kind::Command => "~/bin/listar-maquinas.sh",
-                    };
                     let source_missing = form.tried && form.source.trim().is_empty();
-                    let path = egui::TextEdit::singleline(&mut form.source)
-                        .hint_text(egui::RichText::new(hint).font(style::monospace(style::TEXT_BODY)))
-                        .font(style::monospace(style::TEXT_BODY))
-                        .desired_width(TEAM_FIELD);
-                    components::form_field(ui, path, source_missing);
+                    ui.allocate_ui(egui::vec2(TEAM_FIELD, style::CONTROL_HEIGHT), |ui| {
+                        components::path_field(
+                            ui,
+                            runtime,
+                            "team-source",
+                            &mut form.source,
+                            PathPick::File(&["toml"]),
+                            Some("https://intranet.example.org/equipe.toml"),
+                            source_missing,
+                        )
+                    });
                     ui.end_row();
                     if source_missing {
                         ui.label("");
                         components::field_error(ui, &missing);
                         ui.end_row();
                     }
-                    components::form_label(ui, &t!("team-permission"));
-                    // The sheet belongs to whoever keeps the inventory.
-                    let editable = form.editable && !form.kind.is_sheet();
-                    let mode = if editable { t!("team-mode-rw") } else { t!("team-mode-ro") };
-                    ui.add_enabled_ui(!form.kind.is_sheet(), |ui| {
-                        egui::ComboBox::from_id_salt("team-mode")
-                            .width(TEAM_FIELD)
-                            .selected_text(mode)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut form.editable, false, t!("team-mode-ro"));
-                                ui.selectable_value(&mut form.editable, true, t!("team-mode-rw"));
-                            });
-                    });
-                    ui.end_row();
                     ui.label("");
                     ui.horizontal(|ui| {
                         if ui.add(components::button(t!("app-cancel"))).clicked() {
@@ -1042,19 +1004,11 @@ impl SettingsView {
                         if ui.add_enabled(self.team_syncing.is_none(), add).clicked() || submit {
                             form.tried = true;
                             if !form.name.trim().is_empty() && !form.source.trim().is_empty() {
-                                self.team_request = Some(TeamRequest::Add(Source {
-                                    id: format!("t{}", crate::catalog::new_id()),
-                                    name: form.name.trim().to_string(),
-                                    kind: form.kind,
-                                    source: form.source.trim().to_string(),
-                                    mode: if form.editable && !form.kind.is_sheet() {
-                                        Mode::Rw
-                                    } else {
-                                        Mode::Ro
-                                    },
-                                    synced: None,
-                                    unloaded: false,
-                                }));
+                                self.team_request = Some(TeamRequest::Add(crate::team::Source::new(
+                                    format!("t{}", crate::catalog::new_id()),
+                                    form.name.trim().to_string(),
+                                    form.source.trim().to_string(),
+                                )));
                                 close = true;
                             }
                         }
@@ -1070,7 +1024,28 @@ impl SettingsView {
     /// `commandsPane` of the mockup, as a list that keeps its height with
     /// any number of commands: a filter, a row per command grouped by
     /// scope, and the card of the one picked under it.
-    fn commands_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) {
+    /// The commands of a team are the team's: they are neither listed nor
+    /// changed here, imported over nor exported, and the indices of the
+    /// pane are those of this person's commands alone, which a sync does
+    /// not move.
+    fn commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
+        let mut team = Vec::new();
+        let mut index = 0;
+        catalog.commands.retain(|command| {
+            let of_team = crate::team::team_id(&command.scope).is_some();
+            if of_team {
+                team.push((index, command.clone()));
+            }
+            index += 1;
+            !of_team
+        });
+        self.personal_commands_ui(ui, runtime, catalog);
+        for (index, command) in team {
+            catalog.commands.insert(index.min(catalog.commands.len()), command);
+        }
+    }
+
+    fn personal_commands_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) {
         let theme = theme::current(ui.ctx());
         components::note(ui, &t!("settings-commands-note"));
         let scopes: Vec<String> = std::iter::once(String::new())
@@ -1210,13 +1185,13 @@ impl SettingsView {
                 self.command_file = Some(CommandFile { export: true, path: default_library_path() });
             }
         });
-        changed |= self.command_file_ui(ui, catalog);
+        changed |= self.command_file_ui(ui, runtime, catalog);
         self.commands_changed |= changed;
     }
 
     /// The path of the library being imported or exported, under the
     /// buttons; whether the import added commands.
-    fn command_file_ui(&mut self, ui: &mut egui::Ui, catalog: &mut Catalog) -> bool {
+    fn command_file_ui(&mut self, ui: &mut egui::Ui, runtime: &Handle, catalog: &mut Catalog) -> bool {
         let mut added = false;
         if let Some(file) = &mut self.command_file {
             let mut run = false;
@@ -1228,6 +1203,13 @@ impl SettingsView {
                 let room = ui.available_width() - 2.0 * SCOPE_WIDTH;
                 let field = components::small_field(ui, field, room.max(SCOPE_WIDTH));
                 run = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let browse = components::button(t!("browse")).icon(Icon::FolderOpen).small();
+                let pick = if file.export { PathPick::Save(&["toml"]) } else { PathPick::File(&["toml"]) };
+                if let Some(picked) =
+                    components::browse(ui, browse, runtime, "settings-commands-file", pick, &file.path)
+                {
+                    file.path = picked.display().to_string();
+                }
                 let label =
                     if file.export { t!("settings-commands-export") } else { t!("settings-commands-import") };
                 run |= ui.add(components::primary(label).small()).clicked();
@@ -2396,13 +2378,9 @@ fn number_field(
     changed
 }
 
-/// Writes the theme to the home folder, under `AppTheme::file_name`.
-pub(crate) fn export_theme(edited: &AppTheme) -> (bool, String) {
-    let Some(home) = std::env::home_dir() else {
-        return (false, t!("settings-theme-no-home"));
-    };
-    let path = home.join(edited.file_name());
-    match crate::catalog::write_atomically(&path, &edited.to_toml()) {
+/// Writes the theme to `path`, chosen in the system window.
+pub(crate) fn export_theme(edited: &AppTheme, path: &std::path::Path) -> (bool, String) {
+    match crate::catalog::write_atomically(path, &edited.to_toml()) {
         Ok(()) => (true, t!("settings-theme-exported", path = path.display().to_string())),
         Err(error) => (false, error),
     }
@@ -2629,6 +2607,7 @@ mod tests {
     /// the pane grew with the list.
     #[test]
     fn commands_pane_keeps_its_height_with_many_commands() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let height = |count: usize| {
             let commands = (0..count).map(|index| saved(&format!("Comando {index}"), "uptime", "")).collect();
             let mut catalog = Catalog { commands, ..Catalog::default() };
@@ -2636,13 +2615,34 @@ mod tests {
             let ctx = egui::Context::default();
             let mut height = 0.0;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                height = ui.scope(|ui| view.commands_ui(ui, &mut catalog)).response.rect.height();
+                height = ui
+                    .scope(|ui| view.commands_ui(ui, runtime.handle(), &mut catalog))
+                    .response
+                    .rect
+                    .height();
             });
             output.textures_delta.clear();
             height
         };
         assert_eq!(height(100), height(20));
         assert!(height(5) < height(20));
+    }
+
+    /// Commands of a team come from its file: the pane neither lists nor
+    /// drops them, and they keep their place among the personal ones.
+    #[test]
+    fn commands_of_a_team_stay_out_of_the_pane() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let commands =
+            vec![saved("", "", "@n2/Rede"), saved("Disco", "df -h", ""), saved("Logs", "tail", "@n2")];
+        let mut catalog = Catalog { commands: commands.clone(), ..Catalog::default() };
+        let mut view = SettingsView::new(&Preferences::default());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.commands_ui(ui, runtime.handle(), &mut catalog);
+        });
+        output.textures_delta.clear();
+        assert_eq!(catalog.commands, commands);
     }
 
     #[test]
@@ -2686,5 +2686,37 @@ mod tests {
             usr.join("share/doc/trinect").join(THIRD_PARTY_LICENSES).canonicalize().unwrap()
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only in Portuguese: the tests share the process-wide language.
+    #[test]
+    fn every_pane_fits_the_window_width() {
+        use crate::style;
+        let width = style::DIALOG_WIDE.x - style::SETTINGS_NAV_WIDTH - 2.0 * style::SPACE_6;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for pane in super::Pane::ALL {
+            let mut prefs = Preferences::default();
+            let mut catalog = Catalog::default();
+            let mut view = SettingsView { pane, ..SettingsView::new(&prefs) };
+            let ctx = egui::Context::default();
+            style::apply(&ctx);
+            crate::fonts::install(&ctx, None).unwrap();
+            let mut right = 0.0;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let max_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(max_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.spacing_mut().item_spacing = egui::vec2(style::SPACE_2, style::SPACE_4);
+                    view.pane_ui(&mut child, runtime.handle(), &mut prefs, Some(&[]), &mut catalog);
+                    right = child.min_rect().right();
+                });
+                output.textures_delta.clear();
+            }
+            assert!(right <= width, "{pane:?} ends at {right}, past {width}");
+        }
     }
 }
