@@ -4,6 +4,10 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Corrigido
+
+- Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
+
 ## [1.1.0] - 2026-12-10
 
 ### Adicionado
