@@ -52,5 +52,14 @@ Source: "{#StageDir}\OFL-JetBrainsMono.txt"; DestDir: "{app}"; Flags: ignorevers
 Name: "{autoprograms}\Trinect"; Filename: "{app}\trinect.exe"
 Name: "{autodesktop}\Trinect"; Filename: "{app}\trinect.exe"; Tasks: desktopicon
 
+[Registry]
+; trinect:// links (docs/como-usar.md). HKA is the current user's
+; classes in a per-user install, the machine's when installed for
+; everyone; the uninstall removes the key.
+Root: HKA; Subkey: "Software\Classes\trinect"; ValueType: string; ValueName: ""; ValueData: "URL:Trinect"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\trinect"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\trinect\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\trinect.exe"",0"
+Root: HKA; Subkey: "Software\Classes\trinect\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\trinect.exe"" --open-link ""%1"""
+
 [Run]
 Filename: "{app}\trinect.exe"; Description: "{cm:LaunchProgram,Trinect}"; Flags: nowait postinstall skipifsilent

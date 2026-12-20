@@ -66,6 +66,8 @@ pub struct ConnectForm {
     /// longer change it.
     kind_picked: bool,
     pub host: String,
+    /// The tab's name when a link gives one; else the address.
+    pub name: Option<String>,
     pub vnc_port: String,
     pub vnc_password: String,
     /// With both, the screen goes through the SSH connection.
@@ -90,6 +92,7 @@ impl Default for ConnectForm {
             kind: Kind::Shell,
             kind_picked: false,
             host: String::new(),
+            name: None,
             vnc_port: DEFAULT_VNC_PORT.to_string(),
             vnc_password: String::new(),
             tunnel: true,
@@ -155,6 +158,31 @@ impl ConnectForm {
         Ok((form, connect_now))
     }
 
+    /// The form a `trinect://` link of a host outside the catalog opens,
+    /// for the user to check and connect. Without services in the link the
+    /// ports that answer choose them, as for a typed address.
+    pub fn from_link(link: &crate::link::Link) -> Self {
+        let kind = link
+            .services
+            .and_then(|services| Kind::of(Found { ssh: services.ssh || services.sftp, vnc: services.vnc }));
+        let mut form = Self {
+            kind: kind.unwrap_or(Kind::Both),
+            kind_picked: kind.is_some(),
+            host: link.host.clone().unwrap_or_default(),
+            name: link.name.clone(),
+            ssh_user: link.user.clone().unwrap_or_default(),
+            ..Self::default()
+        };
+        if let Some(port) = link.port {
+            if form.kind == Kind::Screen {
+                form.vnc_port = port.to_string();
+            } else {
+                form.ssh_port = port.to_string();
+            }
+        }
+        form
+    }
+
     /// The form "Connect to …" opens: a VNC port goes to the screen,
     /// anything else to SSH as `root` unless the text names the user; the
     /// ports that answer may then add the screen.
@@ -197,8 +225,9 @@ impl ConnectForm {
         let vnc = self.kind.has_vnc();
         let vnc_port = if vnc { port(&self.vnc_port, "VNC")? } else { DEFAULT_VNC_PORT };
         Ok(Target {
-            name: match self.kind {
-                Kind::Screen if vnc_port != DEFAULT_VNC_PORT => format!("{host}:{vnc_port}"),
+            name: match (&self.name, self.kind) {
+                (Some(name), _) => name.clone(),
+                (None, Kind::Screen) if vnc_port != DEFAULT_VNC_PORT => format!("{host}:{vnc_port}"),
                 _ => host.to_string(),
             },
             host: host.to_string(),
@@ -596,5 +625,21 @@ mod tests {
         assert!(ConnectForm::from_args(["--ssh".to_string()]).is_err());
         assert!(ConnectForm::from_args(["--senha".to_string()]).is_err());
         assert!(ConnectForm::from_args(["ops:tela".to_string()]).is_err());
+    }
+
+    #[test]
+    fn a_link_fills_the_form_without_guessing_a_user() {
+        let form = |url: &str| ConnectForm::from_link(&crate::link::parse(url).unwrap());
+        let shell = form("trinect://open?host=192.0.2.20&services=ssh,sftp&port=2222&name=Caixa%2001");
+        assert_eq!((shell.kind, shell.ssh_port.as_str(), shell.ssh_user.as_str()), (Kind::Shell, "2222", ""));
+        let screen = form("trinect://open?host=192.0.2.20&services=vnc&port=5901");
+        assert_eq!((screen.kind, screen.vnc_port.as_str()), (Kind::Screen, "5901"));
+        let unsaid = form("trinect://open?host=192.0.2.20&user=suporte");
+        assert_eq!(
+            (unsaid.kind, unsaid.kind_picked, unsaid.ssh_user.as_str()),
+            (Kind::Both, false, "suporte")
+        );
+        let named = ConnectForm { ssh_user: "suporte".into(), ..shell };
+        assert_eq!(named.target().unwrap().name, "Caixa 01");
     }
 }

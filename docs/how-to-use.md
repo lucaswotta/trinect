@@ -91,6 +91,41 @@ With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files wi
 
 The files are in `~/.config/trinect` on Linux and `%APPDATA%\trinect` on Windows (`catalog.toml`, `preferences.toml`, `known_hosts`, `teams/`). The grid pictures are in the cache (`~/.cache/trinect/screens`), and the logs in `~/.cache/trinect/logs`. Anyone who used ShellView, the app's earlier name, has connections, passwords and themes copied at the first opening.
 
-## 7. Keyboard capture on GNOME Wayland
+## 7. Opening from a trinect:// link
+
+A button or link in another system (a dashboard, an inventory, a ticket) opens the machine in a Trinect tab. The Windows installer and the `.deb` register the `trinect://` scheme; the AppImage, the `.tar.gz` and the `.zip` do not.
+
+```text
+trinect://open?host=192.0.2.10&user=suporte&name=Caixa%2001&services=ssh,sftp,vnc
+trinect://open?id=<id of the catalog connection>
+```
+
+| Parameter | Value |
+|---|---|
+| `host` | Address of the machine. Required without `id`. |
+| `id` | Id of a catalog connection; when the catalog lacks it, `host` counts. |
+| `user` | SSH user. |
+| `port` | SSH port, or the VNC port when `services` is `vnc` alone. |
+| `name` | Name of the machine. |
+| `services` | `ssh`, `sftp` and `vnc`, comma separated. |
+
+- A machine in the catalog (by `id`, or by `host`, the one with the same `user` first): opens with its credentials and its group's and with the catalog settings; the link changes nothing in it. When it already has an open tab, the link goes to that tab.
+- A machine outside the catalog: the quick connection opens filled in, without connecting. Connect there is the confirmation, and the password is typed there.
+- With Trinect open, the link becomes a tab of the open window.
+- A link never carries a password, key or token: a parameter with `pass`, `senha`, `pwd`, `secret`, `token` or `key` in its name gets the link refused with a notice. Passwords stay in each user's vault.
+
+Whoever builds the link encodes the values, as `encodeURIComponent` in JavaScript:
+
+```html
+<a href="trinect://open?host=10.29.3.200&name=Loja%20207%20Concentrador&services=ssh,sftp,vnc">Open in Trinect</a>
+```
+
+```js
+const link = `trinect://open?host=${encodeURIComponent(host)}&name=${encodeURIComponent(name)}`;
+```
+
+From the command line, `trinect --open-link "<link>"` does the same.
+
+## 8. Keyboard capture on GNOME Wayland
 
 On GNOME Wayland the app asks the compositor to inhibit the system shortcuts while the remote screen holds the keyboard. At the first capture GNOME asks whether to allow it; accept so that Alt+Tab and Super reach the remote machine. Without it, the other keys still go to the remote screen.
