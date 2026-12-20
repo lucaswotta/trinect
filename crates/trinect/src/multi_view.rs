@@ -25,6 +25,8 @@ type Job = std::pin::Pin<Box<dyn std::future::Future<Output = multi_run::Outcome
 const WIDTH: f32 = 760.0;
 const LIST_HEIGHT: f32 = 252.0;
 const RESULT_HEIGHT: f32 = 300.0;
+/// Machines named in the review sentence before "and N more".
+const REVIEW_NAMES: usize = 5;
 /// Room of the danger warning in step 2, so it does not push the buttons.
 const DANGER_ROOM: f32 = 52.0;
 /// Seconds the review lets each machine take, up to an hour for an update.
@@ -78,6 +80,8 @@ pub struct MultiWizard {
     abandoned: watch::Sender<bool>,
     /// Closing while machines run asks first whether to stop them.
     confirm_stop: bool,
+    /// The review lists every marked machine, by group.
+    show_all: bool,
 }
 
 fn in_folder(connection: &Connection, folder: &str) -> bool {
@@ -116,6 +120,7 @@ impl MultiWizard {
             stop: Arc::default(),
             abandoned: watch::Sender::new(false),
             confirm_stop: false,
+            show_all: false,
         };
         let ids = ids.unwrap_or_else(|| wizard.source_ids(catalog, sessions, false));
         wizard.picked = ids.into_iter().filter(|id| ended(sessions, id).is_none()).collect();
@@ -179,19 +184,31 @@ impl MultiWizard {
             if components::dialog_header(ui, Icon::Many, &t!("multi-title"), None, true) {
                 action = Some(MultiAction::Close);
             }
-            components::dialog_body(ui, |ui| {
-                stepper(ui, self.step);
-                match self.step {
-                    1 => self.targets_ui(ui, catalog, sessions),
-                    2 => self.command_ui(ui, catalog, runtime),
-                    3 => self.review_ui(ui, catalog),
-                    _ => {
-                        if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
-                            action = Some(notice);
+            // The steps scroll inside the window, so the buttons below stay
+            // in reach with hundreds of machines or a low window.
+            let header = ui.cursor().min.y - ui.min_rect().top();
+            let room = ctx.content_rect().height() * components::DIALOG_MAX_HEIGHT
+                - header
+                - components::DIALOG_FOOTER_HEIGHT;
+            egui::ScrollArea::vertical()
+                .id_salt("multi-steps")
+                .max_height(room.max(0.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    components::dialog_body(ui, |ui| {
+                        stepper(ui, self.step);
+                        match self.step {
+                            1 => self.targets_ui(ui, catalog, sessions),
+                            2 => self.command_ui(ui, catalog, runtime),
+                            3 => self.review_ui(ui, catalog),
+                            _ => {
+                                if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
+                                    action = Some(notice);
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    })
+                });
             let count = self.targets(catalog).len();
             let danger = !self.fetch && !multi_run::danger_words(&self.command).is_empty();
             let mut go = None;
@@ -628,9 +645,46 @@ impl MultiWizard {
         job.append(&t!("multi-review-on"), 0.0, plain.clone());
         job.append(&t!("multi-machines", count = count), 0.0, strong);
         let names: Vec<&str> = targets.iter().map(|c| c.name.as_str()).collect();
-        job.append(&format!(": {}.", names.join(", ")), 0.0, plain);
+        job.append(&format!(": {}.", names_summary(&names)), 0.0, plain);
         job.wrap.max_width = ui.available_width();
         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+        if count > REVIEW_NAMES {
+            let label = if self.show_all { t!("multi-review-hide-all") } else { t!("multi-review-show-all") };
+            if ui.add(components::button(label).small().on(self.show_all)).clicked() {
+                self.show_all = !self.show_all;
+            }
+            if self.show_all {
+                bordered(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("multi-review-all")
+                        .max_height(LIST_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Frame::NONE.inner_margin(egui::Margin::same(style::SPACE_3 as i8)).show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = style::SPACE_2;
+                                    for (folder, names) in by_group(&targets) {
+                                        let group = if folder.is_empty() {
+                                            t!("catalog-ungrouped")
+                                        } else {
+                                            catalog.folder_label(folder)
+                                        };
+                                        let heading = format!("{group} ({})", names.len());
+                                        ui.label(
+                                            RichText::new(heading).font(style::strong(style::TEXT_BODY)),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(names.join(", "))
+                                                .wrap_mode(egui::TextWrapMode::Wrap),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                });
+            }
+        }
         if self.fetch {
             let folder = self.fetch_to.lock().expect("fetch folder lock poisoned").display().to_string();
             components::note(ui, &t!("multi-review-fetch-to", folder = folder));
@@ -842,6 +896,29 @@ fn ended<'a>(sessions: &'a [OpenSession], id: &str) -> Option<&'a str> {
         reason = Some(session.ended.as_deref()?);
     }
     reason
+}
+
+/// The review sentence names a few machines and counts the rest, so it
+/// stays short with hundreds of them.
+fn names_summary(names: &[&str]) -> String {
+    match names.len().checked_sub(REVIEW_NAMES) {
+        Some(more) if more > 0 => {
+            t!("multi-review-names-more", names = names[..REVIEW_NAMES].join(", "), count = more)
+        }
+        _ => names.join(", "),
+    }
+}
+
+/// The marked machines by group, the groups in the order they first come.
+fn by_group<'a>(targets: &[&'a Connection]) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for connection in targets {
+        match groups.iter_mut().find(|(folder, _)| *folder == connection.folder) {
+            Some((_, names)) => names.push(&connection.name),
+            None => groups.push((&connection.folder, vec![&connection.name])),
+        }
+    }
+    groups
 }
 
 /// "root", or "root (2), ops (1)" when the logins differ.
@@ -1292,5 +1369,65 @@ mod tests {
         let text = report(&[stopped], true);
         assert!(text.contains(&format!("\t{}\t", t!("multi-interrupted"))), "{text}");
         assert!(text.ends_with(&format!("{} | fim", t!("multi-output-cut", kb = 3))), "{text}");
+    }
+
+    #[test]
+    fn the_review_names_a_few_machines_and_counts_the_rest() {
+        let names: Vec<String> = (1..=412).map(|n| format!("PDV {n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names_summary(&names[..5]), "PDV 1, PDV 2, PDV 3, PDV 4, PDV 5");
+        let summary = names_summary(&names);
+        assert!(summary.starts_with("PDV 1, PDV 2, PDV 3, PDV 4, PDV 5 "), "{summary}");
+        assert!(summary.ends_with(" 407"), "{summary}");
+        assert!(!summary.contains("PDV 6"), "{summary}");
+    }
+
+    #[test]
+    fn the_full_list_keeps_each_group_together() {
+        let text = [("a", "Loja 202"), ("b", "Loja 203"), ("c", "Loja 202"), ("d", "")]
+            .map(|(id, folder)| {
+                format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"192.0.2.1\"\nfolder = \"{folder}\"\n")
+            })
+            .concat();
+        let catalog: Catalog = toml::from_str(&text).unwrap();
+        let targets: Vec<&Connection> = catalog.connections.iter().collect();
+        assert_eq!(
+            by_group(&targets),
+            [("Loja 202", vec!["a", "c"]), ("Loja 203", vec!["b"]), ("", vec!["d"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn four_hundred_machines_fit_a_low_window() {
+        let text: String = (0..400)
+            .map(|n| {
+                format!(
+                    "[[connection]]\nid = \"pdv{n}\"\nname = \"PDV {n}\"\nhost = \"192.0.2.1\"\n\
+                     folder = \"Lojas/Loja {}\"\n[connection.services]\nsftp = true\nvnc = false\nssh = true\n",
+                    n / 25
+                )
+            })
+            .collect();
+        let catalog: Catalog = toml::from_str(&text).unwrap();
+        let mut wizard = MultiWizard::new(Source::Group("Lojas".into()), None, &catalog, &[]);
+        assert_eq!(wizard.targets(&catalog).len(), 400);
+        wizard.command = "uptime".into();
+        wizard.step = 3;
+        wizard.show_all = true;
+        let prompt: HostKeyPrompt = Arc::new(|_| Box::pin(async { false }));
+        let prefs = Preferences::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None).unwrap();
+        // The modal is measured in one frame and placed in the next.
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                wizard.show(ui.ctx(), &catalog, &[], &prefs, &tokio::runtime::Handle::current(), &prompt);
+            });
+            output.textures_delta.clear();
+        }
+        let dialog = ctx.memory(|memory| memory.area_rect(egui::Id::unique("multi-run"))).unwrap();
+        assert!(screen.contains_rect(dialog), "{dialog:?} out of {screen:?}");
     }
 }
