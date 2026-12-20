@@ -209,6 +209,29 @@ impl Draft {
 
     /// While the connection inherits, the SSH fields show the group
     /// credential of its group.
+    /// A host typed as `user@host:port`, the form of the quick connection,
+    /// goes to its fields. A user given that way is this connection's own,
+    /// so the group no longer fills it; a port of the VNC range is VNC's.
+    fn split_address(&mut self) {
+        let host = self.connection.host.trim();
+        if !host.contains(['@', ':']) {
+            return;
+        }
+        let Some(target) = crate::catalog_list::QuickTarget::parse(host) else { return };
+        if !target.user.is_empty() {
+            self.connection.ssh.user = target.user.clone();
+            self.connection.inherit = false;
+        }
+        if let Some(port) = target.port {
+            if target.is_vnc_port() {
+                self.vnc_port = port.to_string();
+            } else {
+                self.ssh_port = port.to_string();
+            }
+        }
+        self.connection.host = target.host;
+    }
+
     fn fill_inherited(&mut self, credentials: &BTreeMap<String, GroupCredential>, hops: &[Hop]) {
         if !self.connection.inherit {
             return;
@@ -529,6 +552,7 @@ impl ConnectionForm {
     }
 
     fn save(&mut self, connect: bool) -> FormResult {
+        self.draft.split_address();
         match self.draft.finish(&self.credentials.clone().unwrap_or_default()) {
             Ok(connection) => {
                 let changes = Secret::ALL
@@ -662,8 +686,9 @@ impl ConnectionForm {
                 }
             });
         let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.is_none());
+        // A new connection is made to be used: Enter saves and opens it.
         if enter && typing && matches!(result, FormResult::Open) && !self.unsaved {
-            result = self.save(false);
+            result = self.save(self.is_new);
         }
         // A click on the veil does not close a form, only Esc and the X do.
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
@@ -754,7 +779,7 @@ impl ConnectionForm {
         field: Option<Field>,
         first: bool,
         edit: impl FnOnce(&mut Draft) -> egui::TextEdit<'_>,
-    ) {
+    ) -> egui::Response {
         components::form_label(ui, label);
         let error = field.and_then(|field| self.error(field)).map(str::to_string);
         let response = components::form_field(ui, edit(&mut self.draft), error.is_some());
@@ -763,6 +788,7 @@ impl ConnectionForm {
         if let Some(error) = error {
             error_row(ui, &error);
         }
+        response
     }
 
     /// The focus the pane gives `response`, and the error it clears once
@@ -794,7 +820,7 @@ impl ConnectionForm {
                         .hint_text(t!("editor-name-hint"))
                         .desired_width(f32::INFINITY)
                 });
-                self.text_row(ui, &t!("catalog-form-host"), Some(Field::Host), false, |draft| {
+                let host = self.text_row(ui, &t!("catalog-form-host"), Some(Field::Host), false, |draft| {
                     egui::TextEdit::singleline(&mut draft.connection.host)
                         .hint_text(
                             egui::RichText::new(t!("catalog-form-host-hint"))
@@ -803,6 +829,11 @@ impl ConnectionForm {
                         .font(style::monospace(style::TEXT_BODY))
                         .desired_width(f32::INFINITY)
                 });
+                // Split once the typing ends: while typing, the field would
+                // lose what follows the `@`.
+                if host.lost_focus() {
+                    self.draft.split_address();
+                }
                 components::form_label(ui, &t!("editor-group"));
                 let folder = &mut self.draft.connection.folder;
                 let shown = match folders.iter().find(|(path, _)| path == folder) {
@@ -2344,5 +2375,38 @@ mod tests {
 
         let (state, _) = vnc_test("RFB 003.008", &[]);
         assert_eq!(state, ProbeState::Failed(t!("editor-test-cut", server = "RFB 3.8")));
+    }
+
+    #[test]
+    fn a_new_connection_takes_its_login_from_the_address() {
+        let mut connection = Connection::new();
+        connection.services = Services::ALL;
+        let mut form = ConnectionForm::new(connection, true, &[]);
+        form.draft.connection.host = "suporte@192.0.2.30:2222".into();
+        let FormResult::Save { connection, connect, .. } = form.save(true) else { panic!("saved") };
+        assert_eq!((connection.host.as_str(), connection.ssh.user.as_str()), ("192.0.2.30", "suporte"));
+        assert_eq!(connection.ssh.port, 2222);
+        assert!(connect && !connection.inherit, "a typed user is the connection's own");
+        assert_eq!(connection.name, "192.0.2.30");
+        let mut screen =
+            ConnectionForm::new(Connection { services: Services::ALL, ..Connection::new() }, true, &[]);
+        screen.draft.connection.host = "suporte@192.0.2.31:5901".into();
+        let FormResult::Save { connection, .. } = screen.save(true) else { panic!("saved") };
+        assert_eq!((connection.host.as_str(), connection.vnc.port), ("192.0.2.31", 5901));
+    }
+
+    #[test]
+    fn a_new_connection_in_a_group_with_a_credential_needs_only_the_address() {
+        let credential = GroupCredential { user: "pdv".into(), ..GroupCredential::default() };
+        let credentials = BTreeMap::from([("Loja 207".to_string(), credential)]);
+        let connection =
+            Connection { folder: "Loja 207".into(), services: Services::ALL, ..Connection::new() };
+        let mut form = ConnectionForm::new(connection, true, &[]);
+        form.credentials = Some(credentials.clone());
+        form.draft.connection.host = "10.29.3.200".into();
+        form.draft.fill_inherited(&credentials, &form.hops);
+        let FormResult::Save { connection, connect, .. } = form.save(true) else { panic!("saved") };
+        assert!(connect && connection.inherit);
+        assert_eq!((connection.host.as_str(), connection.ssh.user.as_str()), ("10.29.3.200", "pdv"));
     }
 }
