@@ -1112,10 +1112,11 @@ async fn run_connection(
             None => std::future::pending().await,
         }
     };
-    // File messages from the server go to the file task without waiting,
-    // so the reader never waits for the file side; the task's own messages wait
-    // behind the input, a block at a time.
-    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+    // File messages from the server queue for the file side; with the queue
+    // full, as when the disk is slower than the network, the reader waits
+    // rather than holding the whole file in memory. The file side's own
+    // messages wait behind the input, a block at a time.
+    let (incoming_tx, mut incoming_rx) = file_queue();
     let (file_out_tx, mut file_out_rx) = mpsc::channel(FILE_BLOCKS_QUEUED);
     let reading =
         Reading { shared, next_request, received_update, files: &incoming_tx, tight_files, on_event };
@@ -1131,6 +1132,12 @@ async fn run_connection(
 
 /// File blocks waiting for the socket: at UltraVNC's 32 KiB, 256 KiB.
 const FILE_BLOCKS_QUEUED: usize = 8;
+/// File messages from the server waiting for the disk: at 32 KiB, 2 MiB.
+const FILE_MESSAGES_QUEUED: usize = 64;
+
+fn file_queue() -> (mpsc::Sender<Incoming>, mpsc::Receiver<Incoming>) {
+    mpsc::channel(FILE_MESSAGES_QUEUED)
+}
 
 /// Where the request for the next update goes once one arrives.
 #[derive(Clone, Copy)]
@@ -1249,7 +1256,7 @@ struct Reading<'a> {
     shared: &'a Shared,
     next_request: NextRequest<'a>,
     received_update: &'a AtomicBool,
-    files: &'a mpsc::UnboundedSender<Incoming>,
+    files: &'a mpsc::Sender<Incoming>,
     /// The server is TightVNC with file transfer, whose replies start
     /// with 0xFC.
     tight_files: bool,
@@ -1314,11 +1321,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             files::ULTRA_MESSAGE => {
                 let message = files::read_ultra(reader).await?;
-                let _ = files.send(Incoming::Ultra(message));
+                let _ = files.send(Incoming::Ultra(message)).await;
             }
             files::TIGHT_MESSAGE if tight_files => {
                 let reply = files::read_tight(reader).await?;
-                let _ = files.send(Incoming::Tight(reply));
+                let _ = files.send(Incoming::Tight(reply)).await;
             }
             other => return Err(Error::Protocol(format!("unknown server message {other}"))),
         }
@@ -1439,5 +1446,27 @@ fn ensure_inside(framebuffer: &Mutex<Framebuffer>, rect: Rect) -> Result<(), Err
         Ok(())
     } else {
         Err(Error::Protocol(format!("rectangle {rect:?} outside {}x{} framebuffer", fb.width(), fb.height())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reader_waits_once_the_file_queue_is_full() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let (queue, mut disk) = file_queue();
+        runtime.block_on(async {
+            for _ in 0..FILE_MESSAGES_QUEUED {
+                queue.send(Incoming::Tight(files::TightReply::DownloadData(vec![0; 32]))).await.unwrap();
+            }
+            let wait = Duration::from_millis(50);
+            let one_more = queue.send(Incoming::Tight(files::TightReply::DownloadEnd));
+            assert!(tokio::time::timeout(wait, one_more).await.is_err(), "the reader waits for the disk");
+            disk.recv().await.unwrap();
+            let after = queue.send(Incoming::Tight(files::TightReply::DownloadEnd));
+            assert!(tokio::time::timeout(wait, after).await.is_ok(), "and goes on once a message is written");
+        });
     }
 }
