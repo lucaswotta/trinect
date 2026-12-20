@@ -166,3 +166,7 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | Tool | What it does |
 |---|---|
 | `listar_conexoes` | Catalog connections: id, name, group, address, services, tags, notes and the state of the open tab. No password or key. |
+| `abrir_conexao` | Opens in a tab, with SSH and SFTP only, a catalog connection (id or name) or a loose address (`user@host:port`). Without a stored password, the user types it in the window. A connection already open comes forward. |
+| `sessao_atual` | The tab in front: connection, services, state, notes, tags and group. For "look at this machine" without an IP or name. |
+| `listar_sessoes` / `fechar_sessao` | Open tabs with the state of SSH, SFTP and VNC; closes a tab by its number. |
+| `resumo_maquina` | Host, uptime and disk of the session's machine. |

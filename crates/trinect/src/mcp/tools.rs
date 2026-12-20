@@ -11,25 +11,52 @@ use crate::i18n::t;
 use crate::prefs::McpPrefs;
 
 pub const LIST_CONNECTIONS: &str = "listar_conexoes";
+pub const OPEN_CONNECTION: &str = "abrir_conexao";
+pub const CURRENT_SESSION: &str = "sessao_atual";
+pub const LIST_SESSIONS: &str = "listar_sessoes";
+pub const CLOSE_SESSION: &str = "fechar_sessao";
+pub const MACHINE_SUMMARY: &str = "resumo_maquina";
 
 /// `tools/list`: name, description and input schema of each tool, in the
 /// language of the preferences.
 pub fn definitions() -> Vec<Value> {
-    vec![json!({
-        "name": LIST_CONNECTIONS,
-        "description": t!("mcp-tool-list-connections"),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "filtro": { "type": "string", "description": t!("mcp-arg-filter") },
-            },
-        },
-        "annotations": { "readOnlyHint": true },
-    })]
+    let session = || json!({ "type": "integer", "description": t!("mcp-arg-session") });
+    vec![
+        tool(
+            LIST_CONNECTIONS,
+            t!("mcp-tool-list-connections"),
+            json!({ "filtro": { "type": "string", "description": t!("mcp-arg-filter") } }),
+            &[],
+            true,
+        ),
+        tool(
+            OPEN_CONNECTION,
+            t!("mcp-tool-open-connection"),
+            json!({
+                "conexao": { "type": "string", "description": t!("mcp-arg-connection") },
+                "endereco": { "type": "string", "description": t!("mcp-arg-address") },
+            }),
+            &[],
+            false,
+        ),
+        tool(CURRENT_SESSION, t!("mcp-tool-current-session"), json!({}), &[], true),
+        tool(LIST_SESSIONS, t!("mcp-tool-list-sessions"), json!({}), &[], true),
+        tool(CLOSE_SESSION, t!("mcp-tool-close-session"), json!({ "sessao": session() }), &["sessao"], false),
+        tool(MACHINE_SUMMARY, t!("mcp-tool-machine-summary"), json!({ "sessao": session() }), &[], true),
+    ]
+}
+
+fn tool(name: &str, description: String, properties: Value, required: &[&str], read_only: bool) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required },
+        "annotations": { "readOnlyHint": read_only },
+    })
 }
 
 pub fn known(tool: &str) -> bool {
-    tool == LIST_CONNECTIONS
+    definitions().iter().any(|definition| definition["name"] == tool)
 }
 
 /// A `CallToolResult` with one text block.
@@ -51,6 +78,12 @@ pub fn data(value: &Value) -> Value {
 /// The answer to a call the window dropped by closing.
 pub fn closed() -> Value {
     error(t!("mcp-window-closed"))
+}
+
+/// The session number given as `sessao`, as a number or as digits.
+pub fn session_arg(arguments: &Value) -> Option<u64> {
+    let value = arguments.get("sessao")?;
+    value.as_u64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
 /// A string argument, `None` when absent or empty.
@@ -89,6 +122,53 @@ pub fn list_connections(
         .map(|(connection, group)| connection_entry(connection, group, session(&connection.id)))
         .collect();
     data(&json!({ "conexoes": entries }))
+}
+
+/// The connection in scope named by `wanted`: its id, or its name
+/// ignoring case when only one has it.
+pub fn find_connection<'a>(
+    catalog: &'a Catalog,
+    prefs: &McpPrefs,
+    wanted: &str,
+) -> Result<&'a Connection, String> {
+    let in_scope = |connection: &&Connection| in_scope(catalog, connection, prefs);
+    if let Some(connection) = catalog.get(wanted).filter(in_scope) {
+        return Ok(connection);
+    }
+    let named: Vec<&Connection> = catalog
+        .connections
+        .iter()
+        .filter(in_scope)
+        .filter(|connection| connection.name.trim().eq_ignore_ascii_case(wanted.trim()))
+        .collect();
+    match named.as_slice() {
+        [one] => Ok(one),
+        [] => Err(t!("mcp-connection-unknown", name = wanted)),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|connection| connection.id.as_str()).collect();
+            Err(t!("mcp-connection-ambiguous", name = wanted, ids = ids.join(", ")))
+        }
+    }
+}
+
+/// The connection in scope at `host`, for an address the AI typed that
+/// the catalog already has, with its credentials.
+pub fn connection_at<'a>(
+    catalog: &'a Catalog,
+    prefs: &McpPrefs,
+    host: &str,
+    user: &str,
+) -> Option<&'a Connection> {
+    let mut at_host = catalog
+        .connections
+        .iter()
+        .filter(|connection| in_scope(catalog, connection, prefs) && connection.services.ssh)
+        .filter(|connection| connection.host.eq_ignore_ascii_case(host));
+    let first = at_host.next()?;
+    if user.is_empty() || first.ssh.user == user {
+        return Some(first);
+    }
+    at_host.find(|connection| connection.ssh.user == user)
 }
 
 /// What the AI learns of a connection: never the login, the key file or
@@ -169,6 +249,44 @@ mod tests {
         assert_eq!(names("10.0.0"), ["Balança"]);
         assert_eq!(names("loja 2"), ["PDV 224501", "Balança"]);
         assert!(names("nada").is_empty());
+    }
+
+    #[test]
+    fn a_connection_is_found_by_id_or_by_a_name_only_it_has() {
+        let mut catalog = Catalog::default();
+        catalog.connections.push(connection("a", "PDV 224501", "Loja 224"));
+        catalog.connections.push(connection("b", "Concentrador", "Loja 224"));
+        catalog.connections.push(connection("c", "Concentrador", "Loja 230"));
+        catalog.normalize();
+        let prefs = McpPrefs::default();
+        assert_eq!(find_connection(&catalog, &prefs, "a").unwrap().id, "a");
+        assert_eq!(find_connection(&catalog, &prefs, "pdv 224501").unwrap().id, "a");
+        let ambiguous = find_connection(&catalog, &prefs, "Concentrador").unwrap_err();
+        assert!(ambiguous.contains("b, c"), "{ambiguous}");
+        assert!(find_connection(&catalog, &prefs, "Balança").is_err());
+        assert_eq!(
+            connection_at(&catalog, &prefs, "192.0.2.10", "suporte").map(|c| c.id.as_str()),
+            Some("a")
+        );
+        assert!(connection_at(&catalog, &prefs, "192.0.2.10", "root").is_none());
+        assert!(connection_at(&catalog, &prefs, "192.0.2.99", "").is_none());
+    }
+
+    #[test]
+    fn the_session_number_comes_as_a_number_or_digits() {
+        assert_eq!(session_arg(&json!({ "sessao": 3 })), Some(3));
+        assert_eq!(session_arg(&json!({ "sessao": " 4 " })), Some(4));
+        assert_eq!(session_arg(&json!({ "sessao": "x" })), None);
+        assert_eq!(session_arg(&json!({})), None);
+    }
+
+    #[test]
+    fn every_tool_has_a_schema_and_a_description() {
+        for definition in definitions() {
+            assert!(definition["description"].as_str().is_some_and(|text| text.len() > 20), "{definition}");
+            assert_eq!(definition["inputSchema"]["type"], "object");
+        }
+        assert!(known(OPEN_CONNECTION) && !known("apagar_tudo"));
     }
 
     #[test]

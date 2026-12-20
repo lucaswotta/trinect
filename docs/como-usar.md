@@ -166,3 +166,7 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | Ferramenta | O que faz |
 |---|---|
 | `listar_conexoes` | Conexões do catálogo: id, nome, grupo, endereço, serviços, tags, observações e o estado da aba aberta. Sem senha nem chave. |
+| `abrir_conexao` | Abre numa aba, só com SSH e SFTP, uma conexão do catálogo (id ou nome) ou um endereço avulso (`usuário@host:porta`). Sem senha guardada, quem digita é o usuário, na janela. Conexão já aberta vem para a frente. |
+| `sessao_atual` | A aba em foco: conexão, serviços, estado, observações, tags e grupo. Para "olha esta máquina" sem dizer IP nem nome. |
+| `listar_sessoes` / `fechar_sessao` | Abas abertas com o estado de SSH, SFTP e VNC; fecha uma aba pelo número. |
+| `resumo_maquina` | Host, tempo ligada e disco da máquina da sessão. |
