@@ -51,6 +51,19 @@ cargo test -p trinect -- --ignored three_machines_one_down probe_goes_through_th
 
 Sem `TRINECT_SFTP_MB`, o teste de queda do SFTP transfere 1 GB e precisa de 2 GB livres. Os dois testes do cofre (`cargo test -p trinect -- --ignored vault`) gravam e apagam uma entrada no Secret Service da sessão.
 
+## Espaço em disco
+
+O perfil `dev` compila as dependências sem informação de debug (`[profile.dev.package."*"]` no `Cargo.toml` da raiz). Os crates do workspace mantêm o debug completo. Medido no Windows em 20/12/2026, depois de `cargo build` e `cargo test --workspace --no-run`, o `target/` ocupa 7,1 GB, contra 9,8 GB com debug em tudo.
+
+O fuzz é um workspace separado e tem o próprio `fuzz/target/`, que o `cargo clean` da raiz não apaga:
+
+```bash
+cargo clean
+cargo clean --manifest-path fuzz/Cargo.toml
+```
+
+O teste de queda do SFTP sem `TRINECT_SFTP_MB` precisa de mais 2 GB livres (veja Testes contra OpenSSH).
+
 ## Commits
 
 Commits em inglês, no formato [Conventional Commits](https://www.conventionalcommits.org/): `tipo(escopo): resumo`, com `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci` ou `chore`. Assunto no imperativo, em minúsculas, sem ponto final, com até 50 caracteres. O corpo explica o porquê quando ele não é óbvio e fecha a issue com `Closes #N`.
