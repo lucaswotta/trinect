@@ -16,6 +16,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- Uma tela VNC fora de vista (aba em segundo plano, coluna minimizada) deixa de pedir e decodificar quadros. A conexão continua conferida e reconecta como antes, e ao voltar a tela inteira é pedida de uma vez.
 - Build de desenvolvimento: as dependências compilam sem informação de debug, e o `target/` cai de 9,8 GB para 7,1 GB. Todo bloco `unsafe` precisa de comentário `// SAFETY:`, conferido pelo clippy.
 - O mural aceita até 12 telas (antes 9). Numa tela Full HD, as 12 ficam em 4 × 3 sem rolar.
 - Nova conexão: o campo Host aceita `usuário@host:porta`, que vai para host, usuário e porta (porta 5900–5999 vai para o VNC), e Enter salva e conecta. Num grupo com credencial padrão, criar e abrir uma máquina pede só o IP e Enter.
