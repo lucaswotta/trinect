@@ -59,6 +59,7 @@ app-host-key-title = Chave de host desconhecida
 app-host-key-first = {"Primeira conexão "}{ $protocol }{" a "}
 app-host-key-algorithm = . Chave { $algorithm }:
 app-host-key-check = Confira a impressão digital com quem administra o host antes de confiar. Na dúvida, cancele.
+app-host-key-trust-all = Confiar nas { $count } da fila
 app-host-key-trust = Confiar e conectar
 app-key-changed-title = A chave de host de { $name } mudou
 app-key-changed-blocked = {"Conexão bloqueada. "}

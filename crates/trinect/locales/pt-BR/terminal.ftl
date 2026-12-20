@@ -84,6 +84,8 @@ multi-review-on = {" "}em{" "}
 multi-review-names-more = { $names } e mais { $count }
 multi-review-show-all = Ver todas
 multi-review-hide-all = Ocultar a lista
+multi-trust-new-keys = Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote
+multi-trust-new-keys-hint = Não muda a configuração "Chave de host nova". Cada chave gravada vai para o log; uma chave diferente da gravada continua bloqueando.
 multi-machines = { $count ->
     [one] 1 máquina
    *[other] { $count } máquinas

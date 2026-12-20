@@ -392,6 +392,21 @@ fn drop_abandoned(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool
     questions.retain(|(_, reply)| !reply.is_closed());
 }
 
+/// Trusts every host key question waiting, each fingerprint to the log as
+/// "Aceitar e gravar" writes it.
+fn trust_waiting(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool>)>) {
+    for (question, reply) in questions.drain(..) {
+        log::info!(
+            "host_key.trusted {}:{} {} {}",
+            question.host,
+            question.port,
+            question.algorithm,
+            question.fingerprint
+        );
+        let _ = reply.send(true);
+    }
+}
+
 /// The stored size of each position, or its default where none is stored.
 fn stored_or(stored: [f32; 3], defaults: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|position| if stored[position] > 0.0 { stored[position] } else { defaults[position] })
@@ -3559,6 +3574,8 @@ impl Trinect {
             return;
         };
         let mut trust = None;
+        let mut trust_queue = false;
+        let waiting = self.host_key_questions.len();
         // The catalog connection behind the address, named before it.
         let name = self
             .catalog
@@ -3597,15 +3614,26 @@ impl Trinect {
                     if ui.is_visible() && ui.memory(|memory| memory.focused().is_none()) {
                         cancel.request_focus();
                     }
+                    // Several machines of a group, a wall or a batch ask at
+                    // once: one answer for all the keys never seen waiting.
+                    let all = waiting > 1
+                        && ui
+                            .add(components::button(t!("app-host-key-trust-all", count = waiting)))
+                            .clicked();
                     let trust_button = ui.add(components::button(t!("app-host-key-trust")));
-                    (cancel.clicked(), trust_button.clicked())
+                    (cancel.clicked(), trust_button.clicked(), all)
                 },
             )
         });
         match modal.inner {
-            (true, _) => trust = Some(false),
-            (_, true) => trust = Some(true),
+            (true, _, _) => trust = Some(false),
+            (_, true, _) => trust = Some(true),
+            (_, _, true) => trust_queue = true,
             _ => {}
+        }
+        if trust_queue {
+            trust_waiting(&mut self.host_key_questions);
+            return;
         }
         if modal.should_close() && trust.is_none() {
             trust = Some(false);
@@ -7559,6 +7587,29 @@ mod tests {
         changed.terminal_font_size += 1.0;
         assert!(prefs_pending(&changed, &saved, Some(&failed)));
         assert!(!prefs_pending(&saved, &saved, Some(&failed)));
+    }
+
+    #[test]
+    fn every_waiting_host_key_is_trusted_at_once() {
+        let mut questions = VecDeque::new();
+        let mut answers = Vec::new();
+        for host in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+            let (reply, answer) = oneshot::channel();
+            let question = UnknownHostKey {
+                protocol: "SSH",
+                host: host.into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: "SHA256:x".into(),
+            };
+            questions.push_back((question, reply));
+            answers.push(answer);
+        }
+        trust_waiting(&mut questions);
+        assert!(questions.is_empty());
+        for mut answer in answers {
+            assert_eq!(answer.try_recv(), Ok(true));
+        }
     }
 
     #[test]
