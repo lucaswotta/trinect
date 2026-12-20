@@ -78,7 +78,6 @@ app-forget-key-title = Remover a chave antiga
 app-forget-key-only = Remova só se quem administra { $name } confirmou que a chave mudou.
 app-forget-key-type = Digite o host
 app-forget-key-done = Chave antiga de { $name } removida. Ao conectar, confira a nova.
-app-new-window-failed = nova janela não aberta: { $error }
 app-grab-full = captura total
 app-grab-none = sem captura de atalhos do sistema
 app-grab-release = { $capture }, { $key } libera o teclado
