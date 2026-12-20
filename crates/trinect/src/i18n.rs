@@ -21,7 +21,7 @@ macro_rules! locale_files {
     };
 }
 
-locale_files!("app", "settings", "catalog", "sftp", "terminal", "vnc");
+locale_files!("app", "settings", "catalog", "sftp", "terminal", "vnc", "mcp");
 
 /// The languages the interface is written in, without `Language::System`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

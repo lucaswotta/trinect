@@ -16,7 +16,7 @@ use tokio::runtime::Handle;
 
 /// A build under test keeps its own endpoint, so it neither hands its
 /// command line to the installed app nor takes the installed app's.
-const NAME: &str = if cfg!(debug_assertions) { "trinect-dev" } else { "trinect" };
+pub(crate) const NAME: &str = if cfg!(debug_assertions) { "trinect-dev" } else { "trinect" };
 /// Far more than a command line; a client that sends more is ignored.
 const MAX_MESSAGE: u64 = 64 * 1024;
 /// A client that connects and sends nothing does not hold a task.
