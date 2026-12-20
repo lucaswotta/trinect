@@ -395,8 +395,9 @@ fn ai_ui(ui: &mut egui::Ui, prefs: &mut Preferences) {
     components::note(ui, &t!("mcp-settings-screen-hint"));
 }
 
-/// `claude mcp add` with the path of this copy of the app, which the
-/// Windows installer does not put on the `PATH`.
+/// The command an MCP client runs over stdio: the path of this copy of
+/// the app, which the Windows installer does not put on the `PATH`, and
+/// `mcp`.
 fn mcp_setup_command() -> String {
     let exe = std::env::current_exe().ok().map(|exe| exe.display().to_string());
     let exe = match exe {
@@ -404,7 +405,7 @@ fn mcp_setup_command() -> String {
         Some(exe) => exe,
         None => "trinect".to_owned(),
     };
-    format!("claude mcp add trinect -- {exe} mcp") // shell
+    format!("{exe} mcp") // shell
 }
 
 /// "Atualizações": the check, its channel, and what a newer release

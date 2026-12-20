@@ -108,7 +108,7 @@ On the remote screen, click to send keyboard and mouse; right Ctrl gives the key
 
 In the SFTP column, right click on an item downloads, renames, changes permissions and owner, copies the path or deletes; a double click on a folder makes it the root, and on a file opens it in the system's program. Files dropped on the column from the file manager go to the selected folder; an item dragged from the tree to the terminal pastes its full path.
 
-An AI client with MCP, such as Claude Code or Claude Desktop, opens and works the machines through Trinect with `trinect mcp`, without getting passwords or keys. It is turned on in Settings > AI (MCP); the client setup is in the [guide](docs/how-to-use.md#9-ai-over-mcp).
+An AI client with MCP, such as Claude Code or Claude Desktop, opens and works the machines through Trinect with `trinect mcp`, without getting passwords or keys. It is turned on in Settings > MCP; the client setup is in the [guide](docs/how-to-use.md#9-ai-over-mcp).
 
 ### Where the data is
 

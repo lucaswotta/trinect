@@ -92,10 +92,10 @@ mcp-ask-delete-word = apagar
 mcp-ask-rename = { $client } quer renomear em { $name }:
 
 settings-pane-ai = MCP
-mcp-settings-title = Protocolo de Contexto de Modelo
-mcp-settings-note = Deixa o cliente de IA abrir e operar os acessos por esta janela. Você vê tudo o que ele faz, e senhas e chaves não saem do { -app-name }.
+mcp-settings-title = Protocolo de Contexto de Modelo (MCP)
+mcp-settings-note = Deixa um cliente de IA abrir e operar as conexões do catálogo por esta janela. Você vê tudo o que ele faz, e senhas e chaves não saem do { -app-name }.
 mcp-settings-enabled = Ligar o MCP
-mcp-settings-setup = No Claude Code, registre uma vez com:
+mcp-settings-setup = No cliente de IA, adicione um servidor MCP com este comando:
 mcp-settings-copy = Copiar
 mcp-settings-failed = O canal local não abriu: { $error }
 
@@ -153,5 +153,5 @@ mcp-task-banner = IA controlando: { $task }
 mcp-task-paused-banner = Pausada: { $task }
 mcp-task-resume = Continuar
 mcp-task-stop = Interromper
-mcp-settings-screen-hint = A imagem pode ir para o provedor da IA com dados sensíveis. Cada tela ainda pede a sua liberação.
+mcp-settings-screen-hint = A imagem vai para o provedor da IA e pode conter dados sensíveis. Cada tela ainda pede liberação.
 mcp-settings-screen = Deixar a IA ver e controlar telas (VNC)

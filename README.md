@@ -139,7 +139,7 @@ Na tela remota, clique para enviar teclado e mouse; o Ctrl direito libera o tecl
 
 Na coluna SFTP, o botão direito num item baixa, renomeia, muda permissões e dono, copia o caminho ou exclui; duplo clique numa pasta a torna raiz, e num arquivo o abre no programa do sistema. Arquivos soltos na coluna vindos do gerenciador de arquivos vão para a pasta selecionada; um item arrastado da árvore para o terminal cola o caminho completo.
 
-Um cliente de IA com MCP, como o Claude Code ou o Claude Desktop, abre e opera as máquinas pelo Trinect com `trinect mcp`, sem receber senhas nem chaves. Liga em Configurações > IA (MCP); a configuração do cliente está no [guia](docs/como-usar.md#9-ia-pelo-mcp).
+Um cliente de IA com MCP, como o Claude Code ou o Claude Desktop, abre e opera as máquinas pelo Trinect com `trinect mcp`, sem receber senhas nem chaves. Liga em Configurações > MCP; a configuração do cliente está no [guia](docs/como-usar.md#9-ia-pelo-mcp).
 
 ### Onde ficam os dados
 

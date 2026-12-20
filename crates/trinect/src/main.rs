@@ -254,7 +254,9 @@ fn native_options() -> eframe::NativeOptions {
             // The app id names the .desktop file, so the dock shows its icon.
             .with_app_id("io.github.lucaswotta.Trinect")
             .with_icon(app_icon())
+            // Opens maximized; the size is what restoring it gives.
             .with_inner_size([1280.0, 860.0])
+            .with_maximized(true)
             .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0])
             .with_decorations(false),
         ..Default::default()
@@ -8105,6 +8107,11 @@ mod tests {
         assert!(app.windows.is_empty());
         assert_eq!(app.sessions.len(), 2);
         assert!(app.sessions.get(b).is_none());
+    }
+
+    #[test]
+    fn the_main_window_opens_maximized() {
+        assert_eq!(native_options().viewport.maximized, Some(true));
     }
 
     #[test]

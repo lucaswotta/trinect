@@ -92,10 +92,10 @@ mcp-ask-delete-word = delete
 mcp-ask-rename = { $client } wants to rename on { $name }:
 
 settings-pane-ai = MCP
-mcp-settings-title = Model Context Protocol
-mcp-settings-note = Lets the AI client open and work the connections through this window. You see everything it does, and passwords and keys never leave { -app-name }.
+mcp-settings-title = Model Context Protocol (MCP)
+mcp-settings-note = Lets an AI client open and work the connections of the catalog through this window. You see everything it does, and passwords and keys never leave { -app-name }.
 mcp-settings-enabled = Turn MCP on
-mcp-settings-setup = In Claude Code, register it once with:
+mcp-settings-setup = In the AI client, add an MCP server with this command:
 mcp-settings-copy = Copy
 mcp-settings-failed = The local channel did not open: { $error }
 
@@ -153,5 +153,5 @@ mcp-task-banner = AI in control: { $task }
 mcp-task-paused-banner = Paused: { $task }
 mcp-task-resume = Resume
 mcp-task-stop = Stop
-mcp-settings-screen-hint = The image may go to the AI's provider with sensitive data. Each screen still asks to be let in.
+mcp-settings-screen-hint = The image goes to the AI's provider and may contain sensitive data. Each screen still asks to be let in.
 mcp-settings-screen = Let the AI see and control screens (VNC)
