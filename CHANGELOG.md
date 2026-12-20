@@ -10,6 +10,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- "Onde fica o catálogo", no menu do catálogo, abre a pasta de configuração no gerenciador de arquivos em vez de só mostrar o caminho. Se a pasta não abrir, o aviso traz o erro e o caminho.
 - SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
 - Um Trinect por usuário. Abrir o app com ele já aberto, pelo ícone, pelo menu Iniciar ou por `trinect usuario@host`, traz a janela aberta para a frente, restaurando-a se estiver minimizada, e abre o endereço numa aba nova em vez de iniciar outro processo. Clicar num host no terminal também abre a conexão numa aba da mesma janela.
 - Terminal: a saída de uma aba em segundo plano, ou de uma coluna minimizada, não redesenha mais a janela. A aba mostra tudo o que chegou quando volta a ficar visível, como o VNC já fazia.

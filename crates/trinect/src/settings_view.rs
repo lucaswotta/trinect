@@ -2489,7 +2489,7 @@ fn third_party_licenses(exe: &std::path::Path) -> Option<PathBuf> {
 
 /// Opens `folder` in the file manager of the system; a file opens in the
 /// program the system picks for it.
-fn open_folder(folder: &std::path::Path) -> Result<(), String> {
+pub fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(program)
         .arg(folder)
