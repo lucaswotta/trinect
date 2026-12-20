@@ -145,7 +145,7 @@ mcp-task-ended = Task done: { $task }
 mcp-task-started = Task let in for { $minutes } min.
 mcp-ask-control = { $client } wants to use the screen of { $name }:
 mcp-ask-screen = Let { $client } access the screen of { $name }?
-mcp-ask-screen-detail = The screen image goes to the AI's provider and may show customers' data. Access lasts until the tab closes.
+mcp-ask-screen-detail = The screen image goes to the AI's provider and may contain sensitive data. Access lasts until the tab closes.
 mcp-ask-task = { $client } wants to do a task on { $name }:
 mcp-ask-task-detail = { $task }
     Uses: { $uses }. Lasts { $minutes } min or until you stop it.

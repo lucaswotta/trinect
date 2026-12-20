@@ -145,7 +145,7 @@ mcp-task-ended = Tarefa concluída: { $task }
 mcp-task-started = Tarefa liberada por { $minutes } min.
 mcp-ask-control = { $client } quer mexer na tela de { $name }:
 mcp-ask-screen = Deseja liberar o acesso à tela de { $name } para { $client }?
-mcp-ask-screen-detail = A imagem da tela vai ao provedor da IA e pode mostrar dados de clientes. A liberação vale até a aba fechar.
+mcp-ask-screen-detail = A imagem da tela vai para o provedor da IA e pode conter dados sensíveis. A liberação vale até a aba fechar.
 mcp-ask-task = { $client } quer fazer uma tarefa em { $name }:
 mcp-ask-task-detail = { $task }
     Usa: { $uses }. Vale por { $minutes } min ou até você interromper.
