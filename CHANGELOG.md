@@ -13,6 +13,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- O mural aceita até 12 telas (antes 9). Numa tela Full HD, as 12 ficam em 4 × 3 sem rolar.
 - Nova conexão: o campo Host aceita `usuário@host:porta`, que vai para host, usuário e porta (porta 5900–5999 vai para o VNC), e Enter salva e conecta. Num grupo com credencial padrão, criar e abrir uma máquina pede só o IP e Enter.
 - (+) da barra de abas: "Nova conexão…" fica fixo abaixo da lista que rola, sempre visível. ↓ depois da última conexão chega nele, e o atalho de nova conexão (Ctrl+N) abre o editor direto.
 - "Onde fica o catálogo", no menu do catálogo, abre a pasta de configuração no gerenciador de arquivos em vez de só mostrar o caminho. Se a pasta não abrir, o aviso traz o erro e o caminho.
