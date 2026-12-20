@@ -4,6 +4,10 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Alterado
+
+- O app pede ao driver de vídeo que economize memória em vez de reservar blocos grandes para desempenho. No Windows com DirectX 12, ao abrir, a memória privada caiu de 388 MB para 250 MB e a memória de vídeo dedicada de 192 MB para 88 MB.
+
 ### Corrigido
 
 - Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
