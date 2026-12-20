@@ -1509,7 +1509,12 @@ impl Trinect {
         let destinations = walls
             .iter()
             .filter(|wall| wall.view.len() < wall::WALL_MAX)
-            .map(|wall| wall::Destination { number: wall.number, name: wall.name(), len: wall.view.len() })
+            .map(|wall| wall::Destination {
+                number: wall.number,
+                name: wall.name(),
+                len: wall.view.len(),
+                rate: wall.view.rate(),
+            })
             .collect();
         let ask = wall::WallAsk::new(candidates, skipped, None, wall::WallRate::default());
         self.wall_ask = Some(ask.toward(destinations, into.or(self.wall_shown)));
