@@ -12,6 +12,13 @@ pub const NUMBERS_AFTER: Duration = Duration::from_millis(300);
 #[cfg_attr(test, derive(Default))]
 pub struct TabId(u64);
 
+impl TabId {
+    /// The number an MCP client names the tab by.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Debug)]
 pub struct Tabs<T> {
     open: Vec<(TabId, T)>,

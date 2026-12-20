@@ -15,6 +15,8 @@ pub mod channel;
 pub mod server;
 pub mod tools;
 
+pub(crate) use app::OpenWait;
+
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 /// The longest line either side reads: a screen capture in base64 fits,

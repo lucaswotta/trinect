@@ -707,6 +707,8 @@ struct Trinect {
     mcp_failed: bool,
     /// The AI clients connected, by the name each gave.
     mcp_clients: BTreeMap<mcp::channel::ClientId, String>,
+    /// The tabs `abrir_conexao` waits on.
+    mcp_waits: Vec<mcp::OpenWait>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -878,6 +880,7 @@ impl Trinect {
             mcp: None,
             mcp_failed: false,
             mcp_clients: BTreeMap::new(),
+            mcp_waits: Vec::new(),
             confirm_delete: None,
             walls: Vec::new(),
             wall_shown: None,
@@ -7929,7 +7932,7 @@ mod tests {
 
     /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
     /// the screen; nothing is connected.
-    fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+    pub(crate) fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
         let session = test_session(app, vnc, terminal);
         app.sessions.open_with(|_| Tab {
             name: "127.0.0.1".into(),
@@ -7940,7 +7943,7 @@ mod tests {
         })
     }
 
-    fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
+    pub(crate) fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
         let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
         let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
         let terminal = terminal.then(|| {
