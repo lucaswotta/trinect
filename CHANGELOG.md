@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
 - Um Trinect por usuário. Abrir o app com ele já aberto, pelo ícone, pelo menu Iniciar ou por `trinect usuario@host`, traz a janela aberta para a frente, restaurando-a se estiver minimizada, e abre o endereço numa aba nova em vez de iniciar outro processo. Clicar num host no terminal também abre a conexão numa aba da mesma janela.
 - Terminal: a saída de uma aba em segundo plano, ou de uma coluna minimizada, não redesenha mais a janela. A aba mostra tudo o que chegou quando volta a ficar visível, como o VNC já fazia.
 - O app pede ao driver de vídeo que economize memória em vez de reservar blocos grandes para desempenho. No Windows com DirectX 12, ao abrir, a memória privada caiu de 388 MB para 250 MB e a memória de vídeo dedicada de 192 MB para 88 MB.

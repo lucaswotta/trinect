@@ -73,7 +73,7 @@ Também:
 ## Segurança
 
 - Senhas ficam no cofre do sistema (Secret Service no Linux, Credential Manager no Windows), nunca no `catalog.toml` nem na linha de comando.
-- Chaves de host são aceitas no primeiro uso e conferidas nas conexões seguintes, num `known_hosts` próprio. Vale para o SSH e para a chave RSA-AES do servidor VNC; chave desconhecida ou alterada abre um diálogo antes de qualquer senha ser enviada.
+- Chaves de host ficam num `known_hosts` próprio e são conferidas a cada conexão. A chave SSH de um host nunca visto é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; com "Perguntar" (Configurações > Conexão, ou por grupo), abre um diálogo antes. A chave RSA-AES do servidor VNC é sempre perguntada no primeiro uso. Chave alterada abre um diálogo antes de qualquer senha ser enviada.
 - Por padrão o VNC vai pelo túnel SSH. Sem o túnel, o tráfego só é criptografado com VeNCrypt X509 ou RSA-AES, e a barra da sessão indica quando a conexão está criptografada.
 
 Falhas de segurança são relatadas em privado, como descreve o [SECURITY.md](SECURITY.md). Para compilar, testar e propor mudanças, veja o [CONTRIBUTING.md](CONTRIBUTING.md).

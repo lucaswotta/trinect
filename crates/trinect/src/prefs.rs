@@ -41,6 +41,11 @@ pub struct Preferences {
     /// What an SSH host key never seen does; a group of the catalog may
     /// say otherwise (`GroupCredential::host_keys`).
     pub host_keys: HostKeys,
+    /// The one switch of `host_keys` to "accept-new", at the first start of
+    /// 1.2.0, ran. Files of earlier versions lack it and wrote "ask" whether
+    /// or not anyone chose it; "ask" chosen after the switch stays.
+    #[serde(default)]
+    pub host_keys_switched: bool,
     /// Where relative key files of the connections are taken from; `None`
     /// is `~/.ssh`.
     pub ssh_keys_dir: Option<PathBuf>,
@@ -167,7 +172,8 @@ impl Default for Preferences {
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
-            host_keys: HostKeys::Ask,
+            host_keys: HostKeys::AcceptNew,
+            host_keys_switched: true,
             ssh_keys_dir: None,
             terminal_font: None,
             terminal_font_size: 14.0,
@@ -363,7 +369,8 @@ impl Preferences {
     /// "Personalizado". Saved themes not in use are dropped, unless
     /// "Personalizado" would otherwise keep its default colors: then the
     /// first one takes its place. Built-in terminal themes saved by the
-    /// former name of the app take the new one.
+    /// former name of the app take the new one. "Chave de host nova" turns
+    /// to "Aceitar e gravar" once, in a file from before 1.2.0.
     pub fn migrated(mut self) -> Self {
         let legacy = std::mem::take(&mut self.legacy_app_themes);
         if let Some(saved) = legacy.iter().find(|saved| saved.name == self.theme) {
@@ -381,6 +388,10 @@ impl Preferences {
         }
         if let Some(renamed) = crate::migrate::terminal_theme(&self.terminal_theme) {
             self.terminal_theme = renamed.into();
+        }
+        if !self.host_keys_switched {
+            self.host_keys = HostKeys::AcceptNew;
+            self.host_keys_switched = true;
         }
         self
     }
@@ -530,6 +541,7 @@ mod tests {
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),
             host_keys: HostKeys::AcceptNew,
+            host_keys_switched: true,
             ssh_keys_dir: None,
             terminal_font: Some("DejaVu Sans Mono".into()),
             terminal_font_size: 12.5,
@@ -568,9 +580,9 @@ mod tests {
         assert_eq!(prefs.app_theme().name, theme::DARK);
         assert_eq!(prefs.terminal_theme(), prefs.terminal_themes[0]);
 
-        let defaults: Preferences = toml::from_str("theme = \"light\"").unwrap();
+        let defaults: Preferences = toml::from_str::<Preferences>("theme = \"light\"").unwrap().migrated();
         assert_eq!(defaults, Preferences { theme: theme::LIGHT.into(), ..Preferences::default() });
-        assert_eq!(defaults.host_keys, HostKeys::Ask, "asks unless told otherwise");
+        assert_eq!(defaults.host_keys, HostKeys::AcceptNew, "records a new key unless told otherwise");
         assert_eq!(Preferences::default().app_theme().name, theme::DARK);
         let unknown =
             Preferences { theme: "apagado".into(), terminal_theme: "apagado".into(), ..defaults.clone() };
@@ -713,5 +725,20 @@ mod tests {
         let rewritten = toml::to_string_pretty(&in_use).unwrap();
         assert!(!rewritten.contains("app_themes"), "{rewritten}");
         assert_eq!(load(&rewritten), in_use);
+    }
+
+    #[test]
+    fn ask_from_before_1_2_0_turns_to_accept_new_once() {
+        let load = |text: &str| toml::from_str::<Preferences>(text).unwrap().migrated();
+        let earlier = load("host_keys = \"ask\"\n");
+        assert_eq!(earlier.host_keys, HostKeys::AcceptNew);
+        assert!(earlier.host_keys_switched);
+
+        let chosen = Preferences { host_keys: HostKeys::Ask, ..earlier };
+        let saved = toml::to_string_pretty(&chosen).unwrap();
+        assert!(saved.contains("host_keys_switched = true"), "{saved}");
+        assert_eq!(load(&saved).host_keys, HostKeys::Ask, "chosen after the switch, kept");
+
+        assert_eq!(Preferences::default().host_keys, HostKeys::AcceptNew);
     }
 }
