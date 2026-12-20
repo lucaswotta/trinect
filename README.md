@@ -51,7 +51,7 @@ Quem administra máquinas remotas costuma abrir três programas para o mesmo hos
   <tr>
     <td width="50%" valign="top">
       <img src="docs/media/mural.png" alt="Mural com seis telas VNC ao vivo">
-      <p><b>Mural.</b> Até 12 telas VNC ao vivo, só para olhar, de 0,5 a 5 quadros/s. Fechar o mural desconecta todas.</p>
+      <p><b>Mural.</b> Até 12 telas VNC ao vivo por mural, só para olhar, de 0,5 a 5 quadros/s. Vários murais abertos, cada um na sua aba; fechar um desconecta só as telas dele.</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/media/executar-em-varias.png" alt="Resultado de um comando executado em seis máquinas">

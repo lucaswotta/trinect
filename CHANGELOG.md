@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Adicionado
 
+- Vários murais abertos ao mesmo tempo, cada um na sua aba ("Mural 1", "Mural 2"), com taxa, telas e janela próprias. "Abrir no mural" escolhe entre um mural novo e um aberto com espaço, e fechar um mural desconecta só as telas dele. O cabeçalho mostra o consumo do mural e, com mais de um, o total.
 - Arquivos soltos ou colados (Ctrl+V) na tela VNC de um servidor sem transferência de arquivos (RealVNC, x11vnc) vão pelo SFTP da mesma conexão, para a pasta aberta na coluna SFTP, com a fila e o progresso do SFTP. O destaque de soltar e o painel de arquivos dizem o destino.
 - Chaves de host em lote: com "Chave de host nova" em "Perguntar", a revisão do "Executar em várias" oferece "Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote", sem mudar a configuração. A pergunta de chave ganha "Confiar nas N da fila" quando várias máquinas perguntam ao mesmo tempo, como ao abrir um grupo ou um mural. Cada chave aceita vai para o log, e uma chave diferente da gravada continua bloqueando.
 - Executar em várias: "Escolher em" aceita vários grupos de uma vez, com filtro por nome e "Marcar todos". A lista mostra as conexões separadas por grupo, e uma máquina que está num grupo e num subgrupo marcados roda uma vez só. O menu do catálogo ganhou "Executar em várias…" para o catálogo inteiro, com todos os grupos marcados.
