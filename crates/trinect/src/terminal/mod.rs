@@ -720,6 +720,22 @@ impl TerminalColumn {
         self.new_tab_command = Some(command);
     }
 
+    /// The text of the active tab: the screen and up to `lines` lines in
+    /// all, history included, without the blank lines at the end; `None`
+    /// before a tab opens.
+    pub fn text(&self, lines: usize) -> Option<String> {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line, Point};
+        let tab = self.tabs.get(self.active)?;
+        let term = lock(&tab.shared.term);
+        let rows = term.screen_lines() as i32;
+        let history = term.grid().history_size() as i32;
+        let top = (rows - lines.max(1) as i32).max(-history);
+        let start = Point::new(Line(top), Column(0));
+        let end = Point::new(Line(rows - 1), Column(term.columns().saturating_sub(1)));
+        Some(term.bounds_to_string(start, end).trim_end().to_owned())
+    }
+
     /// Writes `command` at the prompt of the active tab; `run` adds Enter.
     pub fn type_command(&mut self, command: &str, run: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };

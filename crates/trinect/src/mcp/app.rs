@@ -17,11 +17,41 @@ use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::machine_summary::{self, MachineSummary};
 use crate::tabs::TabId;
-use crate::{Tab, TabState, Trinect, credentials, style, tab_state, theme};
+use crate::{Tab, TabState, Trinect, components, credentials, multi_run, style, tab_state, theme};
 
 /// How long `abrir_conexao` waits for the tab: long enough for the user to
 /// type a password or accept a host key in the window.
 const OPEN_WAIT: Duration = Duration::from_secs(120);
+
+/// What the AI asked to do that waits for Permitir in the window.
+pub(crate) struct Ask {
+    tab: TabId,
+    /// The name the client gave, for the question.
+    client: String,
+    action: Action,
+    reply: oneshot::Sender<Value>,
+}
+
+enum Action {
+    /// `confirm`: a saved command marked to ask before it runs.
+    Run {
+        command: String,
+        timeout: Duration,
+        confirm: bool,
+    },
+    Type {
+        text: String,
+        enter: bool,
+    },
+}
+
+/// `aguardar`: the text looked for in the terminal of a tab.
+pub(crate) struct TextWait {
+    tab: TabId,
+    text: String,
+    reply: oneshot::Sender<Value>,
+    until: Instant,
+}
 
 /// A tab `abrir_conexao` opened, answered once it connects or fails.
 pub(crate) struct OpenWait {
@@ -68,6 +98,7 @@ impl Trinect {
             }
         }
         self.mcp_answer_opened(ctx);
+        self.mcp_answer_waits(ctx);
     }
 
     /// Runs a tool for an AI client; the call is answered here or by what
@@ -115,9 +146,264 @@ impl Trinect {
                     }
                 }
             }
+            tools::RUN_COMMAND | tools::RUN_SAVED | tools::TERMINAL_TYPE => {
+                match self.mcp_action(&tool, &arguments) {
+                    Ok((tab, action)) => return self.mcp_ask_or_do(client, tab, action, reply),
+                    Err(text) => tools::error(text),
+                }
+            }
+            tools::TERMINAL_READ => {
+                let lines = arguments.get("linhas").and_then(Value::as_u64).map_or(0, |lines| lines as usize);
+                match self.mcp_tab(&arguments).and_then(|tab| self.mcp_terminal_text(tab, lines)) {
+                    Ok(text) => tools::text(text),
+                    Err(text) => tools::error(text),
+                }
+            }
+            tools::WAIT => match (self.mcp_tab(&arguments), tools::string_arg(&arguments, "texto")) {
+                (Ok(tab), Some(text)) => {
+                    let until = Instant::now() + tools::timeout_arg(&arguments);
+                    return self.mcp_text_waits.push(TextWait { tab, text: text.to_owned(), reply, until });
+                }
+                (Err(text), _) => tools::error(text),
+                (_, None) => tools::error(t!("mcp-text-missing")),
+            },
             tool => tools::error(t!("mcp-error-tool", tool = tool)),
         };
         let _ = reply.send(result);
+    }
+
+    /// The command or text of a call that runs or types something, and the
+    /// tab it goes to.
+    fn mcp_action(&self, tool: &str, arguments: &Value) -> Result<(TabId, Action), String> {
+        let tab = self.mcp_tab(arguments)?;
+        let timeout = tools::timeout_arg(arguments);
+        let action = match tool {
+            tools::RUN_COMMAND => {
+                let command =
+                    tools::string_arg(arguments, "comando").ok_or_else(|| t!("mcp-command-missing"))?;
+                Action::Run { command: command.to_owned(), timeout, confirm: false }
+            }
+            tools::RUN_SAVED => {
+                let name =
+                    tools::string_arg(arguments, "nome").ok_or_else(|| t!("mcp-saved-unknown", name = ""))?;
+                let (command, confirm) = self.mcp_saved(tab, name)?;
+                Action::Run { command, timeout, confirm }
+            }
+            _ => {
+                // Control characters such as Ctrl+C come as they are.
+                let text = arguments.get("texto").and_then(Value::as_str).unwrap_or_default();
+                if text.is_empty() {
+                    return Err(t!("mcp-text-missing"));
+                }
+                let enter = arguments.get("enter").and_then(Value::as_bool).unwrap_or(false);
+                Action::Type { text: text.to_owned(), enter }
+            }
+        };
+        Ok((tab, action))
+    }
+
+    /// The saved command `name` of the connection of the tab, its
+    /// `{variables}` filled in as the terminal fills them, and whether it is
+    /// marked to confirm.
+    fn mcp_saved(&self, tab: TabId, name: &str) -> Result<(String, bool), String> {
+        let open = self.sessions.get(tab).ok_or_else(|| t!("mcp-session-gone"))?;
+        let connection = open.connection.as_deref().and_then(|id| self.catalog.get(id));
+        let folder = connection.map_or("", |connection| connection.folder.as_str());
+        let saved = self
+            .catalog
+            .commands
+            .iter()
+            .filter(|saved| !saved.is_blank() && saved.applies_to(folder))
+            .find(|saved| saved.name.trim().eq_ignore_ascii_case(name))
+            .ok_or_else(|| t!("mcp-saved-unknown", name = name))?;
+        let vars = match connection {
+            Some(connection) => crate::terminal::vars::Vars::of(connection),
+            None => crate::terminal::vars::Vars::new(&open.name, &open.host, "", &[]),
+        };
+        Ok((crate::terminal::vars::expand(&saved.command, &vars), saved.confirm))
+    }
+
+    /// Runs or types what the AI asked when it needs no Permitir, or puts
+    /// it in the queue of questions of the window.
+    fn mcp_ask_or_do(
+        &mut self,
+        client: channel::ClientId,
+        tab: TabId,
+        action: Action,
+        reply: oneshot::Sender<Value>,
+    ) {
+        let allowed_here = self.mcp_session_allowed.contains(&tab);
+        let free = match &action {
+            Action::Run { confirm: true, .. } => false,
+            Action::Run { command, .. } => {
+                let reads = tools::reads_only(command, &self.prefs.mcp.read_commands);
+                reads
+                    || (allowed_here
+                        && multi_run::danger_words(command).is_empty()
+                        && !multi_run::has_sudo(command))
+            }
+            Action::Type { .. } => allowed_here,
+        };
+        if free {
+            return self.mcp_do(tab, action, reply);
+        }
+        let client = self.mcp_clients.get(&client).filter(|name| !name.is_empty()).cloned();
+        let client = client.unwrap_or_else(|| t!("mcp-client-unnamed"));
+        self.mcp_asks.push_back(Ask { tab, client, action, reply });
+    }
+
+    fn mcp_do(&mut self, tab: TabId, action: Action, reply: oneshot::Sender<Value>) {
+        let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(tab) else {
+            let _ = reply.send(tools::error(t!("mcp-session-not-open")));
+            return;
+        };
+        match action {
+            Action::Run { command, timeout, .. } => {
+                let Some(link) = session.ssh.as_ref().map(|ssh| std::sync::Arc::clone(&ssh.link)) else {
+                    let _ = reply.send(tools::error(t!("mcp-session-no-ssh")));
+                    return;
+                };
+                log::info!("mcp.run {}: {}", tab.number(), command.len());
+                self.runtime.spawn(async move {
+                    let output = trinect_ssh::ExecOutput::default();
+                    let run = async { link.connection().await?.exec_into(&command, None, &output).await };
+                    let answer = match tokio::time::timeout(timeout, run).await {
+                        Ok(Ok(exec)) => tools::exec_result(&exec, false),
+                        Ok(Err(error)) => tools::error(error.to_string()),
+                        Err(_) => tools::exec_result(&output.exec(None), true),
+                    };
+                    let _ = reply.send(answer);
+                });
+            }
+            Action::Type { text, enter } => {
+                let answer = match &mut session.terminal {
+                    Some(column) => {
+                        column.type_command(&text, enter);
+                        tools::text(t!("mcp-typed"))
+                    }
+                    None => tools::error(t!("mcp-session-no-terminal")),
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
+    fn mcp_terminal_text(&self, tab: TabId, lines: usize) -> Result<String, String> {
+        let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get(tab) else {
+            return Err(t!("mcp-session-not-open"));
+        };
+        let column = session.terminal.as_ref().ok_or_else(|| t!("mcp-session-no-terminal"))?;
+        column.text(lines.min(tools::MAX_LINES)).ok_or_else(|| t!("mcp-session-no-terminal"))
+    }
+
+    /// Answers the `aguardar` calls whose text showed up, whose time ran out
+    /// or whose tab went away.
+    fn mcp_answer_waits(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        for wait in std::mem::take(&mut self.mcp_text_waits) {
+            if wait.reply.is_closed() {
+                continue;
+            }
+            let answer = match self.mcp_terminal_text(wait.tab, tools::MAX_LINES) {
+                Err(text) => Some(tools::error(text)),
+                Ok(text) if text.contains(&wait.text) => Some(tools::data(&json!({ "encontrado": true }))),
+                Ok(_) if now >= wait.until => Some(tools::data(&json!({ "encontrado": false }))),
+                Ok(_) => None,
+            };
+            match answer {
+                Some(answer) => {
+                    let _ = wait.reply.send(answer);
+                }
+                None => self.mcp_text_waits.push(wait),
+            }
+        }
+        if !self.mcp_text_waits.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The question of the first action waiting for Permitir: the machine,
+    /// the exact command or text and its dangerous words.
+    pub(crate) fn mcp_ask_ui(&mut self, ctx: &egui::Context) {
+        while self
+            .mcp_asks
+            .front()
+            .is_some_and(|ask| ask.reply.is_closed() || self.sessions.get(ask.tab).is_none())
+        {
+            if let Some(ask) = self.mcp_asks.pop_front() {
+                let _ = ask.reply.send(tools::error(t!("mcp-session-gone")));
+            }
+        }
+        let Some(ask) = self.mcp_asks.front() else { return };
+        let Some(tab) = self.sessions.get(ask.tab) else { return };
+        let (question, shown, words) = match &ask.action {
+            Action::Run { command, .. } => {
+                let question = t!("mcp-ask-run", client = ask.client.as_str(), name = tab.name.as_str());
+                (question, command.to_owned(), multi_run::danger_words(command))
+            }
+            Action::Type { text, enter } => {
+                let question = t!("mcp-ask-type", client = ask.client.as_str(), name = tab.name.as_str());
+                let mut shown = visible_controls(text);
+                if *enter {
+                    shown.push_str(" \u{23ce}");
+                }
+                (question, shown, Vec::new())
+            }
+        };
+        let mut choice = None;
+        let mut allow_session = false;
+        let modal = components::dialog(ctx, egui::Id::unique("mcp-ask"), style::DIALOG_M, |ui| {
+            if components::dialog_header(ui, Icon::Alert, &t!("mcp-ask-title"), None, true) {
+                choice = Some(Choice::Deny);
+            }
+            components::dialog_body(ui, |ui| {
+                ui.label(question);
+                ui.weak(egui::RichText::new(&tab.host).font(style::monospace(style::TEXT_CAPTION)));
+                components::fingerprint_box(ui, &shown);
+                if !words.is_empty() {
+                    let bold = t!("terminal-confirm-contains");
+                    components::danger_box(ui, &bold, &words.join(", "), &t!("terminal-confirm-danger"));
+                }
+            });
+            components::dialog_footer(
+                ui,
+                |ui| {
+                    if words.is_empty() && ui.add(components::ghost(t!("mcp-ask-allow-session"))).clicked() {
+                        allow_session = true;
+                    }
+                },
+                |ui| {
+                    if ui.add(components::button(t!("mcp-ask-deny"))).clicked() {
+                        choice = Some(Choice::Deny);
+                    }
+                    let allow = t!("mcp-ask-allow");
+                    let button =
+                        if words.is_empty() { components::primary(allow) } else { components::danger(allow) };
+                    if ui.add(button).clicked() {
+                        choice = Some(Choice::Allow);
+                    }
+                },
+            );
+        });
+        if allow_session {
+            choice = Some(Choice::AllowSession);
+        }
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Deny);
+        }
+        let Some(choice) = choice else { return };
+        let ask = self.mcp_asks.pop_front().expect("question shown");
+        log::info!("mcp.ask {}: {choice:?}", ask.tab.number());
+        match choice {
+            Choice::Deny => {
+                let _ = ask.reply.send(tools::error(t!("mcp-denied")));
+            }
+            Choice::AllowSession => {
+                self.mcp_session_allowed.insert(ask.tab);
+                self.mcp_do(ask.tab, ask.action, ask.reply);
+            }
+            Choice::Allow => self.mcp_do(ask.tab, ask.action, ask.reply),
+        }
     }
 
     /// Opens, or brings forward, the tab of `conexao` or `endereco`, with
@@ -438,6 +724,65 @@ mod tests {
         assert_eq!(entry["sessao"], tab.number());
     }
 
+    fn pending(app: &mut Trinect, tool: &str, arguments: Value) -> oneshot::Receiver<Value> {
+        let (reply, answer) = oneshot::channel();
+        let call = channel::Call { tool: tool.to_owned(), arguments, reply };
+        app.mcp_call(&egui::Context::default(), 1, call);
+        answer
+    }
+
+    #[test]
+    fn a_command_that_writes_waits_for_permitir_and_one_that_reads_does_not() {
+        let (mut app, _) = app_with_pdv();
+        let _reading = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "df -h" }));
+        assert!(app.mcp_asks.is_empty(), "df -h runs at once");
+        let mut chained = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "df -h; rm x" }));
+        assert_eq!(app.mcp_asks.len(), 1);
+        assert!(chained.try_recv().is_err(), "waits for the user");
+        let mut typed = pending(&mut app, tools::TERMINAL_TYPE, json!({ "texto": "q" }));
+        assert_eq!(app.mcp_asks.len(), 2);
+        assert!(typed.try_recv().is_err());
+        let missing = call(&mut app, tools::RUN_COMMAND, json!({}));
+        assert_eq!(missing["isError"], true);
+    }
+
+    #[test]
+    fn allowed_for_the_session_types_at_once_but_a_dangerous_word_still_asks() {
+        let (mut app, tab) = app_with_pdv();
+        app.mcp_session_allowed.insert(tab);
+        let typed = call(&mut app, tools::TERMINAL_TYPE, json!({ "texto": "q", "enter": true }));
+        assert_eq!(typed.get("isError"), None);
+        let _restart = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "systemctl restart nginx" }));
+        assert_eq!(app.mcp_asks.len(), 1);
+        let _sudo = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "sudo ls /root" }));
+        assert_eq!(app.mcp_asks.len(), 2);
+    }
+
+    #[test]
+    fn a_saved_command_marked_to_confirm_asks_and_an_unknown_one_fails() {
+        let (mut app, _) = app_with_pdv();
+        app.catalog.commands.push(crate::catalog::SavedCommand {
+            name: "Reiniciar caixa".into(),
+            command: "systemctl --user restart pdv@{nome}".into(),
+            scope: String::new(),
+            paste: false,
+            confirm: true,
+        });
+        let _saved = pending(&mut app, tools::RUN_SAVED, json!({ "nome": "reiniciar caixa" }));
+        assert_eq!(app.mcp_asks.len(), 1);
+        let Some(Ask { action: Action::Run { command, .. }, .. }) = app.mcp_asks.front() else {
+            panic!("a command")
+        };
+        assert_eq!(command, "systemctl --user restart pdv@PDV 224501");
+        assert_eq!(call(&mut app, tools::RUN_SAVED, json!({ "nome": "nada" }))["isError"], true);
+    }
+
+    #[test]
+    fn control_characters_show_in_the_question() {
+        assert_eq!(visible_controls("\u{3}q\u{1b}"), "^Cq^[");
+        assert_eq!(visible_controls("ls\r"), "ls\u{23ce}");
+    }
+
     #[test]
     fn an_open_call_needs_a_connection_or_an_address() {
         let (mut app, tab) = app_with_pdv();
@@ -458,4 +803,23 @@ mod tests {
         let entry: Value = serde_json::from_str(text(&answer.try_recv().unwrap())).unwrap();
         assert_eq!(entry["sessao"], tab.number());
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Choice {
+    Allow,
+    AllowSession,
+    Deny,
+}
+
+/// Control characters as `^C`, so typing Ctrl+C or Esc shows in the question.
+fn visible_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\r' | '\n' => "\u{23ce}".to_owned(),
+            c if (c as u32) < 0x20 => format!("^{}", char::from(b'@' + c as u8)),
+            '\u{7f}' => "^?".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
 }

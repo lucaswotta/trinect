@@ -89,7 +89,7 @@ pub struct Preferences {
 }
 
 /// "IA (MCP)": what an AI client may do through `trinect mcp`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpPrefs {
     /// Off, the window opens no channel and `trinect mcp` exits.
@@ -98,6 +98,28 @@ pub struct McpPrefs {
     /// others stay out.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub teams: std::collections::BTreeSet<String>,
+    /// Commands `executar_comando` runs without asking, one per line as
+    /// typed in the settings: the first words of a command that reads only.
+    pub read_commands: Vec<String>,
+}
+
+impl Default for McpPrefs {
+    fn default() -> Self {
+        let read = [
+            "df",
+            "uptime",
+            "ls",
+            "cat",
+            "head",
+            "tail",
+            "grep",
+            "ps",
+            "free",
+            "journalctl",
+            "systemctl status", // shell
+        ];
+        Self { enabled: false, teams: Default::default(), read_commands: read.map(str::to_owned).to_vec() }
+    }
 }
 
 /// A session window in interface points: its size, and its place on the
@@ -584,7 +606,7 @@ mod tests {
             update_check: false,
             update_channel: crate::update::Channel::Pre,
             update_checked: Some(1_765_000_000),
-            mcp: McpPrefs { enabled: true, teams: ["suporte".to_owned()].into() },
+            mcp: McpPrefs { enabled: true, teams: ["suporte".to_owned()].into(), ..McpPrefs::default() },
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
         assert!(text.contains("host_keys = \"accept-new\""), "{text}");
