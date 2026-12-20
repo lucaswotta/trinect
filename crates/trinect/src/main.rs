@@ -5583,6 +5583,11 @@ fn session_ui(
             }
         }
     }
+    // Files the VNC server cannot take go to the SFTP of the session.
+    let sftp_dir = session.sftp.as_ref().and_then(SftpColumn::target_dir);
+    if let Some((_, view)) = &mut session.vnc {
+        view.files.sftp_dir = sftp_dir;
+    }
     let services = session.services;
     let columns = &mut session.columns;
     let before = [columns.sftp, columns.vnc, columns.ssh];
@@ -5808,6 +5813,12 @@ fn session_ui(
         }
     });
     settle_maximized(&mut session.columns, before, max_request);
+    if let (Some((_, view)), Some(sftp)) = (&mut session.vnc, &mut session.sftp) {
+        let paths = view.files.take_for_sftp();
+        if !paths.is_empty() {
+            sftp.upload_here(&paths);
+        }
+    }
     SessionClick { head, action, stop, saved }
 }
 

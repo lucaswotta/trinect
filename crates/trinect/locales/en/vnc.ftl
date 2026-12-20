@@ -141,6 +141,8 @@ vnc-files-no-folders = { $count ->
    *[other] { $count } folders were not sent: VNC sends files, not folders. Use SFTP for folders.
 }
 vnc-files-drop = Drop to send to { $folder }
+vnc-files-drop-sftp = Drop to send over SFTP to { $folder }
+vnc-files-via-sftp = This VNC server does not take files. What is dropped or pasted on the screen goes over the SFTP of this connection to { $folder }.
 vnc-files-send = Send files…
 vnc-files-send-hint = Files can also be dragged onto the screen or pasted with Ctrl+V
 vnc-files-send-title = Send to { $folder }
