@@ -9,7 +9,9 @@ use eframe::egui;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{channel, tools};
+use std::path::PathBuf;
+
+use super::{channel, files, tools};
 use crate::catalog::Services;
 use crate::catalog_list::QuickTarget;
 use crate::form::{ConnectForm, Kind};
@@ -33,6 +35,7 @@ pub(crate) struct Ask {
 }
 
 enum Action {
+    File(super::files::Change),
     /// `confirm`: a saved command marked to ask before it runs.
     Run {
         command: String,
@@ -152,6 +155,34 @@ impl Trinect {
                     Err(text) => tools::error(text),
                 }
             }
+            tools::LIST_FILES | tools::READ_FILE | tools::DOWNLOAD_FILE => {
+                match self.mcp_tab(&arguments).and_then(|tab| self.mcp_link(tab)) {
+                    Err(text) => tools::error(text),
+                    Ok(link) => {
+                        let path = tools::string_arg(&arguments, "caminho").unwrap_or(".").to_owned();
+                        let limit = arguments.get("limite_bytes").and_then(Value::as_u64);
+                        let limit = limit.unwrap_or(files::DEFAULT_READ).clamp(1, files::MAX_READ);
+                        let into = tools::string_arg(&arguments, "destino")
+                            .map_or_else(crate::sftp::download_dir, PathBuf::from);
+                        let tool = tool.clone();
+                        self.runtime.spawn(async move {
+                            let answer = match tool.as_str() {
+                                tools::LIST_FILES => files::list(link, path).await,
+                                tools::READ_FILE => files::read(link, path, limit).await,
+                                _ => files::download(link, path, into).await,
+                            };
+                            let _ = reply.send(answer);
+                        });
+                        return;
+                    }
+                }
+            }
+            tools::UPLOAD_FILE | tools::DELETE_FILE | tools::RENAME_FILE => {
+                match self.mcp_tab(&arguments).and_then(|tab| Ok((tab, file_change(&tool, &arguments)?))) {
+                    Ok((tab, change)) => return self.mcp_ask_or_do(client, tab, Action::File(change), reply),
+                    Err(text) => tools::error(text),
+                }
+            }
             tools::TERMINAL_READ => {
                 let lines = arguments.get("linhas").and_then(Value::as_u64).map_or(0, |lines| lines as usize);
                 match self.mcp_tab(&arguments).and_then(|tab| self.mcp_terminal_text(tab, lines)) {
@@ -243,6 +274,9 @@ impl Trinect {
                         && !multi_run::has_sudo(command))
             }
             Action::Type { .. } => allowed_here,
+            // Deleting always asks: it cannot be undone.
+            Action::File(files::Change::Delete { .. }) => false,
+            Action::File(_) => allowed_here,
         };
         if free {
             return self.mcp_do(tab, action, reply);
@@ -258,6 +292,19 @@ impl Trinect {
             return;
         };
         match action {
+            Action::File(change) => {
+                let link = match session.ssh.as_ref() {
+                    Some(ssh) => std::sync::Arc::clone(&ssh.link),
+                    None => {
+                        let _ = reply.send(tools::error(t!("mcp-session-no-ssh")));
+                        return;
+                    }
+                };
+                log::info!("mcp.file {}", tab.number());
+                self.runtime.spawn(async move {
+                    let _ = reply.send(change.apply(link).await);
+                });
+            }
             Action::Run { command, timeout, .. } => {
                 let Some(link) = session.ssh.as_ref().map(|ssh| std::sync::Arc::clone(&ssh.link)) else {
                     let _ = reply.send(tools::error(t!("mcp-session-no-ssh")));
@@ -286,6 +333,15 @@ impl Trinect {
                 let _ = reply.send(answer);
             }
         }
+    }
+
+    /// The SSH login of the tab, which the file tools open SFTP on.
+    fn mcp_link(&self, tab: TabId) -> Result<std::sync::Arc<trinect_ssh::Link>, String> {
+        let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get(tab) else {
+            return Err(t!("mcp-session-not-open"));
+        };
+        let ssh = session.ssh.as_ref().ok_or_else(|| t!("mcp-session-no-ssh"))?;
+        Ok(std::sync::Arc::clone(&ssh.link))
     }
 
     fn mcp_terminal_text(&self, tab: TabId, lines: usize) -> Result<String, String> {
@@ -340,6 +396,21 @@ impl Trinect {
             Action::Run { command, .. } => {
                 let question = t!("mcp-ask-run", client = ask.client.as_str(), name = tab.name.as_str());
                 (question, command.to_owned(), multi_run::danger_words(command))
+            }
+            Action::File(change) => {
+                let (client, name) = (ask.client.as_str(), tab.name.as_str());
+                let (question, words) = match change {
+                    files::Change::Upload { .. } => {
+                        (t!("mcp-ask-upload", client = client, name = name), Vec::new())
+                    }
+                    files::Change::Delete { .. } => {
+                        (t!("mcp-ask-delete", client = client, name = name), vec![t!("mcp-ask-delete-word")])
+                    }
+                    files::Change::Rename { .. } => {
+                        (t!("mcp-ask-rename", client = client, name = name), Vec::new())
+                    }
+                };
+                (question, change.shown(), words)
             }
             Action::Type { text, enter } => {
                 let question = t!("mcp-ask-type", client = ask.client.as_str(), name = tab.name.as_str());
@@ -803,6 +874,23 @@ mod tests {
         let entry: Value = serde_json::from_str(text(&answer.try_recv().unwrap())).unwrap();
         assert_eq!(entry["sessao"], tab.number());
     }
+}
+
+/// The file change of an `enviar_arquivo`, `apagar_arquivo` or
+/// `renomear_arquivo` call.
+fn file_change(tool: &str, arguments: &Value) -> Result<files::Change, String> {
+    let path = |name: &str| {
+        tools::string_arg(arguments, name)
+            .map(str::to_owned)
+            .ok_or_else(|| t!("mcp-path-missing", name = name))
+    };
+    Ok(match tool {
+        tools::UPLOAD_FILE => {
+            files::Change::Upload { from: PathBuf::from(path("origem")?), to: path("destino")? }
+        }
+        tools::DELETE_FILE => files::Change::Delete { path: path("caminho")? },
+        _ => files::Change::Rename { from: path("de")?, to: path("para")? },
+    })
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -21,6 +21,12 @@ pub const RUN_SAVED: &str = "executar_comando_salvo";
 pub const TERMINAL_READ: &str = "terminal_ler";
 pub const TERMINAL_TYPE: &str = "terminal_digitar";
 pub const WAIT: &str = "aguardar";
+pub const LIST_FILES: &str = "listar_arquivos";
+pub const READ_FILE: &str = "ler_arquivo";
+pub const DOWNLOAD_FILE: &str = "baixar_arquivo";
+pub const UPLOAD_FILE: &str = "enviar_arquivo";
+pub const DELETE_FILE: &str = "apagar_arquivo";
+pub const RENAME_FILE: &str = "renomear_arquivo";
 
 /// The output a command gives back: its end, past a notice of the cut.
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -50,6 +56,7 @@ const WRITING_OPTIONS: [&str; 8] = [
 /// language of the preferences.
 pub fn definitions() -> Vec<Value> {
     let session = || json!({ "type": "integer", "description": t!("mcp-arg-session") });
+    let path = |description: String| json!({ "type": "string", "description": description });
     let timeout = || {
         let description = t!("mcp-arg-timeout", default = DEFAULT_TIMEOUT, max = MAX_TIMEOUT);
         json!({ "type": "integer", "description": description })
@@ -129,6 +136,64 @@ pub fn definitions() -> Vec<Value> {
             }),
             &["texto"],
             true,
+        ),
+        tool(
+            LIST_FILES,
+            t!("mcp-tool-list-files"),
+            json!({ "sessao": session(), "caminho": path(t!("mcp-arg-folder")) }),
+            &[],
+            true,
+        ),
+        tool(
+            READ_FILE,
+            t!("mcp-tool-read-file"),
+            json!({
+                "sessao": session(),
+                "caminho": path(t!("mcp-arg-file")),
+                "limite_bytes": { "type": "integer", "description": t!("mcp-arg-read-limit") },
+            }),
+            &["caminho"],
+            true,
+        ),
+        tool(
+            DOWNLOAD_FILE,
+            t!("mcp-tool-download-file"),
+            json!({
+                "sessao": session(),
+                "caminho": path(t!("mcp-arg-file")),
+                "destino": path(t!("mcp-arg-local-target")),
+            }),
+            &["caminho"],
+            false,
+        ),
+        tool(
+            UPLOAD_FILE,
+            t!("mcp-tool-upload-file"),
+            json!({
+                "sessao": session(),
+                "origem": path(t!("mcp-arg-local-source")),
+                "destino": path(t!("mcp-arg-remote-target")),
+            }),
+            &["origem", "destino"],
+            false,
+        ),
+        tool(
+            DELETE_FILE,
+            t!("mcp-tool-delete-file"),
+            json!({ "sessao": session(), "caminho": path(t!("mcp-arg-file")) }),
+            &["caminho"],
+            false,
+        ),
+        tool(
+            RENAME_FILE,
+            t!("mcp-tool-rename-file"),
+            json!({
+                "sessao": session(),
+                "de": path(t!("mcp-arg-file")),
+                "para": path(t!("mcp-arg-new-path")),
+            }),
+            &["de", "para"],
+            false,
         ),
     ]
 }
