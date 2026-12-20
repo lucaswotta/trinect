@@ -73,6 +73,9 @@ multi-other-command = Another command
 multi-review-run = Will run{" "}
 multi-review-as = {" "}as{" "}
 multi-review-on = {" "}on{" "}
+multi-review-names-more = { $names } and { $count } more
+multi-review-show-all = See all
+multi-review-hide-all = Hide the list
 multi-machines = { $count ->
     [one] 1 machine
    *[other] { $count } machines

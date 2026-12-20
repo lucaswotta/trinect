@@ -17,6 +17,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Corrigido
 
+- Executar em várias: com centenas de máquinas, a revisão listava todos os nomes numa frase só, que passava da janela e escondia a ordem, a confirmação e os botões. A frase passa a citar cinco máquinas e "e mais N", "Ver todas" mostra a lista por grupo com rolagem, e as etapas rolam dentro da altura da janela, com os botões sempre à vista.
 - Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
 
 ## [1.1.0] - 2026-12-10
