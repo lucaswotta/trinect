@@ -11,6 +11,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- "Onde fica o catálogo", no menu do catálogo, abre a pasta de configuração no gerenciador de arquivos em vez de só mostrar o caminho. Se a pasta não abrir, o aviso traz o erro e o caminho.
 - SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
 - Um Trinect por usuário. Abrir o app com ele já aberto, pelo ícone, pelo menu Iniciar ou por `trinect usuario@host`, traz a janela aberta para a frente, restaurando-a se estiver minimizada, e abre o endereço numa aba nova em vez de iniciar outro processo. Clicar num host no terminal também abre a conexão numa aba da mesma janela.
 - Terminal: a saída de uma aba em segundo plano, ou de uma coluna minimizada, não redesenha mais a janela. A aba mostra tudo o que chegou quando volta a ficar visível, como o VNC já fazia.
@@ -18,6 +19,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Corrigido
 
+- Verificar tudo e atualizar as imagens: uma máquina com tela que não responde à verificação de portas aparece no aviso do fim da rodada como "fora do ar na verificação", em vez de ficar sem imagem e sem explicação. Uma tela que não manda a primeira imagem a tempo ganha mais uma tentativa, e a falha do cofre ao ler a senha vai para o log da imagem.
 - Executar em várias: com centenas de máquinas, a revisão listava todos os nomes numa frase só, que passava da janela e escondia a ordem, a confirmação e os botões. A frase passa a citar cinco máquinas e "e mais N", "Ver todas" mostra a lista por grupo com rolagem, e as etapas rolam dentro da altura da janela, com os botões sempre à vista.
 - Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
 

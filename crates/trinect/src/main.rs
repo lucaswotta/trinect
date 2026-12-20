@@ -2201,14 +2201,18 @@ impl Trinect {
                 self.save_catalog();
                 self.notify_undo(t!("catalog-tags-changed", count = ids.len()));
             }
-            CatalogAction::CatalogLocation => {
-                let path = self.config_dir.as_ref().map(|dir| dir.join(CATALOG_FILE).display().to_string());
-                let text = match path {
-                    Some(path) => t!("catalog-where-is", path = path),
-                    None => t!("catalog-where-nowhere"),
-                };
-                self.notices.push(NoticeKind::Info, text, None, Instant::now());
-            }
+            CatalogAction::CatalogLocation => match &self.config_dir {
+                Some(dir) => {
+                    if let Err(error) = settings_view::open_folder(dir) {
+                        let path = dir.join(CATALOG_FILE).display().to_string();
+                        let text = t!("catalog-where-failed", path = path, error = error);
+                        self.notices.push(NoticeKind::Warn, text, None, Instant::now());
+                    }
+                }
+                None => {
+                    self.notices.push(NoticeKind::Info, t!("catalog-where-nowhere"), None, Instant::now())
+                }
+            },
             CatalogAction::Undo => self.undo_catalog(ctx),
             CatalogAction::SyncTeam(id) => self.sync_team(ctx, &id),
             CatalogAction::Denied(_) => {}
