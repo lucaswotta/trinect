@@ -707,9 +707,19 @@ enum Purpose {
     Upload(TransferId),
 }
 
+/// Writes `block` to the end of `file` on a thread made for blocking work,
+/// so a slow disk does not hold up the screen updates of the session. The
+/// copy of the handle shares its position with `file`.
+async fn write_blocking(file: &File, block: Vec<u8>) -> std::io::Result<()> {
+    let mut file = file.try_clone()?;
+    tokio::task::spawn_blocking(move || file.write_all(&block))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+}
+
 /// How the file task of one connection reaches the session.
 pub(crate) struct Link<'a> {
-    pub(crate) incoming: &'a mut mpsc::UnboundedReceiver<Incoming>,
+    pub(crate) incoming: &'a mut mpsc::Receiver<Incoming>,
     pub(crate) out: &'a mpsc::Sender<Vec<u8>>,
     pub(crate) on_event: &'a (dyn Fn(Event) + Send + Sync),
 }
@@ -1397,9 +1407,16 @@ impl Ultra {
                 flate2::read::ZlibDecoder::new(&message.payload[..])
                     .take(MAX_ULTRA_BLOCK as u64)
                     .read_to_end(&mut block)
-                    .and_then(|_| file.write_all(&block).map(|()| block.len()))
+                    .map(|_| block)
             }
-            _ => file.write_all(&message.payload).map(|()| message.payload.len()),
+            _ => Ok(message.payload.clone()),
+        };
+        let written = match written {
+            Ok(block) => {
+                let bytes = block.len();
+                write_blocking(file, block).await.map(|()| bytes)
+            }
+            Err(error) => Err(error),
         };
         match written {
             Ok(bytes) => progress.add(bytes, emit),
@@ -1818,7 +1835,11 @@ impl Tight {
                 emit(FileEvent::Started { id, name: file_name(&free), total: progress.total });
             }
             Some(TightReply::DownloadData(data)) => {
-                let written = file.as_mut().map_or(Ok(()), |file| file.write_all(&data));
+                let bytes = data.len();
+                let written = match file.as_ref() {
+                    Some(file) => write_blocking(file, data).await,
+                    None => Ok(()),
+                };
                 if let Err(error) = written {
                     *file = None;
                     files.drop_part();
@@ -1827,7 +1848,7 @@ impl Tight {
                     emit(FileEvent::Failed { id, error: error.into() });
                     return Ok(());
                 }
-                progress.add(data.len(), emit);
+                progress.add(bytes, emit);
             }
             Some(TightReply::DownloadEnd) => {
                 let saved = match file.take() {
@@ -1898,6 +1919,20 @@ fn unexpected() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_written_off_the_task_follow_each_other() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let path = std::env::temp_dir().join(format!("trinect-rfb-write-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        runtime.block_on(async {
+            write_blocking(&file, b"primeiro ".to_vec()).await.unwrap();
+            write_blocking(&file, b"segundo".to_vec()).await.unwrap();
+        });
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"primeiro segundo");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn entry(name: &str) -> RemoteEntry {
         RemoteEntry { name: name.into(), dir: false, size: 0 }
