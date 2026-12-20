@@ -71,7 +71,7 @@ impl Trinect {
         let _ = call.reply.send(result);
     }
 
-    /// "Claude estÃ¡ usando o Trinect" over everything while an AI client is
+    /// "Claude está usando o Trinect" over everything while an AI client is
     /// connected.
     pub(crate) fn mcp_banner(&self, ui: &mut egui::Ui) {
         if self.mcp_clients.is_empty() {
