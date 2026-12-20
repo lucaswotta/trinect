@@ -91,6 +91,41 @@ Com servidores UltraVNC e TightVNC 2, a coluna VNC envia e recebe arquivos sem S
 
 Os arquivos ficam em `~/.config/trinect` no Linux e em `%APPDATA%\trinect` no Windows (`catalog.toml`, `preferences.toml`, `known_hosts`, `teams/`). As imagens da grade ficam no cache (`~/.cache/trinect/screens`), e os logs em `~/.cache/trinect/logs`. Quem usava o ShellView, nome anterior do app, tem conexões, senhas e temas copiados na primeira abertura.
 
-## 7. Captura de teclado no GNOME Wayland
+## 7. Abrir pelo link trinect://
+
+Um botão ou link em outro sistema (painel, inventário, chamado) abre a máquina numa aba do Trinect. O instalador do Windows e o `.deb` registram o esquema `trinect://`; a AppImage, o `.tar.gz` e o `.zip` não registram.
+
+```text
+trinect://open?host=192.0.2.10&user=suporte&name=Caixa%2001&services=ssh,sftp,vnc
+trinect://open?id=<id da conexão no catálogo>
+```
+
+| Parâmetro | Valor |
+|---|---|
+| `host` | Endereço da máquina. Obrigatório sem `id`. |
+| `id` | Id de uma conexão do catálogo; sem ela no catálogo, vale o `host`. |
+| `user` | Usuário SSH. |
+| `port` | Porta SSH, ou a porta VNC quando `services` é só `vnc`. |
+| `name` | Nome da máquina. |
+| `services` | `ssh`, `sftp` e `vnc`, separados por vírgula. |
+
+- Máquina do catálogo (pelo `id`, ou pelo `host`, preferindo a do mesmo `user`): abre com as credenciais dela e do grupo e com os ajustes do catálogo; o link não muda nada nela. Se ela já tem aba aberta, o link leva a essa aba.
+- Máquina fora do catálogo: abre a conexão rápida preenchida, sem conectar. Conectar ali é a confirmação, e a senha é digitada ali.
+- Com o Trinect aberto, o link vira uma aba da janela aberta.
+- O link nunca leva senha, chave ou token: um parâmetro com `pass`, `senha`, `pwd`, `secret`, `token` ou `key` no nome faz o link ser recusado com aviso. As senhas ficam no cofre de cada usuário.
+
+Quem monta o link codifica os valores, como `encodeURIComponent` no JavaScript:
+
+```html
+<a href="trinect://open?host=10.29.3.200&name=Loja%20207%20Concentrador&services=ssh,sftp,vnc">Abrir no Trinect</a>
+```
+
+```js
+const link = `trinect://open?host=${encodeURIComponent(host)}&name=${encodeURIComponent(name)}`;
+```
+
+Pela linha de comando, `trinect --open-link "<link>"` faz o mesmo.
+
+## 8. Captura de teclado no GNOME Wayland
 
 No GNOME Wayland, o app pede ao compositor para inibir os atalhos do sistema enquanto a tela remota tem o teclado. Na primeira captura o GNOME pergunta se permite; aceite para que Alt+Tab e Super cheguem à máquina remota. Sem a permissão, as outras teclas continuam indo para a tela remota.

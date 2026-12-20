@@ -24,6 +24,7 @@ mod icons;
 mod import;
 mod import_view;
 mod keyboard;
+mod link;
 mod local_vault;
 mod logging;
 mod machine_summary;
@@ -135,10 +136,6 @@ fn main() -> ExitCode {
     // read here once more; a file that cannot be read keeps the default.
     let verbose_log =
         config_dir().is_some_and(|dir| Preferences::load(&dir.join(PREFERENCES_FILE)).0.verbose_log);
-    logging::init(verbose_log);
-    for failed in &migration.failed {
-        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
-    }
     // Without the copy the new folder would start empty and the next start
     // would no longer copy the old one, so nothing is saved this time.
     let config_dir = config_dir().filter(|dir| !migration.failed_into(dir));
@@ -146,9 +143,13 @@ fn main() -> ExitCode {
     // language of the preferences.
     if let Some(dir) = &config_dir {
         i18n::set_locale(i18n::Locale::of(Preferences::load(&dir.join(PREFERENCES_FILE)).0.language));
-        local_vault::init(dir);
     }
-    let quick = if args.is_empty() {
+    // The desktop entry's `%u` is empty when the app opens without a link.
+    let args = if args == [link::FLAG] { Vec::new() } else { args };
+    // A link comes from a click, with no console to read an error in: the
+    // window shows what is wrong with it.
+    let opening_link = link::in_args(&args).map(str::to_owned);
+    let quick = if args.is_empty() || opening_link.is_some() {
         None
     } else {
         match ConnectForm::from_args(args.clone()) {
@@ -166,9 +167,21 @@ fn main() -> ExitCode {
         single_instance::Start::First(incoming) => Some(incoming),
         single_instance::Start::Alone => None,
     };
+    // Only now: opening the log turns the earlier files over, which a start
+    // that hands its command line on would do to the running instance.
+    logging::init(verbose_log);
+    if incoming.is_none() {
+        log::warn!("instance.alone");
+    }
+    for failed in &migration.failed {
+        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
+    }
+    if let Some(dir) = &config_dir {
+        local_vault::init(dir);
+    }
     // Taken by the first renderer that gets as far as creating the app; a
     // renderer that fails before that leaves it for the next one.
-    let startup = Cell::new(Some((runtime, config_dir, quick, incoming)));
+    let startup = Cell::new(Some((runtime, config_dir, quick, opening_link, incoming)));
     let mut last_error = String::new();
     for &attempt in renderer::ORDER {
         let mut options = native_options();
@@ -178,7 +191,7 @@ fn main() -> ExitCode {
                 "Trinect",
                 options,
                 Box::new(|cc| {
-                    let (runtime, config_dir, quick, incoming) =
+                    let (runtime, config_dir, quick, opening_link, incoming) =
                         startup.take().expect("the app is created once");
                     log::info!("renderer: {}", renderer::describe(cc));
                     let mut app = Trinect::new(runtime, config_dir);
@@ -193,6 +206,9 @@ fn main() -> ExitCode {
                     // chosen font replaces it once the installed fonts are read.
                     let _ = fonts::install(&cc.egui_ctx, None);
                     app.read_fonts(&cc.egui_ctx);
+                    if let Some(url) = opening_link {
+                        app.open_link(&cc.egui_ctx, &url);
+                    }
                     if let Some((form, connect_now)) = quick {
                         app.quick = Some(form);
                         if connect_now {
@@ -1112,6 +1128,9 @@ impl Trinect {
     /// at once when it names an address. A new tab, never the failed one
     /// the dialog last came back from.
     fn open_args(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        if let Some(url) = link::in_args(&args) {
+            return self.open_link(ctx, url);
+        }
         match ConnectForm::from_args(args) {
             Ok((form, connect_now)) => {
                 self.quick_tab = None;
@@ -1122,6 +1141,34 @@ impl Trinect {
             }
             Err(message) => self.notices.error(message, Instant::now()),
         }
+    }
+
+    /// A `trinect://` link: a catalog connection opens as from the catalog,
+    /// or its tab comes forward when it is open; the link changes nothing
+    /// in it. A host outside the catalog fills the quick connection dialog
+    /// without connecting: Conectar there is the confirmation, and the
+    /// password is typed there.
+    fn open_link(&mut self, ctx: &egui::Context, url: &str) {
+        let now = Instant::now();
+        let link = match link::parse(url) {
+            Ok(link) => link,
+            Err(message) => {
+                log::warn!("link.refused: {message}");
+                return self.notices.error(message, now);
+            }
+        };
+        if let Some(id) = link.find(&self.catalog.connections).map(|connection| connection.id.clone()) {
+            let open = self.sessions.iter().find(|(_, tab)| tab.connection.as_deref() == Some(id.as_str()));
+            match open.map(|(tab, _)| tab) {
+                Some(tab) => self.sessions.activate(tab),
+                None => self.open_connection(ctx, &id),
+            }
+            return;
+        }
+        let Some(host) = &link.host else { return self.notices.error(t!("link-unknown-id"), now) };
+        self.notices.push(NoticeKind::Info, t!("link-review", host = host.as_str()), None, now);
+        self.quick_tab = None;
+        self.quick = Some(ConnectForm::from_link(&link));
     }
 
     fn start_quick_connect(&mut self, ctx: &egui::Context) {

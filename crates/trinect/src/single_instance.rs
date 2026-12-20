@@ -107,7 +107,6 @@ pub fn claim(args: &[String], runtime: &Handle) -> Start {
             Err(error) => log::debug!("instance.listen {endpoint:?}: {error}"),
         }
     }
-    log::warn!("instance.alone {endpoint:?}");
     Start::Alone
 }
 
