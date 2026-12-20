@@ -5306,10 +5306,11 @@ dependencies = [
 
 [[package]]
 name = "trinect"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "alacritty_terminal",
  "arboard",
+ "base64 0.22.1",
  "chrono",
  "directories",
  "eframe",
@@ -5346,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "trinect-rfb"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes",
  "des 0.8.1",
@@ -5367,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "trinect-ssh"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "log",
  "russh",

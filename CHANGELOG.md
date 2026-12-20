@@ -4,6 +4,43 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+## [1.2.0] - 2026-12-20
+
+### Adicionado
+
+- IA pelo MCP: `trinect mcp` é um servidor MCP por stdio que repassa as chamadas à janela aberta, por um canal local que só aceita o usuário dono da janela. Liga em Configurações > MCP, desligado por padrão; desligado, a janela não abre o canal. `listar_conexoes` lista o catálogo sem senhas nem chaves, também com a janela fechada. O topo da janela mostra "Claude está usando o Trinect" enquanto um cliente está conectado. Com o MCP ligado, a IA alcança todo o catálogo, inclusive as conexões de equipe.
+- MCP: `abrir_conexao` abre uma conexão do catálogo ou um endereço avulso numa aba, só com SSH e SFTP, e espera conectar; a senha que faltar é digitada pelo usuário na janela. `sessao_atual`, `listar_sessoes`, `fechar_sessao` e `resumo_maquina` dão as abas abertas com observações, tags e grupo da conexão.
+- MCP: `executar_comando` roda num canal SSH próprio e devolve saída e código de saída. Comandos de leitura da lista `read_commands` do `preferences.toml`, sem encadear outro, rodam direto; os demais pedem Permitir na janela, com a máquina, o comando e as palavras perigosas. `executar_comando_salvo`, `terminal_ler`, `terminal_digitar` (pede Permitir) e `aguardar`.
+- MCP: arquivos por SFTP. `listar_arquivos`, `ler_arquivo` (fim do arquivo, até 1 MB, `.gz` descompactado no servidor) e `baixar_arquivo` (para Downloads, sem sobrescrever) rodam direto; `enviar_arquivo` e `renomear_arquivo` pedem Permitir, `apagar_arquivo` pede sempre.
+- MCP: tela e tarefas. `liberar_tela` pede acesso à tela (VNC) da aba; `tela_capturar` devolve a imagem reduzida, e `tela_clicar`, `tela_arrastar`, `tela_rolar`, `tela_digitar` e `tela_tecla` pedem Permitir a cada ação. `iniciar_tarefa` libera de uma vez tela, comandos ou arquivos numa aba até `concluir_tarefa`, o prazo (15 min por padrão) ou Interromper; um clique do usuário na tela pausa a tarefa. Ver e controlar telas é uma opção à parte em Configurações > MCP, desligada por padrão.
+- Vários murais abertos ao mesmo tempo, cada um na sua aba ("Mural 1", "Mural 2"), com taxa, telas e janela próprias. "Abrir no mural" escolhe entre um mural novo e um aberto com espaço, e fechar um mural desconecta só as telas dele. O cabeçalho mostra o consumo do mural e, com mais de um, o total.
+- Arquivos soltos ou colados (Ctrl+V) na tela VNC de um servidor sem transferência de arquivos (RealVNC, x11vnc) vão pelo SFTP da mesma conexão, para a pasta aberta na coluna SFTP, com a fila e o progresso do SFTP. O destaque de soltar e o painel de arquivos dizem o destino.
+- Chaves de host em lote: com "Chave de host nova" em "Perguntar", a revisão do "Executar em várias" oferece "Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote", sem mudar a configuração. A pergunta de chave ganha "Confiar nas N da fila" quando várias máquinas perguntam ao mesmo tempo, como ao abrir um grupo ou um mural. Cada chave aceita vai para o log, e uma chave diferente da gravada continua bloqueando.
+- Executar em várias: "Escolher em" aceita vários grupos de uma vez, com filtro por nome e "Marcar todos". A lista mostra as conexões separadas por grupo, e uma máquina que está num grupo e num subgrupo marcados roda uma vez só. O menu do catálogo ganhou "Executar em várias…" para o catálogo inteiro, com todos os grupos marcados.
+- Links `trinect://open?host=…`: um botão ou link em outro sistema abre a máquina numa aba do Trinect. Máquina do catálogo abre com as credenciais e os ajustes dela, ou vai para a aba já aberta; máquina fora do catálogo abre a conexão rápida preenchida, sem conectar. Link com senha, chave ou token é recusado. O instalador do Windows e o `.deb` registram o esquema. Formato e exemplos no guia.
+
+### Alterado
+
+- Uma tela VNC fora de vista (aba em segundo plano, coluna minimizada) deixa de pedir e decodificar quadros. A conexão continua conferida e reconecta como antes, e ao voltar a tela inteira é pedida de uma vez.
+- Build de desenvolvimento: as dependências compilam sem informação de debug, e o `target/` cai de 9,8 GB para 7,1 GB. Todo bloco `unsafe` precisa de comentário `// SAFETY:`, conferido pelo clippy.
+- O mural aceita até 12 telas (antes 9). Numa tela Full HD, as 12 ficam em 4 × 3 sem rolar.
+- Nova conexão: o campo Host aceita `usuário@host:porta`, que vai para host, usuário e porta (porta 5900–5999 vai para o VNC), e Enter salva e conecta. Num grupo com credencial padrão, criar e abrir uma máquina pede só o IP e Enter.
+- (+) da barra de abas: "Nova conexão…" fica fixo abaixo da lista que rola, sempre visível. ↓ depois da última conexão chega nele, e o atalho de nova conexão (Ctrl+N) abre o editor direto.
+- "Onde fica o catálogo", no menu do catálogo, abre a pasta de configuração no gerenciador de arquivos em vez de só mostrar o caminho. Se a pasta não abrir, o aviso traz o erro e o caminho.
+- SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
+- Um Trinect por usuário. Abrir o app com ele já aberto, pelo ícone, pelo menu Iniciar ou por `trinect usuario@host`, traz a janela aberta para a frente, restaurando-a se estiver minimizada, e abre o endereço numa aba nova em vez de iniciar outro processo. Clicar num host no terminal também abre a conexão numa aba da mesma janela.
+- Terminal: a saída de uma aba em segundo plano, ou de uma coluna minimizada, não redesenha mais a janela. A aba mostra tudo o que chegou quando volta a ficar visível, como o VNC já fazia.
+- O app pede ao driver de vídeo que economize memória em vez de reservar blocos grandes para desempenho. No Windows com DirectX 12, ao abrir, a memória privada caiu de 388 MB para 250 MB e a memória de vídeo dedicada de 192 MB para 88 MB.
+- A janela principal abre maximizada. Restaurada, volta a 1280 × 860.
+
+### Corrigido
+
+- No Windows, as pastas de edição e de arraste do SFTP que um Trinect encerrado à força deixava no `%TEMP%` são apagadas quando a próxima sessão SFTP abre, como já acontecia no Linux.
+- Recebimento de arquivo pelo VNC: a gravação no disco sai da tarefa da sessão, e a fila entre a rede e o disco tem limite de 64 mensagens (2 MiB). Um disco lento não atrasa mais as atualizações da tela nem acumula o arquivo na memória.
+- Verificar tudo e atualizar as imagens: uma máquina com tela que não responde à verificação de portas aparece no aviso do fim da rodada como "fora do ar na verificação", em vez de ficar sem imagem e sem explicação. Uma tela que não manda a primeira imagem a tempo ganha mais uma tentativa, e a falha do cofre ao ler a senha vai para o log da imagem.
+- Executar em várias: com centenas de máquinas, a revisão listava todos os nomes numa frase só, que passava da janela e escondia a ordem, a confirmação e os botões. A frase passa a citar cinco máquinas e "e mais N", "Ver todas" mostra a lista por grupo com rolagem, e as etapas rolam dentro da altura da janela, com os botões sempre à vista.
+- Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
+
 ## [1.1.0] - 2026-12-10
 
 ### Adicionado
@@ -125,7 +162,8 @@ Primeira versão pública. Pacotes: `.deb`, AppImage e `.tar.gz` para Linux x86_
 
 Listadas no [README.md da 0.0.1-beta](https://github.com/lucaswotta/trinect/blob/v0.0.1-beta/README.md#limitações).
 
-[Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.1.0...HEAD
+[Não lançado]: https://github.com/lucaswotta/trinect/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/lucaswotta/trinect/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/lucaswotta/trinect/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/lucaswotta/trinect/compare/v0.0.1-beta...v1.0.0
 [0.0.1-beta]: https://github.com/lucaswotta/trinect/releases/tag/v0.0.1-beta

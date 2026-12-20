@@ -363,10 +363,49 @@ impl SettingsView {
                 self.data_ui(ui);
                 self.team_ui(ui, runtime, catalog);
             }
+            Pane::Ai => ai_ui(ui, prefs),
             Pane::Updates => updates_ui(ui, prefs),
             Pane::About => self.about_ui(ui, prefs),
         }
     }
+}
+
+/// "MCP": on or off, how to register a client and the screen. Every
+/// connection of the catalog, teams included, is in the AI's reach. The read-only command list and the task time
+/// limit stay in `preferences.toml`, with defaults that serve.
+fn ai_ui(ui: &mut egui::Ui, prefs: &mut Preferences) {
+    components::section_title(ui, &t!("mcp-settings-title"));
+    components::note(ui, &t!("mcp-settings-note"));
+    ui.add_space(style::SPACE_3);
+    components::checkbox(ui, &mut prefs.mcp.enabled, t!("mcp-settings-enabled"));
+    if !prefs.mcp.enabled {
+        return;
+    }
+    ui.add_space(style::SPACE_3);
+    ui.label(t!("mcp-settings-setup"));
+    let command = mcp_setup_command();
+    // The path of the app may be long: the command wraps over its own lines.
+    let text = egui::RichText::new(&command).font(egui::FontId::monospace(style::TEXT_MONO));
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
+    if ui.add(components::ghost(t!("mcp-settings-copy")).icon(Icon::Copy).small()).clicked() {
+        ui.ctx().copy_text(command);
+    }
+    ui.add_space(style::SPACE_4);
+    components::checkbox(ui, &mut prefs.mcp.screen, t!("mcp-settings-screen"));
+    components::note(ui, &t!("mcp-settings-screen-hint"));
+}
+
+/// The command an MCP client runs over stdio: the path of this copy of
+/// the app, which the Windows installer does not put on the `PATH`, and
+/// `mcp`.
+fn mcp_setup_command() -> String {
+    let exe = std::env::current_exe().ok().map(|exe| exe.display().to_string());
+    let exe = match exe {
+        Some(exe) if exe.contains(' ') => format!("\"{exe}\""),
+        Some(exe) => exe,
+        None => "trinect".to_owned(),
+    };
+    format!("{exe} mcp") // shell
 }
 
 /// "Atualizações": the check, its channel, and what a newer release
@@ -2489,7 +2528,7 @@ fn third_party_licenses(exe: &std::path::Path) -> Option<PathBuf> {
 
 /// Opens `folder` in the file manager of the system; a file opens in the
 /// program the system picks for it.
-fn open_folder(folder: &std::path::Path) -> Result<(), String> {
+pub fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(program)
         .arg(folder)
@@ -2509,12 +2548,13 @@ pub enum Pane {
     Commands,
     Connection,
     Catalog,
+    Ai,
     Updates,
     About,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 9] = [
+    pub const ALL: [Pane; 10] = [
         Pane::Appearance,
         Pane::Session,
         Pane::Terminal,
@@ -2522,6 +2562,7 @@ impl Pane {
         Pane::Commands,
         Pane::Connection,
         Pane::Catalog,
+        Pane::Ai,
         Pane::Updates,
         Pane::About,
     ];
@@ -2535,6 +2576,7 @@ impl Pane {
             Pane::Commands => t!("settings-pane-commands"),
             Pane::Connection => t!("settings-pane-connection"),
             Pane::Catalog => t!("settings-pane-catalog"),
+            Pane::Ai => t!("settings-pane-ai"),
             Pane::Updates => t!("settings-pane-updates"),
             Pane::About => t!("settings-pane-about"),
         }

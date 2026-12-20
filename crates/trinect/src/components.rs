@@ -1078,7 +1078,10 @@ pub fn dialog_fixed<R>(
 }
 
 /// Share of the window height a dialog may take, `max-height: 88vh`.
-const DIALOG_MAX_HEIGHT: f32 = 0.88;
+pub const DIALOG_MAX_HEIGHT: f32 = 0.88;
+
+/// Height of `dialog_footer`.
+pub const DIALOG_FOOTER_HEIGHT: f32 = 48.0;
 
 /// The window of `dialog` and `dialog_fixed`. The content is laid out in
 /// exactly the inner width and clipped to it, so a long line never widens
@@ -1140,7 +1143,7 @@ pub fn dialog_body<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn dialog_footer<R>(ui: &mut Ui, left: impl FnOnce(&mut Ui), mut right: impl FnMut(&mut Ui) -> R) -> R {
     let theme = theme::current(ui.ctx());
     let width = ui.max_rect().width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, DIALOG_FOOTER_HEIGHT), Sense::hover());
     ui.painter().hline(
         rect.x_range(),
         rect.top() + 0.5,

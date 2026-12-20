@@ -51,7 +51,7 @@ Quem administra máquinas remotas costuma abrir três programas para o mesmo hos
   <tr>
     <td width="50%" valign="top">
       <img src="docs/media/mural.png" alt="Mural com seis telas VNC ao vivo">
-      <p><b>Mural.</b> Até 9 telas VNC ao vivo, só para olhar, de 0,5 a 5 quadros/s. Fechar o mural desconecta todas.</p>
+      <p><b>Mural.</b> Até 12 telas VNC ao vivo por mural, só para olhar, de 0,5 a 5 quadros/s. Vários murais abertos, cada um na sua aba; fechar um desconecta só as telas dele.</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/media/executar-em-varias.png" alt="Resultado de um comando executado em seis máquinas">
@@ -73,7 +73,7 @@ Também:
 ## Segurança
 
 - Senhas ficam no cofre do sistema (Secret Service no Linux, Credential Manager no Windows), nunca no `catalog.toml` nem na linha de comando.
-- Chaves de host são aceitas no primeiro uso e conferidas nas conexões seguintes, num `known_hosts` próprio. Vale para o SSH e para a chave RSA-AES do servidor VNC; chave desconhecida ou alterada abre um diálogo antes de qualquer senha ser enviada.
+- Chaves de host ficam num `known_hosts` próprio e são conferidas a cada conexão. A chave SSH de um host nunca visto é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; com "Perguntar" (Configurações > Conexão, ou por grupo), abre um diálogo antes. A chave RSA-AES do servidor VNC é sempre perguntada no primeiro uso. Chave alterada abre um diálogo antes de qualquer senha ser enviada.
 - Por padrão o VNC vai pelo túnel SSH. Sem o túnel, o tráfego só é criptografado com VeNCrypt X509 ou RSA-AES, e a barra da sessão indica quando a conexão está criptografada.
 
 Falhas de segurança são relatadas em privado, como descreve o [SECURITY.md](SECURITY.md). Para compilar, testar e propor mudanças, veja o [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -138,6 +138,8 @@ O endereço aceita `host` (display 0, porta 5900), `host:N` (display N, ou porta
 Na tela remota, clique para enviar teclado e mouse; o Ctrl direito libera o teclado (configurável: Ctrl direito, F9 a F12 ou Pause). Quando o servidor informa mais de um monitor, a barra da sessão ganha um seletor de monitor.
 
 Na coluna SFTP, o botão direito num item baixa, renomeia, muda permissões e dono, copia o caminho ou exclui; duplo clique numa pasta a torna raiz, e num arquivo o abre no programa do sistema. Arquivos soltos na coluna vindos do gerenciador de arquivos vão para a pasta selecionada; um item arrastado da árvore para o terminal cola o caminho completo.
+
+Um cliente de IA com MCP, como o Claude Code ou o Claude Desktop, abre e opera as máquinas pelo Trinect com `trinect mcp`, sem receber senhas nem chaves. Liga em Configurações > MCP; a configuração do cliente está no [guia](docs/como-usar.md#9-ia-pelo-mcp).
 
 ### Onde ficam os dados
 

@@ -46,7 +46,7 @@ The interface is in Brazilian Portuguese and English (Settings > Appearance > La
 ## Security
 
 - Passwords stay in the system vault (Secret Service on Linux, Credential Manager on Windows), never in `catalog.toml` or on the command line.
-- Host keys are accepted on first use and checked on the next connections, in a `known_hosts` of its own. That covers SSH and the RSA-AES key of a VNC server; an unknown or changed key opens a dialog before any password is sent.
+- Host keys are kept in a `known_hosts` of its own and checked on every connection. The SSH key of a host never seen is saved without asking, like OpenSSH's `StrictHostKeyChecking=accept-new`; with "Ask" (Settings > Connection, or per group) a dialog opens first. The RSA-AES key of a VNC server is always asked about on first use. A changed key opens a dialog before any password is sent.
 - By default VNC goes through the SSH tunnel. Without the tunnel, the traffic is encrypted only with VeNCrypt X509 or RSA-AES, and the session bar tells when the connection is encrypted.
 
 Security flaws are reported privately, as [SECURITY.md](SECURITY.md) describes. To build, test and propose changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -107,6 +107,8 @@ The address takes `host` (display 0, port 5900), `host:N` (display N, or port N 
 On the remote screen, click to send keyboard and mouse; right Ctrl gives the keyboard back (configurable: right Ctrl, F9 to F12 or Pause). When the server reports more than one monitor, the session bar gets a monitor picker.
 
 In the SFTP column, right click on an item downloads, renames, changes permissions and owner, copies the path or deletes; a double click on a folder makes it the root, and on a file opens it in the system's program. Files dropped on the column from the file manager go to the selected folder; an item dragged from the tree to the terminal pastes its full path.
+
+An AI client with MCP, such as Claude Code or Claude Desktop, opens and works the machines through Trinect with `trinect mcp`, without getting passwords or keys. It is turned on in Settings > MCP; the client setup is in the [guide](docs/how-to-use.md#9-ai-over-mcp).
 
 ### Where the data is
 

@@ -37,6 +37,7 @@ use crate::i18n::t;
 use crate::icons::Icon;
 use crate::menu;
 use crate::sftp::{RemotePath, shell_quote};
+use crate::shown::Shown;
 use crate::style;
 
 /// What the emulator understands; servers without its terminfo entry fall
@@ -137,6 +138,9 @@ struct Shared {
     /// The log that stopped on an error and why, until the column tells the
     /// app and turns the tab's log off.
     log_failed: Mutex<Option<(PathBuf, String)>>,
+    /// Output repaints only a tab in sight; the grid keeps what arrives
+    /// meanwhile.
+    shown: Shown,
 }
 
 /// Under `LC_`, which OpenSSH servers accept from the client by default.
@@ -178,6 +182,7 @@ impl Tab {
             cwd: Mutex::new(None),
             tag: format!("{:016x}", RandomState::new().build_hasher().finish()),
             log_failed: Mutex::new(None),
+            shown: Shown::default(),
         });
         let pty = pty_size(size, pixels);
         runtime.spawn(run(link, Arc::clone(&shared), receiver, pty, ctx.clone()));
@@ -306,7 +311,9 @@ async fn run(
                     log_failed(&shared, file.path(), &error);
                     log = None;
                 }
-                ctx.request_repaint();
+                if let Some(viewport) = shared.shown.viewport(&ctx) {
+                    ctx.request_repaint_of(viewport);
+                }
             }
             command = commands.recv() => match command {
                 Some(Command::Write(bytes)) => {
@@ -713,6 +720,22 @@ impl TerminalColumn {
         self.new_tab_command = Some(command);
     }
 
+    /// The text of the active tab: the screen and up to `lines` lines in
+    /// all, history included, without the blank lines at the end; `None`
+    /// before a tab opens.
+    pub fn text(&self, lines: usize) -> Option<String> {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line, Point};
+        let tab = self.tabs.get(self.active)?;
+        let term = lock(&tab.shared.term);
+        let rows = term.screen_lines() as i32;
+        let history = term.grid().history_size() as i32;
+        let top = (rows - lines.max(1) as i32).max(-history);
+        let start = Point::new(Line(top), Column(0));
+        let end = Point::new(Line(rows - 1), Column(term.columns().saturating_sub(1)));
+        Some(term.bounds_to_string(start, end).trim_end().to_owned())
+    }
+
     /// Writes `command` at the prompt of the active tab; `run` adds Enter.
     pub fn type_command(&mut self, command: &str, run: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -799,6 +822,7 @@ impl TerminalColumn {
         tab.resize(size, pixels);
         let status = tab.status();
         let (shared, commands) = (Arc::clone(&tab.shared), tab.commands.clone());
+        shared.shown.mark(ui.ctx());
         let action = tab.view.show(ui, &shared, &font, release_key, &|bytes| {
             let _ = commands.send(Command::Write(bytes));
         });
@@ -971,6 +995,7 @@ mod tests {
             cwd: Mutex::new(None),
             tag: String::new(),
             log_failed: Mutex::new(None),
+            shown: Shown::default(),
         });
         let log_path = Some(PathBuf::from(path));
         Tab { number: 1, shared, commands, size, log_path, view: TabView::default() }

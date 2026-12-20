@@ -73,11 +73,15 @@ wall-ask-add = Adicionar { $count ->
 wall-half = 0,5
 wall-rate = { $rate } quadro/s
 wall-rate-label = Taxa
-wall-title = Mural
 wall-head-summary = { $summary } · limite { $max }
 wall-head-hint = Cada tela é uma conexão VNC aberta só para olhar
 wall-cost-short = cerca de { $kb } KB/s
 wall-cost-hint = Estimativa com JPEG médio de { $kb } KB por quadro
+wall-cost-total = cerca de { $kb } KB/s, { $total } KB/s somando todos os murais
+wall-name = Mural { $number }
+wall-ask-target = Destino
+wall-ask-target-new = Mural novo
+wall-ask-target-open = { $name }, cabem mais { $room }
 wall-add-screen = Tela
 wall-add-title = Adicionar ao mural
 wall-all-in = Todas as telas já estão no mural.
@@ -98,13 +102,13 @@ wall-screens = { $count ->
 wall-live-count = { $count } ao vivo
 wall-connecting-count = { $count } conectando
 wall-failed-count = { $count } com falha
-wall-tab = Mural · { $count }
-wall-tab-hint = Mural: { $summary }
+wall-tab = { $name } · { $count }
+wall-tab-hint = { $name }: { $summary }
 wall-tab-close = { $count ->
     [one] Fechar o mural e desconectar a tela
    *[other] Fechar o mural e desconectar as { $count } telas
 }
-wall-status = Mural: { $summary }
+wall-status = { $name }: { $summary }
 wall-state-connecting = Conectando
 wall-state-live = Ao vivo · { $rate } q/s
 wall-state-failed = Falhou
@@ -141,6 +145,8 @@ vnc-files-no-folders = { $count ->
    *[other] { $count } pastas não foram enviadas: o VNC envia arquivos, não pastas. Use o SFTP para pastas.
 }
 vnc-files-drop = Solte para enviar para { $folder }
+vnc-files-drop-sftp = Solte para enviar pelo SFTP para { $folder }
+vnc-files-via-sftp = Este servidor VNC não recebe arquivos. O que for solto ou colado na tela vai pelo SFTP desta conexão para { $folder }.
 vnc-files-send = Enviar arquivos…
 vnc-files-send-hint = Também dá para arrastar arquivos para a tela ou colar com Ctrl+V
 vnc-files-send-title = Enviar para { $folder }

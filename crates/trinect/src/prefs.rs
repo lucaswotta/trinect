@@ -41,6 +41,11 @@ pub struct Preferences {
     /// What an SSH host key never seen does; a group of the catalog may
     /// say otherwise (`GroupCredential::host_keys`).
     pub host_keys: HostKeys,
+    /// The one switch of `host_keys` to "accept-new", at the first start of
+    /// 1.2.0, ran. Files of earlier versions lack it and wrote "ask" whether
+    /// or not anyone chose it; "ask" chosen after the switch stays.
+    #[serde(default)]
+    pub host_keys_switched: bool,
     /// Where relative key files of the connections are taken from; `None`
     /// is `~/.ssh`.
     pub ssh_keys_dir: Option<PathBuf>,
@@ -80,6 +85,50 @@ pub struct Preferences {
     /// Unix seconds of the last check at opening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_checked: Option<u64>,
+    pub mcp: McpPrefs,
+}
+
+/// "MCP": what an AI client may do through `trinect mcp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpPrefs {
+    /// Off, the window opens no channel and `trinect mcp` exits.
+    pub enabled: bool,
+    /// Commands `executar_comando` runs without asking: the first words of
+    /// a command that reads only. Set in `preferences.toml`, not in the
+    /// settings window.
+    pub read_commands: Vec<String>,
+    /// The AI may ask to see and control screens (VNC). Apart from the
+    /// rest: a screen can show customers' personal data, and the image
+    /// goes to the AI's provider.
+    pub screen: bool,
+    /// How long a task the user let in lasts, in minutes. Set in
+    /// `preferences.toml`.
+    pub task_minutes: u32,
+}
+
+impl Default for McpPrefs {
+    fn default() -> Self {
+        let read = [
+            "df",
+            "uptime",
+            "ls",
+            "cat",
+            "head",
+            "tail",
+            "grep",
+            "ps",
+            "free",
+            "journalctl",
+            "systemctl status", // shell
+        ];
+        Self {
+            enabled: false,
+            read_commands: read.map(str::to_owned).to_vec(),
+            screen: false,
+            task_minutes: 15,
+        }
+    }
 }
 
 /// A session window in interface points: its size, and its place on the
@@ -167,7 +216,8 @@ impl Default for Preferences {
             verbose_log: false,
             thumbnail_quality: ThumbnailQuality::Low,
             known_hosts: None,
-            host_keys: HostKeys::Ask,
+            host_keys: HostKeys::AcceptNew,
+            host_keys_switched: true,
             ssh_keys_dir: None,
             terminal_font: None,
             terminal_font_size: 14.0,
@@ -184,6 +234,7 @@ impl Default for Preferences {
             update_check: true,
             update_channel: crate::update::Channel::Stable,
             update_checked: None,
+            mcp: McpPrefs::default(),
         }
     }
 }
@@ -363,7 +414,8 @@ impl Preferences {
     /// "Personalizado". Saved themes not in use are dropped, unless
     /// "Personalizado" would otherwise keep its default colors: then the
     /// first one takes its place. Built-in terminal themes saved by the
-    /// former name of the app take the new one.
+    /// former name of the app take the new one. "Chave de host nova" turns
+    /// to "Aceitar e gravar" once, in a file from before 1.2.0.
     pub fn migrated(mut self) -> Self {
         let legacy = std::mem::take(&mut self.legacy_app_themes);
         if let Some(saved) = legacy.iter().find(|saved| saved.name == self.theme) {
@@ -381,6 +433,10 @@ impl Preferences {
         }
         if let Some(renamed) = crate::migrate::terminal_theme(&self.terminal_theme) {
             self.terminal_theme = renamed.into();
+        }
+        if !self.host_keys_switched {
+            self.host_keys = HostKeys::AcceptNew;
+            self.host_keys_switched = true;
         }
         self
     }
@@ -530,6 +586,7 @@ mod tests {
             thumbnail_quality: ThumbnailQuality::High,
             known_hosts: Some("/tmp/kh".into()),
             host_keys: HostKeys::AcceptNew,
+            host_keys_switched: true,
             ssh_keys_dir: None,
             terminal_font: Some("DejaVu Sans Mono".into()),
             terminal_font_size: 12.5,
@@ -558,6 +615,7 @@ mod tests {
             update_check: false,
             update_channel: crate::update::Channel::Pre,
             update_checked: Some(1_765_000_000),
+            mcp: McpPrefs { enabled: true, screen: true, task_minutes: 30, ..McpPrefs::default() },
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
         assert!(text.contains("host_keys = \"accept-new\""), "{text}");
@@ -568,9 +626,9 @@ mod tests {
         assert_eq!(prefs.app_theme().name, theme::DARK);
         assert_eq!(prefs.terminal_theme(), prefs.terminal_themes[0]);
 
-        let defaults: Preferences = toml::from_str("theme = \"light\"").unwrap();
+        let defaults: Preferences = toml::from_str::<Preferences>("theme = \"light\"").unwrap().migrated();
         assert_eq!(defaults, Preferences { theme: theme::LIGHT.into(), ..Preferences::default() });
-        assert_eq!(defaults.host_keys, HostKeys::Ask, "asks unless told otherwise");
+        assert_eq!(defaults.host_keys, HostKeys::AcceptNew, "records a new key unless told otherwise");
         assert_eq!(Preferences::default().app_theme().name, theme::DARK);
         let unknown =
             Preferences { theme: "apagado".into(), terminal_theme: "apagado".into(), ..defaults.clone() };
@@ -713,5 +771,20 @@ mod tests {
         let rewritten = toml::to_string_pretty(&in_use).unwrap();
         assert!(!rewritten.contains("app_themes"), "{rewritten}");
         assert_eq!(load(&rewritten), in_use);
+    }
+
+    #[test]
+    fn ask_from_before_1_2_0_turns_to_accept_new_once() {
+        let load = |text: &str| toml::from_str::<Preferences>(text).unwrap().migrated();
+        let earlier = load("host_keys = \"ask\"\n");
+        assert_eq!(earlier.host_keys, HostKeys::AcceptNew);
+        assert!(earlier.host_keys_switched);
+
+        let chosen = Preferences { host_keys: HostKeys::Ask, ..earlier };
+        let saved = toml::to_string_pretty(&chosen).unwrap();
+        assert!(saved.contains("host_keys_switched = true"), "{saved}");
+        assert_eq!(load(&saved).host_keys, HostKeys::Ask, "chosen after the switch, kept");
+
+        assert_eq!(Preferences::default().host_keys, HostKeys::AcceptNew);
     }
 }

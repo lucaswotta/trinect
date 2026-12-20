@@ -1153,9 +1153,17 @@ impl SftpColumn {
         self.error = (!failures.is_empty()).then(|| failures.join("; "));
     }
 
+    /// Sends `paths` to the folder new files go to, as a drop on the column
+    /// does.
+    pub fn upload_here(&mut self, paths: &[PathBuf]) {
+        if let Some(dir) = self.target_dir() {
+            self.upload(&dir, paths);
+        }
+    }
+
     /// The folder new files go to: the selected one, or the selected file's
-    /// folder, or the root.
-    fn target_dir(&self) -> Option<String> {
+    /// folder, or the root; `None` until the column has listed a folder.
+    pub fn target_dir(&self) -> Option<String> {
         match self.selection.cursor().and_then(|path| self.find(path)) {
             Some(entry) if entry.kind == EntryKind::Dir => Some(entry.path.clone()),
             Some(entry) => Some(sftp::parent(&entry.path)),

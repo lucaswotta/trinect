@@ -24,9 +24,11 @@ mod icons;
 mod import;
 mod import_view;
 mod keyboard;
+mod link;
 mod local_vault;
 mod logging;
 mod machine_summary;
+mod mcp;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -46,6 +48,8 @@ mod settings_view;
 mod sftp;
 mod shortcuts;
 mod shortcuts_view;
+mod shown;
+mod single_instance;
 mod snapshot;
 mod ssh_import_view;
 mod style;
@@ -112,10 +116,17 @@ const EXPORT_FILE: &str = "trinect-catalogo.toml";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before the console is attached: the AI client gives its own pipes
+    // as standard input and output.
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return mcp::server::run();
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     if !args.is_empty() {
         // Without a console of its own the app writes the version and the
         // argument errors to the console it was started from.
+        // SAFETY: AttachConsole takes a process id and fails harmlessly
+        // when the parent has no console.
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(
                 windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
@@ -133,10 +144,6 @@ fn main() -> ExitCode {
     // read here once more; a file that cannot be read keeps the default.
     let verbose_log =
         config_dir().is_some_and(|dir| Preferences::load(&dir.join(PREFERENCES_FILE)).0.verbose_log);
-    logging::init(verbose_log);
-    for failed in &migration.failed {
-        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
-    }
     // Without the copy the new folder would start empty and the next start
     // would no longer copy the old one, so nothing is saved this time.
     let config_dir = config_dir().filter(|dir| !migration.failed_into(dir));
@@ -144,12 +151,16 @@ fn main() -> ExitCode {
     // language of the preferences.
     if let Some(dir) = &config_dir {
         i18n::set_locale(i18n::Locale::of(Preferences::load(&dir.join(PREFERENCES_FILE)).0.language));
-        local_vault::init(dir);
     }
-    let quick = if args.is_empty() {
+    // The desktop entry's `%u` is empty when the app opens without a link.
+    let args = if args == [link::FLAG] { Vec::new() } else { args };
+    // A link comes from a click, with no console to read an error in: the
+    // window shows what is wrong with it.
+    let opening_link = link::in_args(&args).map(str::to_owned);
+    let quick = if args.is_empty() || opening_link.is_some() {
         None
     } else {
-        match ConnectForm::from_args(args) {
+        match ConnectForm::from_args(args.clone()) {
             Ok(parsed) => Some(parsed),
             Err(message) => {
                 eprintln!("{message}\n{}", form::usage());
@@ -157,9 +168,28 @@ fn main() -> ExitCode {
             }
         }
     };
+    // After the arguments are checked, so a mistyped command line gets its
+    // error here instead of reaching the window already open.
+    let incoming = match single_instance::claim(&args, runtime.handle()) {
+        single_instance::Start::Handed => return ExitCode::SUCCESS,
+        single_instance::Start::First(incoming) => Some(incoming),
+        single_instance::Start::Alone => None,
+    };
+    // Only now: opening the log turns the earlier files over, which a start
+    // that hands its command line on would do to the running instance.
+    logging::init(verbose_log);
+    if incoming.is_none() {
+        log::warn!("instance.alone");
+    }
+    for failed in &migration.failed {
+        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
+    }
+    if let Some(dir) = &config_dir {
+        local_vault::init(dir);
+    }
     // Taken by the first renderer that gets as far as creating the app; a
     // renderer that fails before that leaves it for the next one.
-    let startup = Cell::new(Some((runtime, config_dir, quick)));
+    let startup = Cell::new(Some((runtime, config_dir, quick, opening_link, incoming)));
     let mut last_error = String::new();
     for &attempt in renderer::ORDER {
         let mut options = native_options();
@@ -169,9 +199,14 @@ fn main() -> ExitCode {
                 "Trinect",
                 options,
                 Box::new(|cc| {
-                    let (runtime, config_dir, quick) = startup.take().expect("the app is created once");
+                    let (runtime, config_dir, quick, opening_link, incoming) =
+                        startup.take().expect("the app is created once");
                     log::info!("renderer: {}", renderer::describe(cc));
                     let mut app = Trinect::new(runtime, config_dir);
+                    if let Some(incoming) = &incoming {
+                        incoming.attach(cc);
+                    }
+                    app.incoming = incoming;
                     app.report_migration(&migration);
                     style::apply(&cc.egui_ctx);
                     app.sync_theme(&cc.egui_ctx);
@@ -179,6 +214,9 @@ fn main() -> ExitCode {
                     // chosen font replaces it once the installed fonts are read.
                     let _ = fonts::install(&cc.egui_ctx, None);
                     app.read_fonts(&cc.egui_ctx);
+                    if let Some(url) = opening_link {
+                        app.open_link(&cc.egui_ctx, &url);
+                    }
                     if let Some((form, connect_now)) = quick {
                         app.quick = Some(form);
                         if connect_now {
@@ -216,7 +254,9 @@ fn native_options() -> eframe::NativeOptions {
             // The app id names the .desktop file, so the dock shows its icon.
             .with_app_id("io.github.lucaswotta.Trinect")
             .with_icon(app_icon())
+            // Opens maximized; the size is what restoring it gives.
             .with_inner_size([1280.0, 860.0])
+            .with_maximized(true)
             .with_min_inner_size([style::WINDOW_MIN_WIDTH, 480.0])
             .with_decorations(false),
         ..Default::default()
@@ -362,6 +402,21 @@ fn drop_abandoned(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool
     questions.retain(|(_, reply)| !reply.is_closed());
 }
 
+/// Trusts every host key question waiting, each fingerprint to the log as
+/// "Aceitar e gravar" writes it.
+fn trust_waiting(questions: &mut VecDeque<(UnknownHostKey, oneshot::Sender<bool>)>) {
+    for (question, reply) in questions.drain(..) {
+        log::info!(
+            "host_key.trusted {}:{} {} {}",
+            question.host,
+            question.port,
+            question.algorithm,
+            question.fingerprint
+        );
+        let _ = reply.send(true);
+    }
+}
+
 /// The stored size of each position, or its default where none is stored.
 fn stored_or(stored: [f32; 3], defaults: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|position| if stored[position] > 0.0 { stored[position] } else { defaults[position] })
@@ -452,8 +507,9 @@ enum FailureClick {
 /// What a click on the tab bar asks for.
 enum TabClick {
     Catalog,
-    Wall,
-    CloseWall,
+    /// The wall of this number.
+    Wall(usize),
+    CloseWall(usize),
     Activate(TabId),
     Close(TabId),
     /// Show or hide the groups sidebar: beside the session, or as the
@@ -476,9 +532,9 @@ enum TabClick {
     /// bring them back to the main window.
     CloseWindow(u64),
     AttachWindow(u64),
-    /// The wall into a window of its own, or back to its tab.
-    DetachWall(Option<egui::Pos2>),
-    AttachWall,
+    /// A wall into a window of its own, or back to its tab.
+    DetachWall(usize, Option<egui::Pos2>),
+    AttachWall(usize),
 }
 
 /// The action of a notice of the status bar.
@@ -549,8 +605,8 @@ impl SessionWindow {
     }
 }
 
-fn wall_viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("wall-window")
+fn wall_viewport(number: usize) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("wall-window", number))
 }
 
 /// The size of a session window the first time, in interface points.
@@ -610,8 +666,6 @@ struct Trinect {
     next_window: u64,
     /// The release the status bar already told about.
     update_told: Option<String>,
-    /// Where the wall's window opened, while the wall is in one.
-    wall_window: Option<prefs::WindowPlace>,
     /// Closing the main window with session windows open asks first.
     quit_asking: bool,
     quit_confirmed: bool,
@@ -649,6 +703,26 @@ struct Trinect {
     /// connecting, or the failed one it opens again. The dialog stays open
     /// until the tab connects, or fails for another cause than the login.
     quick_tab: Option<TabId>,
+    /// The command lines of later starts of the app, handed to this one.
+    incoming: Option<single_instance::Incoming>,
+    /// The channel of `trinect mcp`, open while MCP is on.
+    mcp: Option<mcp::channel::Listener>,
+    /// The channel did not open; tried again when MCP is turned on again.
+    mcp_failed: bool,
+    /// The AI clients connected, by the name each gave.
+    mcp_clients: BTreeMap<mcp::channel::ClientId, String>,
+    /// The tabs `abrir_conexao` waits on.
+    mcp_waits: Vec<mcp::OpenWait>,
+    /// `aguardar` calls looking at a terminal.
+    mcp_text_waits: Vec<mcp::TextWait>,
+    /// Commands and typing waiting for Permitir, one question at a time.
+    mcp_asks: VecDeque<mcp::Ask>,
+    /// Tabs where the user allowed the AI's commands for the session.
+    mcp_session_allowed: std::collections::HashSet<TabId>,
+    /// The tabs whose screen the user let the AI see.
+    mcp_screens: HashMap<TabId, mcp::ScreenGrant>,
+    /// The task the user let in on each tab.
+    mcp_tasks: HashMap<TabId, mcp::Task>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -698,10 +772,10 @@ struct Trinect {
     /// The groups sidebar beside the sessions, off until Ctrl+B or the
     /// button before the tabs.
     session_side: bool,
-    /// Live screens, only while the user keeps the wall open.
-    wall: Option<wall::WallView>,
-    /// The wall tab is shown in place of the Catalog.
-    wall_shown: bool,
+    /// Live screens, only while the user keeps each wall open.
+    walls: Vec<OpenWall>,
+    /// The number of the wall whose tab is shown in place of the Catalog.
+    wall_shown: Option<usize>,
     wall_ask: Option<wall::WallAsk>,
     multi: Option<multi_view::MultiWizard>,
     /// A saved command waiting for "Confirmar o comando".
@@ -787,7 +861,6 @@ impl Trinect {
             sessions: Tabs::default(),
             windows: Vec::new(),
             next_window: 0,
-            wall_window: None,
             update_told: None,
             quit_asking: false,
             quit_confirmed: false,
@@ -817,9 +890,19 @@ impl Trinect {
             opener: None,
             service_help: None,
             quick_tab: None,
+            incoming: None,
+            mcp: None,
+            mcp_failed: false,
+            mcp_clients: BTreeMap::new(),
+            mcp_waits: Vec::new(),
+            mcp_text_waits: Vec::new(),
+            mcp_asks: VecDeque::new(),
+            mcp_session_allowed: Default::default(),
+            mcp_screens: HashMap::new(),
+            mcp_tasks: HashMap::new(),
             confirm_delete: None,
-            wall: None,
-            wall_shown: false,
+            walls: Vec::new(),
+            wall_shown: None,
             wall_ask: None,
             multi: None,
             confirm_command: None,
@@ -1077,6 +1160,67 @@ impl Trinect {
         });
     }
 
+    /// Another start of the app brought its command line here: the window
+    /// comes forward, and an address opens as a quick connection.
+    fn open_handed(&mut self, ctx: &egui::Context) {
+        let Some(incoming) = &self.incoming else { return };
+        let handed: Vec<_> = std::iter::from_fn(|| incoming.try_recv()).collect();
+        for args in handed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if !args.is_empty() {
+                self.open_args(ctx, args);
+            }
+        }
+    }
+
+    /// A command line as at start: the quick connection dialog, connecting
+    /// at once when it names an address. A new tab, never the failed one
+    /// the dialog last came back from.
+    fn open_args(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        if let Some(url) = link::in_args(&args) {
+            return self.open_link(ctx, url);
+        }
+        match ConnectForm::from_args(args) {
+            Ok((form, connect_now)) => {
+                self.quick_tab = None;
+                self.quick = Some(form);
+                if connect_now {
+                    self.start_quick_connect(ctx);
+                }
+            }
+            Err(message) => self.notices.error(message, Instant::now()),
+        }
+    }
+
+    /// A `trinect://` link: a catalog connection opens as from the catalog,
+    /// or its tab comes forward when it is open; the link changes nothing
+    /// in it. A host outside the catalog fills the quick connection dialog
+    /// without connecting: Conectar there is the confirmation, and the
+    /// password is typed there.
+    fn open_link(&mut self, ctx: &egui::Context, url: &str) {
+        let now = Instant::now();
+        let link = match link::parse(url) {
+            Ok(link) => link,
+            Err(message) => {
+                log::warn!("link.refused: {message}");
+                return self.notices.error(message, now);
+            }
+        };
+        if let Some(id) = link.find(&self.catalog.connections).map(|connection| connection.id.clone()) {
+            let open = self.sessions.iter().find(|(_, tab)| tab.connection.as_deref() == Some(id.as_str()));
+            match open.map(|(tab, _)| tab) {
+                Some(tab) => self.sessions.activate(tab),
+                None => self.open_connection(ctx, &id),
+            }
+            return;
+        }
+        let Some(host) = &link.host else { return self.notices.error(t!("link-unknown-id"), now) };
+        self.notices.push(NoticeKind::Info, t!("link-review", host = host.as_str()), None, now);
+        self.quick_tab = None;
+        self.quick = Some(ConnectForm::from_link(&link));
+    }
+
     fn start_quick_connect(&mut self, ctx: &egui::Context) {
         let Some(form) = &self.quick else { return };
         let mut target = match form.target() {
@@ -1325,9 +1469,9 @@ impl Trinect {
     }
 
     /// The Open in the wall dialog for the picked connections that have VNC
-    /// and are not on the wall yet.
-    fn ask_wall(&mut self, ids: &[String]) {
-        let wall = self.wall.as_ref();
+    /// and are on no wall yet; `into` is the wall picked first.
+    fn ask_wall(&mut self, ids: &[String], into: Option<usize>) {
+        let walls = &self.walls;
         // In the order the catalog list shows, whatever order the picks came in.
         let candidates: Vec<_> = self
             .catalog_view
@@ -1335,7 +1479,7 @@ impl Trinect {
             .iter()
             .filter_map(|id| self.catalog.get(id))
             .filter(|connection| {
-                connection.services.vnc && !wall.is_some_and(|wall| wall.contains(&connection.id))
+                connection.services.vnc && !walls.iter().any(|wall| wall.view.contains(&connection.id))
             })
             .map(|connection| {
                 let checked = self.checker.results.get(&connection.id);
@@ -1359,13 +1503,23 @@ impl Trinect {
             })
             .collect();
         if candidates.is_empty() {
-            let text = if wall.is_some() { t!("wall-already-in") } else { t!("wall-no-vnc") };
+            let text = if walls.is_empty() { t!("wall-no-vnc") } else { t!("wall-already-in") };
             self.notices.error(text, Instant::now());
             return;
         }
         let skipped = ids.len() - candidates.len();
-        let rate = wall.map_or_else(wall::WallRate::default, wall::WallView::rate);
-        self.wall_ask = Some(wall::WallAsk::new(candidates, skipped, wall.map(wall::WallView::len), rate));
+        let destinations = walls
+            .iter()
+            .filter(|wall| wall.view.len() < wall::WALL_MAX)
+            .map(|wall| wall::Destination {
+                number: wall.number,
+                name: wall.name(),
+                len: wall.view.len(),
+                rate: wall.view.rate(),
+            })
+            .collect();
+        let ask = wall::WallAsk::new(candidates, skipped, None, wall::WallRate::default());
+        self.wall_ask = Some(ask.toward(destinations, into.or(self.wall_shown)));
     }
 
     /// The SSH connections of the open tabs, for "Executar em várias".
@@ -1468,48 +1622,89 @@ impl Trinect {
                 (connection, jump)
             })
             .collect();
-        let prompt = self.host_key_prompt(ctx);
-        let wall = self
-            .wall
-            .get_or_insert_with(|| wall::WallView::new(self.runtime.handle().clone(), prompt, ask.rate));
-        wall.add(ctx, connections, &self.prefs);
+        let number = match ask.target.filter(|number| self.walls.iter().any(|wall| wall.number == *number)) {
+            Some(number) => number,
+            None => {
+                let used: Vec<usize> = self.walls.iter().map(|wall| wall.number).collect();
+                let number = free_wall_number(&used);
+                let prompt = self.host_key_prompt(ctx);
+                let view = wall::WallView::new(self.runtime.handle().clone(), prompt, ask.rate);
+                self.walls.push(OpenWall { number, view, window: None });
+                number
+            }
+        };
+        let Some(wall) = self.walls.iter_mut().find(|wall| wall.number == number) else { return };
+        wall.view.add(ctx, connections, &self.prefs);
         self.catalog_view.clear_selection();
-        if self.wall_window.is_some() {
-            ctx.send_viewport_cmd_to(wall_viewport(), egui::ViewportCommand::Focus);
+        if wall.window.is_some() {
+            ctx.send_viewport_cmd_to(wall_viewport(number), egui::ViewportCommand::Focus);
             return;
         }
         self.sessions.show_catalog();
-        self.wall_shown = true;
+        self.wall_shown = Some(number);
     }
 
-    fn close_wall(&mut self) {
-        let Some(wall) = self.wall.take() else { return };
-        self.wall_window = None;
-        let count = wall.len();
-        self.keep_wall_pictures(wall.close());
-        self.wall_shown = false;
+    /// Disconnects the screens of the wall `number`, and only them.
+    fn close_wall(&mut self, number: usize) {
+        let Some(index) = self.walls.iter().position(|wall| wall.number == number) else { return };
+        let wall = self.walls.remove(index);
+        let count = wall.view.len();
+        self.keep_wall_pictures(wall.view.close());
+        if self.wall_shown == Some(number) {
+            self.wall_shown = None;
+        }
         if count > 0 {
             self.notices.push(NoticeKind::Info, t!("wall-closed", count = count), None, Instant::now());
         }
     }
 
-    fn wall_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool) {
-        let away = self.away();
-        let view = BarView::main(&self.sessions, &away, self.wall_tab(), numbers, None);
-        tab_bar_panel(ui, &self.sessions, &view, click);
-        self.wall_body(ui);
+    /// A screen no window drew in the last pass asks for no frames until it
+    /// is drawn again: a tab in the background, a minimized column.
+    fn pause_hidden_screens(&self, ctx: &egui::Context) {
+        for (_, tab) in self.sessions.iter() {
+            if let TabState::Open(session) = &tab.state
+                && let Some((vnc, view)) = &session.vnc
+            {
+                vnc.set_paused(view.shown.viewport(ctx).is_none());
+            }
+        }
     }
 
-    /// The wall in a window of its own, with a way back to its tab.
+    /// The wall shown in place of the Catalog, if it is not in a window.
+    fn shown_wall(&self) -> Option<&OpenWall> {
+        self.walls.iter().find(|wall| Some(wall.number) == self.wall_shown && wall.window.is_none())
+    }
+
+    fn wall_ui(&mut self, ui: &mut egui::Ui, click: &mut Option<TabClick>, numbers: bool, number: usize) {
+        let away = self.away();
+        let view = BarView::main(&self.sessions, &away, self.wall_tabs(), numbers, None);
+        tab_bar_panel(ui, &self.sessions, &view, click);
+        self.wall_body(ui, number);
+    }
+
+    /// Each wall in a window of its own, with a way back to its tab.
     /// Closing the window brings it back too: the wall goes on.
-    fn wall_window_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
-        if self.wall.is_none() {
-            self.wall_window = None;
+    fn wall_windows_ui(&mut self, ctx: &egui::Context, click: &mut Option<TabClick>) {
+        let windows: Vec<_> = self
+            .walls
+            .iter()
+            .filter_map(|wall| wall.window.map(|place| (wall.number, place, wall.title())))
+            .collect();
+        for (number, place, title) in windows {
+            self.wall_window_ui(ctx, click, number, place, &title);
         }
-        let Some(place) = self.wall_window else { return };
-        let title = self.wall.as_ref().map(|wall| t!("wall-tab", count = wall.len())).unwrap_or_default();
+    }
+
+    fn wall_window_ui(
+        &mut self,
+        ctx: &egui::Context,
+        click: &mut Option<TabClick>,
+        number: usize,
+        place: prefs::WindowPlace,
+        title: &str,
+    ) {
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(t!("session-window-title", name = title.as_str()))
+            .with_title(t!("session-window-title", name = title))
             .with_app_id("io.github.lucaswotta.Trinect")
             .with_icon(app_icon())
             .with_inner_size([place.width, place.height])
@@ -1518,11 +1713,11 @@ impl Trinect {
         if let (Some(x), Some(y)) = (place.x, place.y) {
             builder = builder.with_position([x, y]);
         }
-        ctx.show_viewport_immediate(wall_viewport(), builder, |ui, _| {
+        ctx.show_viewport_immediate(wall_viewport(number), builder, |ui, _| {
             if ui.input(|input| input.viewport().close_requested()) {
-                *click = Some(TabClick::AttachWall);
+                *click = Some(TabClick::AttachWall(number));
             }
-            egui::Panel::top(egui::Id::unique("wall-window-bar"))
+            egui::Panel::top(egui::Id::unique(("wall-window-bar", number)))
                 .exact_size(style::TAB_BAR_HEIGHT)
                 .resizable(false)
                 .frame(egui::Frame::NONE.fill(theme::current(ui.ctx()).panel.color32()))
@@ -1531,17 +1726,17 @@ impl Trinect {
                         ui.horizontal_centered(|ui| {
                             ui.add_space(style::SPACE_3);
                             if ui.add(components::button(t!("tab-menu-back")).icon(Icon::Home)).clicked() {
-                                *click = Some(TabClick::AttachWall);
+                                *click = Some(TabClick::AttachWall(number));
                             }
                         });
                     });
                 });
-            self.wall_body(ui);
+            self.wall_body(ui, number);
             window_chrome::resize_edges(ui.ctx());
         });
     }
 
-    fn wall_body(&mut self, ui: &mut egui::Ui) {
+    fn wall_body(&mut self, ui: &mut egui::Ui, number: usize) {
         let ctx = ui.ctx().clone();
         let others: Vec<_> = self
             .catalog
@@ -1550,30 +1745,34 @@ impl Trinect {
             .filter(|connection| connection.services.vnc)
             .map(|connection| (connection.id.clone(), connection.name.clone(), connection.host.clone()))
             .collect();
-        let Some(wall) = &mut self.wall else { return };
-        let action = wall.show(ui, &self.prefs, &others);
-        let pictures = wall.take_pictures();
+        let total_kb = (self.walls.len() > 1).then(|| self.walls.iter().map(|wall| wall.view.cost()).sum());
+        let Some(wall) = self.walls.iter_mut().find(|wall| wall.number == number) else { return };
+        let name = wall.name();
+        let action = wall.view.show(ui, &self.prefs, &others, &name, total_kb);
+        let pictures = wall.view.take_pictures();
         self.keep_wall_pictures(pictures);
         match action {
-            Some(wall::WallAction::Close) => self.close_wall(),
+            Some(wall::WallAction::Close) => self.close_wall(number),
             Some(wall::WallAction::Open(id)) => self.open_connection(&ctx, &id),
-            Some(wall::WallAction::Add(ids)) => self.ask_wall(&ids),
+            Some(wall::WallAction::Add(ids)) => self.ask_wall(&ids, Some(number)),
             None => {}
         }
     }
 
-    /// The wall's tab after the Catalog: its title, hover text and whether
-    /// it is shown.
-    fn wall_tab(&self) -> Option<WallTab> {
-        if self.wall_window.is_some() {
-            return None;
-        }
-        self.wall.as_ref().map(|wall| WallTab {
-            title: t!("wall-tab", count = wall.len()),
-            hint: t!("wall-tab-hint", summary = wall.summary()),
-            close: t!("wall-tab-close", count = wall.len()),
-            active: self.wall_shown && self.sessions.active().is_none(),
-        })
+    /// The tabs of the walls not in a window, after the Catalog: title,
+    /// hover text and whether it is shown.
+    fn wall_tabs(&self) -> Vec<WallTab> {
+        self.walls
+            .iter()
+            .filter(|wall| wall.window.is_none())
+            .map(|wall| WallTab {
+                number: wall.number,
+                title: wall.title(),
+                hint: t!("wall-tab-hint", name = wall.name(), summary = wall.view.summary()),
+                close: t!("wall-tab-close", count = wall.view.len()),
+                active: self.wall_shown == Some(wall.number) && self.sessions.active().is_none(),
+            })
+            .collect()
     }
 
     /// Hands the question to the UI thread and waits for the answer; closing
@@ -2107,14 +2306,18 @@ impl Trinect {
                 self.save_catalog();
                 self.notify_undo(t!("catalog-tags-changed", count = ids.len()));
             }
-            CatalogAction::CatalogLocation => {
-                let path = self.config_dir.as_ref().map(|dir| dir.join(CATALOG_FILE).display().to_string());
-                let text = match path {
-                    Some(path) => t!("catalog-where-is", path = path),
-                    None => t!("catalog-where-nowhere"),
-                };
-                self.notices.push(NoticeKind::Info, text, None, Instant::now());
-            }
+            CatalogAction::CatalogLocation => match &self.config_dir {
+                Some(dir) => {
+                    if let Err(error) = settings_view::open_folder(dir) {
+                        let path = dir.join(CATALOG_FILE).display().to_string();
+                        let text = t!("catalog-where-failed", path = path, error = error);
+                        self.notices.push(NoticeKind::Warn, text, None, Instant::now());
+                    }
+                }
+                None => {
+                    self.notices.push(NoticeKind::Info, t!("catalog-where-nowhere"), None, Instant::now())
+                }
+            },
             CatalogAction::Undo => self.undo_catalog(ctx),
             CatalogAction::SyncTeam(id) => self.sync_team(ctx, &id),
             CatalogAction::Denied(_) => {}
@@ -2194,9 +2397,11 @@ impl Trinect {
                 let name = self.catalog.get(&id).map(|c| c.name.clone()).unwrap_or_default();
                 self.check(port_check::Scope::One { id, name }, true)
             }
-            CatalogAction::Wall(ids) => self.ask_wall(&ids),
+            CatalogAction::Wall(ids) => self.ask_wall(&ids, None),
             CatalogAction::Multi(folder) => {
-                let source = multi_view::Source::Group(folder);
+                let groups =
+                    folder.map_or_else(|| multi_view::ssh_groups(&self.catalog), |folder| vec![folder]);
+                let source = multi_view::Source::Groups(groups);
                 let sessions = self.open_sessions();
                 self.multi = Some(multi_view::MultiWizard::new(source, None, &self.catalog, &sessions));
             }
@@ -3033,7 +3238,7 @@ impl Trinect {
                 self.save_catalog();
                 self.catalog_view.imported();
                 self.sessions.show_catalog();
-                self.wall_shown = false;
+                self.wall_shown = None;
                 let label = self.catalog.folder_label(&group);
                 self.catalog_view.filter = if group.is_empty() {
                     catalog_list::Filter::Ungrouped
@@ -3459,6 +3664,8 @@ impl Trinect {
             return;
         };
         let mut trust = None;
+        let mut trust_queue = false;
+        let waiting = self.host_key_questions.len();
         // The catalog connection behind the address, named before it.
         let name = self
             .catalog
@@ -3497,15 +3704,26 @@ impl Trinect {
                     if ui.is_visible() && ui.memory(|memory| memory.focused().is_none()) {
                         cancel.request_focus();
                     }
+                    // Several machines of a group, a wall or a batch ask at
+                    // once: one answer for all the keys never seen waiting.
+                    let all = waiting > 1
+                        && ui
+                            .add(components::button(t!("app-host-key-trust-all", count = waiting)))
+                            .clicked();
                     let trust_button = ui.add(components::button(t!("app-host-key-trust")));
-                    (cancel.clicked(), trust_button.clicked())
+                    (cancel.clicked(), trust_button.clicked(), all)
                 },
             )
         });
         match modal.inner {
-            (true, _) => trust = Some(false),
-            (_, true) => trust = Some(true),
+            (true, _, _) => trust = Some(false),
+            (_, true, _) => trust = Some(true),
+            (_, _, true) => trust_queue = true,
             _ => {}
+        }
+        if trust_queue {
+            trust_waiting(&mut self.host_key_questions);
+            return;
         }
         if modal.should_close() && trust.is_none() {
             trust = Some(false);
@@ -3782,7 +4000,7 @@ impl Trinect {
         let dialog_open = self.dialog_open();
         let away = self.away();
         let sessions = &self.sessions;
-        let bar = BarView::main(sessions, &away, self.wall_tab(), numbers, Some(!self.catalog_view.rail));
+        let bar = BarView::main(sessions, &away, self.wall_tabs(), numbers, Some(!self.catalog_view.rail));
         let tabs =
             |ui: &mut egui::Ui| *click = window_chrome::title_bar(ui, |ui| tab_bar(ui, sessions, &bar));
         let state = |id: &str| {
@@ -3946,7 +4164,7 @@ impl Trinect {
         if !window {
             let away = self.away();
             let view =
-                BarView::main(&self.sessions, &away, self.wall_tab(), numbers, Some(self.session_side));
+                BarView::main(&self.sessions, &away, self.wall_tabs(), numbers, Some(self.session_side));
             tab_bar_panel(ui, &self.sessions, &view, click);
         }
         let meta = self.sessions.get(id).map(|tab| {
@@ -4119,8 +4337,8 @@ impl Trinect {
         }
         match action {
             Some(terminal::Action::QuickConnect(target)) => {
-                if let Err(error) = quick_connect_window(&target) {
-                    self.notices.error(error, Instant::now());
+                if let Some(args) = quick_connect_args(&target) {
+                    self.open_args(&ctx, args);
                 }
             }
             Some(terminal::Action::ConfirmSaved(command)) => {
@@ -4172,14 +4390,12 @@ impl Trinect {
         let now = Instant::now();
         let theme = theme::current(ui.ctx());
         let on_catalog = self.sessions.active_mut().is_none() && true;
+        let wall = self
+            .shown_wall()
+            .map(|wall| t!("wall-status", name = wall.name(), summary = wall.view.summary()));
         let summary = match self.sessions.active_mut() {
             Some((_, tab)) => t!("status-session", name = tab.name.as_str(), state = tab_state(tab)),
-            None if self.wall_shown && self.wall.is_some() => {
-                t!(
-                    "wall-status",
-                    summary = self.wall.as_ref().map(wall::WallView::summary).unwrap_or_default()
-                )
-            }
+            None if let Some(wall) = wall => wall,
             None => {
                 on_catalog.then(|| self.catalog_view.status(&self.catalog)).flatten().unwrap_or_else(|| {
                     t!(
@@ -4266,13 +4482,13 @@ impl Trinect {
         match click {
             TabClick::Catalog => {
                 self.sessions.show_catalog();
-                self.wall_shown = false;
+                self.wall_shown = None;
             }
-            TabClick::Wall => {
+            TabClick::Wall(number) => {
                 self.sessions.show_catalog();
-                self.wall_shown = true;
+                self.wall_shown = Some(number);
             }
-            TabClick::CloseWall => self.close_wall(),
+            TabClick::CloseWall(number) => self.close_wall(number),
             TabClick::Activate(id) => self.activate_tab(ctx, id),
             TabClick::Close(id) => {
                 let busy = match self.sessions.get(id) {
@@ -4317,14 +4533,20 @@ impl Trinect {
             TabClick::Attach(id) => self.attach(ctx, id),
             TabClick::Drop(drag) => self.drop_tab(ctx, drag),
             TabClick::CloseWindow(key) => self.end_window(ctx, key, true),
-            TabClick::DetachWall(at) => {
-                self.wall_window = Some(window_place(None, at, ctx.pixels_per_point(), screens::shows));
-                self.wall_shown = false;
+            TabClick::DetachWall(number, at) => {
+                if let Some(wall) = self.walls.iter_mut().find(|wall| wall.number == number) {
+                    wall.window = Some(window_place(None, at, ctx.pixels_per_point(), screens::shows));
+                }
+                if self.wall_shown == Some(number) {
+                    self.wall_shown = None;
+                }
             }
-            TabClick::AttachWall => {
-                self.wall_window = None;
+            TabClick::AttachWall(number) => {
+                if let Some(wall) = self.walls.iter_mut().find(|wall| wall.number == number) {
+                    wall.window = None;
+                }
                 self.sessions.show_catalog();
-                self.wall_shown = true;
+                self.wall_shown = Some(number);
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
             }
             TabClick::AttachWindow(key) => self.end_window(ctx, key, false),
@@ -4389,7 +4611,7 @@ impl Trinect {
         }
         if self.sessions.get(id).is_some() {
             self.sessions.activate(id);
-            self.wall_shown = false;
+            self.wall_shown = None;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
     }
@@ -4560,7 +4782,7 @@ impl Trinect {
         }
         if search {
             self.sessions.show_catalog();
-            self.wall_shown = false;
+            self.wall_shown = None;
             self.catalog_view.find_next = true;
         }
         if settings {
@@ -4781,6 +5003,8 @@ impl eframe::App for Trinect {
         self.check_tick(&ctx);
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
+        self.open_handed(&ctx);
+        self.mcp_tick(&ctx);
         self.pump_open_queue(&ctx);
         self.poll_ports(&ctx);
         // The catalog and the sidebar beside a session both open groups.
@@ -4805,17 +5029,21 @@ impl eframe::App for Trinect {
         self.update_tick(&ctx);
 
         self.status_bar(ui);
+        self.mcp_banner(ui);
         let mut click = None;
+        let wall = self.shown_wall().map(|wall| wall.number);
         match self.sessions.active() {
-            None if self.wall_shown && self.wall.is_some() => self.wall_ui(ui, &mut click, numbers),
+            None if let Some(number) = wall => self.wall_ui(ui, &mut click, numbers, number),
             None => self.home_ui(ui, &mut click, numbers),
             Some(id) => self.session_tab_ui(ui, id, &mut click, numbers, false),
         }
         self.session_windows_ui(&ctx, &mut click);
-        self.wall_window_ui(&ctx, &mut click);
+        self.pause_hidden_screens(&ctx);
+        self.wall_windows_ui(&ctx, &mut click);
         // After the windows too: a tab moved out keeps its SFTP column.
         self.save_sftp_pin();
         self.dialogs_ui(&ctx);
+        self.mcp_ask_ui(&ctx);
         window_chrome::resize_edges(&ctx);
         if let Some(click) = click {
             self.tab_click(&ctx, click);
@@ -4870,7 +5098,7 @@ struct BarView {
     bar: tab_drag::Bar,
     shown: Vec<TabId>,
     active: Option<TabId>,
-    wall: Option<WallTab>,
+    walls: Vec<WallTab>,
     numbers: bool,
     side: Option<bool>,
     /// The tabs in session windows, listed by the main bar.
@@ -4881,7 +5109,7 @@ impl BarView {
     fn main(
         sessions: &Tabs<Tab>,
         away: &[TabId],
-        wall: Option<WallTab>,
+        walls: Vec<WallTab>,
         numbers: bool,
         side: Option<bool>,
     ) -> Self {
@@ -4889,7 +5117,7 @@ impl BarView {
             bar: tab_drag::Bar::Main,
             shown: sessions.iter().map(|(id, _)| id).filter(|id| !away.contains(id)).collect(),
             active: sessions.active(),
-            wall,
+            walls,
             numbers,
             side,
             away: away.to_vec(),
@@ -4901,7 +5129,7 @@ impl BarView {
             bar: tab_drag::Bar::Window(window.key),
             shown: window.tabs.clone(),
             active: Some(window.active),
-            wall: None,
+            walls: Vec::new(),
             numbers: false,
             side: None,
             away: Vec::new(),
@@ -4929,7 +5157,32 @@ fn tab_bar_panel(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView, click:
         });
 }
 
+/// A wall open in its tab or in a window of its own.
+struct OpenWall {
+    /// Names its tab and its window: the lowest number free when it opened.
+    number: usize,
+    view: wall::WallView,
+    /// Where its window opened, while it is in one.
+    window: Option<prefs::WindowPlace>,
+}
+
+impl OpenWall {
+    fn name(&self) -> String {
+        t!("wall-name", number = self.number)
+    }
+
+    fn title(&self) -> String {
+        t!("wall-tab", name = self.name(), count = self.view.len())
+    }
+}
+
+/// The number of a new wall: the lowest one no open wall has.
+fn free_wall_number(used: &[usize]) -> usize {
+    (1..).find(|number| !used.contains(number)).unwrap_or(1)
+}
+
 struct WallTab {
+    number: usize,
     title: String,
     hint: String,
     close: String,
@@ -4974,7 +5227,7 @@ fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<Ta
                     ui,
                     components::BarTab {
                         title: &catalog,
-                        active: view.active.is_none() && !view.wall.as_ref().is_some_and(|wall| wall.active),
+                        active: view.active.is_none() && !view.walls.iter().any(|wall| wall.active),
                         mark: components::TabMark::Icon(Icon::Catalog),
                         number: None,
                         close: None,
@@ -4985,7 +5238,7 @@ fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<Ta
                     click = Some(TabClick::Catalog);
                 }
             }
-            if let Some(wall) = &view.wall {
+            for wall in &view.walls {
                 let shown = components::bar_tab(
                     ui,
                     components::BarTab {
@@ -5001,13 +5254,13 @@ fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<Ta
                 response.context_menu(|ui| {
                     menu::head(ui, None, &wall.title);
                     if menu::item(ui, &t!("tab-menu-window"), menu::Item::new(Icon::External)).clicked() {
-                        click = Some(TabClick::DetachWall(None));
+                        click = Some(TabClick::DetachWall(wall.number, None));
                     }
                 });
                 // Dragged out of the bar, as a session tab. The pointer is
                 // kept while it moves: past the window's edge egui loses it.
                 let reach = egui::vec2(0.0, tab_drag::REORDER_REACH);
-                let held = egui::Id::unique("wall-drag-pointer");
+                let held = egui::Id::unique(("wall-drag-pointer", wall.number));
                 if response.dragged()
                     && let Some(pointer) = ui.ctx().pointer_latest_pos()
                 {
@@ -5019,7 +5272,7 @@ fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<Ta
                     && out
                     && let Some(pointer) = pointer
                 {
-                    egui::Area::new(egui::Id::unique("wall-drag-preview"))
+                    egui::Area::new(egui::Id::unique(("wall-drag-preview", wall.number)))
                         .order(egui::Order::Tooltip)
                         .interactable(false)
                         .fixed_pos(pointer + egui::vec2(12.0, 12.0))
@@ -5038,13 +5291,13 @@ fn tab_bar(ui: &mut egui::Ui, sessions: &Tabs<Tab>, view: &BarView) -> Option<Ta
                     ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(held));
                 }
                 if shown.close {
-                    click = Some(TabClick::CloseWall);
+                    click = Some(TabClick::CloseWall(wall.number));
                 } else if response.drag_stopped() && out {
                     let origin = ui.ctx().input(|input| input.viewport().inner_rect.map(|rect| rect.min));
                     let at = origin.zip(pointer).map(|(origin, pointer)| origin + pointer.to_vec2());
-                    click = Some(TabClick::DetachWall(at));
+                    click = Some(TabClick::DetachWall(wall.number, at));
                 } else if response.clicked() {
-                    click = Some(TabClick::Wall);
+                    click = Some(TabClick::Wall(wall.number));
                 }
             }
             let close = t!("tabs-close");
@@ -5282,18 +5535,18 @@ fn prefs_pending(prefs: &Preferences, saved: &Preferences, failed: Option<&Prefe
 
 /// Opens a host clicked in the terminal as a quick connection in a new
 /// Trinect window, leaving this session as it is.
-fn quick_connect_window(target: &terminal::links::Target) -> Result<(), String> {
-    let terminal::links::Target::Host { user, host, port } = target else { return Ok(()) };
-    let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+/// The command line that opens a host clicked in the terminal.
+fn quick_connect_args(target: &terminal::links::Target) -> Option<Vec<String>> {
+    let terminal::links::Target::Host { user, host, port } = target else { return None };
+    let mut args = Vec::new();
     if let Some(user) = user {
-        command.args(["--ssh", user]);
+        args.extend(["--ssh".to_owned(), user.clone()]);
     }
-    let address = match port {
+    args.push(match port {
         Some(port) => format!("{host}::{port}"),
         None => host.clone(),
-    };
-    command.arg(address);
-    command.spawn().map(drop).map_err(|error| t!("app-new-window-failed", error = error.to_string()))
+    });
+    Some(args)
 }
 
 /// The VNC route of a catalog connection for the session header: through
@@ -5453,6 +5706,11 @@ fn session_ui(
                 None => sftp.no_terminal(),
             }
         }
+    }
+    // Files the VNC server cannot take go to the SFTP of the session.
+    let sftp_dir = session.sftp.as_ref().and_then(SftpColumn::target_dir);
+    if let Some((_, view)) = &mut session.vnc {
+        view.files.sftp_dir = sftp_dir;
     }
     let services = session.services;
     let columns = &mut session.columns;
@@ -5679,6 +5937,12 @@ fn session_ui(
         }
     });
     settle_maximized(&mut session.columns, before, max_request);
+    if let (Some((_, view)), Some(sftp)) = (&mut session.vnc, &mut session.sftp) {
+        let paths = view.files.take_for_sftp();
+        if !paths.is_empty() {
+            sftp.upload_here(&paths);
+        }
+    }
     SessionClick { head, action, stop, saved }
 }
 
@@ -7145,7 +7409,7 @@ async fn open_session(
     let vnc = if target.services.vnc {
         let events_tx = tx.clone();
         let repaint = ctx.clone();
-        let shown = vnc_view::Shown::default();
+        let shown = shown::Shown::default();
         let view_shown = shown.clone();
         let on_event = move |event| {
             // A new frame changes nothing but the screen, which the view
@@ -7432,6 +7696,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_wall_takes_the_lowest_free_number() {
+        assert_eq!(free_wall_number(&[]), 1);
+        assert_eq!(free_wall_number(&[1, 2]), 3);
+        // Closing Mural 1 frees its number for the next one.
+        assert_eq!(free_wall_number(&[3, 2]), 1);
+    }
+
+    #[test]
     fn a_folder_kept_for_the_group_takes_the_place_of_the_connection_own() {
         let start =
             |dir: &str| catalog::SftpStart { dir: dir.into(), sort: Default::default(), ascending: true };
@@ -7458,6 +7730,29 @@ mod tests {
         changed.terminal_font_size += 1.0;
         assert!(prefs_pending(&changed, &saved, Some(&failed)));
         assert!(!prefs_pending(&saved, &saved, Some(&failed)));
+    }
+
+    #[test]
+    fn every_waiting_host_key_is_trusted_at_once() {
+        let mut questions = VecDeque::new();
+        let mut answers = Vec::new();
+        for host in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+            let (reply, answer) = oneshot::channel();
+            let question = UnknownHostKey {
+                protocol: "SSH",
+                host: host.into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: "SHA256:x".into(),
+            };
+            questions.push_back((question, reply));
+            answers.push(answer);
+        }
+        trust_waiting(&mut questions);
+        assert!(questions.is_empty());
+        for mut answer in answers {
+            assert_eq!(answer.try_recv(), Ok(true));
+        }
     }
 
     #[test]
@@ -7675,7 +7970,7 @@ mod tests {
 
     /// An open session of `127.0.0.1` with the terminal and, when `vnc`,
     /// the screen; nothing is connected.
-    fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
+    pub(crate) fn open_session_tab(app: &mut Trinect, vnc: bool, terminal: bool) -> TabId {
         let session = test_session(app, vnc, terminal);
         app.sessions.open_with(|_| Tab {
             name: "127.0.0.1".into(),
@@ -7686,7 +7981,7 @@ mod tests {
         })
     }
 
-    fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
+    pub(crate) fn test_session(app: &Trinect, vnc: bool, terminal: bool) -> OpenSession {
         let config = trinect_ssh::Config::new("127.0.0.1", "ops").unwrap();
         let link = Arc::new(Link::new(config, Arc::new(|_| Box::pin(async { false }))));
         let terminal = terminal.then(|| {
@@ -7812,6 +8107,11 @@ mod tests {
         assert!(app.windows.is_empty());
         assert_eq!(app.sessions.len(), 2);
         assert!(app.sessions.get(b).is_none());
+    }
+
+    #[test]
+    fn the_main_window_opens_maximized() {
+        assert_eq!(native_options().viewport.maximized, Some(true));
     }
 
     #[test]

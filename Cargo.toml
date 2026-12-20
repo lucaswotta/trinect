@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/lucaswotta/trinect"
@@ -14,6 +14,15 @@ trinect-rfb = { path = "crates/trinect-rfb" }
 trinect-ssh = { path = "crates/trinect-ssh" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"] }
 thiserror = "2.0"
+
+# An unsafe block without a `// SAFETY:` comment fails clippy, and so CI.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+# Debug info only for the workspace crates: the dependencies are most of
+# target/debug and are almost never debugged into.
+[profile.dev.package."*"]
+debug = false
 
 # The tarball and the AppImage ship the binary without symbols, as
 # cargo-deb does for the .deb.

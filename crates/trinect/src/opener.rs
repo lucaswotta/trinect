@@ -47,8 +47,9 @@ impl Default for Opener {
     }
 }
 
-/// The rows for `query`: the connections it finds, the most recently used
-/// first, then the editor of a new one. A text that reads as an address
+/// The rows for `query` that scroll: the connections it finds, the most
+/// recently used first. "Nova conexão…" stays below them, out of the
+/// scrolling list, at the index after the last row. A text that reads as an address
 /// offers the quick connection, first when it looks like one (`@`, `:` or
 /// `.`) or finds nothing.
 fn rows<'a>(catalog: &'a Catalog, query: &str) -> Vec<Row<'a>> {
@@ -67,7 +68,6 @@ fn rows<'a>(catalog: &'a Catalog, query: &str) -> Vec<Row<'a>> {
     if let Some(quick) = quick {
         rows.insert(if quick_first { 0 } else { rows.len() }, Row::Quick(quick));
     }
-    rows.push(Row::New);
     rows
 }
 
@@ -75,22 +75,29 @@ impl Opener {
     /// `open` holds the ids of the connections with a session open, whose
     /// row goes to their tab.
     pub fn show(&mut self, ctx: &egui::Context, catalog: &Catalog, open: &[&str]) -> Option<Picked> {
-        let rows = rows(catalog, &self.query);
-        self.selected = self.selected.min(rows.len() - 1);
-        let (up, down, enter) = ctx.input_mut(|input| {
+        let mut rows = rows(catalog, &self.query);
+        // The last place is "Nova conexão…", under the list.
+        let places = rows.len() + 1;
+        self.selected = self.selected.min(places - 1);
+        let keys = crate::shortcuts::current(ctx);
+        let (up, down, enter, new) = ctx.input_mut(|input| {
             (
                 input.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
                 input.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
                 input.consume_key(egui::Modifiers::NONE, Key::Enter),
+                keys.pressed(input, crate::shortcuts::Action::New),
             )
         });
         if down {
-            self.selected = (self.selected + 1) % rows.len();
+            self.selected = (self.selected + 1) % places;
         }
         if up {
-            self.selected = (self.selected + rows.len() - 1) % rows.len();
+            self.selected = (self.selected + places - 1) % places;
         }
         let mut picked = enter.then_some(self.selected);
+        if new {
+            picked = Some(rows.len());
+        }
         let moved = up || down;
         let modal = components::dialog(ctx, egui::Id::unique("opener"), style::DIALOG_M, |ui| {
             components::dialog_body(ui, |ui| {
@@ -111,23 +118,32 @@ impl Opener {
                     field.request_focus();
                 }
                 ui.add_space(style::SPACE_1);
-                let height = style::ROW_HEIGHT * rows.len().min(VISIBLE_ROWS) as f32;
-                egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (index, row) in rows.iter().enumerate() {
-                        let response = row_ui(ui, row, index == self.selected, open);
-                        if moved && index == self.selected {
-                            response.scroll_to_me(None);
-                        }
-                        if response.clicked() {
-                            picked = Some(index);
-                        }
-                    }
-                });
+                if !rows.is_empty() {
+                    let height = style::ROW_HEIGHT * rows.len().min(VISIBLE_ROWS) as f32;
+                    egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (index, row) in rows.iter().enumerate() {
+                                let response = row_ui(ui, row, index == self.selected, open);
+                                if moved && index == self.selected {
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() {
+                                    picked = Some(index);
+                                }
+                            }
+                        },
+                    );
+                }
+                if row_ui(ui, &Row::New, self.selected == rows.len(), open).clicked() {
+                    picked = Some(rows.len());
+                }
                 ui.add_space(style::SPACE_1);
-                components::note(ui, &t!("opener-keys"));
+                components::note(ui, &t!("opener-keys", new = keys.text(crate::shortcuts::Action::New)));
             });
         });
+        rows.push(Row::New);
         match picked.and_then(|index| rows.into_iter().nth(index)) {
             Some(Row::Quick(target)) => Some(Picked::Quick(target)),
             Some(Row::Connection(connection)) => Some(Picked::Open(connection.id.clone())),
@@ -227,23 +243,23 @@ mod tests {
     #[test]
     fn an_empty_search_lists_the_catalog_by_last_use() {
         let catalog = catalog();
-        assert_eq!(names(&rows(&catalog, "")), ["Filial 118", "Filial 117", "Bastião", "new"]);
+        assert_eq!(names(&rows(&catalog, "")), ["Filial 118", "Filial 117", "Bastião"]);
     }
 
     #[test]
     fn a_name_finds_connections_and_offers_the_address_after_them() {
         let catalog = catalog();
-        assert_eq!(names(&rows(&catalog, "filial")), ["Filial 118", "Filial 117", "quick:filial", "new"]);
-        assert_eq!(names(&rows(&catalog, "filial 118")), ["Filial 118", "new"]);
+        assert_eq!(names(&rows(&catalog, "filial")), ["Filial 118", "Filial 117", "quick:filial"]);
+        assert_eq!(names(&rows(&catalog, "filial 118")), ["Filial 118"]);
     }
 
     #[test]
     fn an_address_offers_the_quick_connection_first() {
         let catalog = catalog();
         // Even to a host of the catalog: another user or port is a new login.
-        assert_eq!(names(&rows(&catalog, "root@192.0.2.17:2222")), ["quick:192.0.2.17", "new"]);
-        assert_eq!(names(&rows(&catalog, "192.0.2.17")), ["Filial 117", "quick:192.0.2.17", "new"]);
-        assert_eq!(names(&rows(&catalog, "servidor")), ["quick:servidor", "new"]);
-        assert_eq!(names(&rows(&catalog, "#ops")), ["new"]);
+        assert_eq!(names(&rows(&catalog, "root@192.0.2.17:2222")), ["quick:192.0.2.17"]);
+        assert_eq!(names(&rows(&catalog, "192.0.2.17")), ["Filial 117", "quick:192.0.2.17"]);
+        assert_eq!(names(&rows(&catalog, "servidor")), ["quick:servidor"]);
+        assert!(rows(&catalog, "#ops").is_empty());
     }
 }

@@ -151,12 +151,14 @@ mod wayland {
         /// `display` must be a live `wl_display` and `surface` a `wl_surface`
         /// on it, both valid for as long as the returned value.
         pub unsafe fn new(display: *mut c_void, surface: *mut c_void) -> Option<Self> {
+            // SAFETY: the caller keeps `display` a live wl_display while this lives.
             let backend = unsafe { Backend::from_foreign_display(display.cast()) };
             let connection = Connection::from_backend(backend);
             let (globals, queue) = registry_queue_init::<State>(&connection).ok()?;
             let handle = queue.handle();
             let manager: Manager = globals.bind(&handle, 1..=1, ()).ok()?;
             let seat: WlSeat = globals.bind(&handle, 1..=1, ()).ok()?;
+            // SAFETY: the caller keeps `surface` a wl_surface on this display.
             let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }.ok()?;
             let surface = WlSurface::from_id(&connection, id).ok()?;
             Some(Self { connection, queue, manager, seat, surface, inhibitor: None })
@@ -379,9 +381,11 @@ mod windows {
             if let Ok(mut guard) = STATE.try_lock()
                 && let Some(state) = guard.as_mut()
                 && state.active
+                // SAFETY: takes no arguments and only reads the foreground window.
                 && unsafe { GetForegroundWindow() } as isize == state.window
             {
                 let alt = info.flags & LLKHF_ALTDOWN != 0;
+                // SAFETY: reads the state of one virtual key, a plain integer.
                 let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } as u16 & 0x8000 != 0;
                 if state.keep(info.vkCode, pressed, alt, ctrl) {
                     state.ctx.request_repaint();
@@ -389,6 +393,7 @@ mod windows {
                 }
             }
         }
+        // SAFETY: passes on the arguments the system gave this hook, unchanged.
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
     }
 

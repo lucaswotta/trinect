@@ -73,11 +73,15 @@ wall-ask-add = Add { $count ->
 wall-half = 0.5
 wall-rate = { $rate } frame/s
 wall-rate-label = Rate
-wall-title = Wall
 wall-head-summary = { $summary } · limit { $max }
 wall-head-hint = Each screen is a VNC connection open only to watch
 wall-cost-short = about { $kb } KB/s
 wall-cost-hint = Estimate with an average JPEG of { $kb } KB per frame
+wall-cost-total = about { $kb } KB/s, { $total } KB/s across all walls
+wall-name = Wall { $number }
+wall-ask-target = Destination
+wall-ask-target-new = New wall
+wall-ask-target-open = { $name }, { $room } more fit
 wall-add-screen = Screen
 wall-add-title = Add to the wall
 wall-all-in = Every screen is already on the wall.
@@ -98,13 +102,13 @@ wall-screens = { $count ->
 wall-live-count = { $count } live
 wall-connecting-count = { $count } connecting
 wall-failed-count = { $count } failed
-wall-tab = Wall · { $count }
-wall-tab-hint = Wall: { $summary }
+wall-tab = { $name } · { $count }
+wall-tab-hint = { $name }: { $summary }
 wall-tab-close = { $count ->
     [one] Close the wall and disconnect the screen
    *[other] Close the wall and disconnect the { $count } screens
 }
-wall-status = Wall: { $summary }
+wall-status = { $name }: { $summary }
 wall-state-connecting = Connecting
 wall-state-live = Live · { $rate } f/s
 wall-state-failed = Failed
@@ -141,6 +145,8 @@ vnc-files-no-folders = { $count ->
    *[other] { $count } folders were not sent: VNC sends files, not folders. Use SFTP for folders.
 }
 vnc-files-drop = Drop to send to { $folder }
+vnc-files-drop-sftp = Drop to send over SFTP to { $folder }
+vnc-files-via-sftp = This VNC server does not take files. What is dropped or pasted on the screen goes over the SFTP of this connection to { $folder }.
 vnc-files-send = Send files…
 vnc-files-send-hint = Files can also be dragged onto the screen or pasted with Ctrl+V
 vnc-files-send-title = Send to { $folder }

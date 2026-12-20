@@ -30,7 +30,7 @@ use crate::target::{Jump, Secrets, Target};
 use crate::theme;
 
 /// Most screens on the wall; each one is an open connection.
-pub const WALL_MAX: usize = 9;
+pub const WALL_MAX: usize = 12;
 /// JPEG frame size behind the network estimate.
 const FRAME_KB: f32 = 25.0;
 const PAD: f32 = style::SPACE_2;
@@ -284,10 +284,6 @@ impl WallView {
         WALL_MAX - self.tiles.len()
     }
 
-    pub fn rate(&self) -> WallRate {
-        self.rate
-    }
-
     pub fn contains(&self, id: &str) -> bool {
         self.tiles.iter().any(|tile| tile.connection.id == id)
     }
@@ -392,6 +388,15 @@ impl WallView {
 
     /// "4 telas · 3 ao vivo · 1 conectando": the same words in the header,
     /// the tab and the status bar.
+    /// The estimated traffic of this wall, in KB/s.
+    pub fn cost(&self) -> u32 {
+        cost_kb(self.tiles.len(), self.rate)
+    }
+
+    pub fn rate(&self) -> WallRate {
+        self.rate
+    }
+
     pub fn summary(&self) -> String {
         let count = |wanted| self.tiles.iter().filter(|tile| tile.cell_state() == wanted).count();
         let mut parts = vec![
@@ -410,11 +415,15 @@ impl WallView {
     }
 
     /// `others` are the catalog connections with VNC, for the Screen menu.
+    /// `name` heads the wall; `total_kb`, with more than one wall open, is
+    /// the traffic of all of them.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         prefs: &Preferences,
         others: &[(String, String, String)],
+        name: &str,
+        total_kb: Option<u32>,
     ) -> Option<WallAction> {
         let mut action = None;
         let theme = theme::current(ui.ctx());
@@ -426,7 +435,7 @@ impl WallView {
                     .fill(theme.background.color32())
                     .inner_margin(egui::Margin::symmetric(style::SPACE_3 as i8, 0)),
             )
-            .show(ui, |ui| self.head_ui(ui, prefs, others, &mut action));
+            .show(ui, |ui| self.head_ui(ui, prefs, others, name, total_kb, &mut action));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme.background.color32()))
             .show(ui, |ui| self.cells_ui(ui, prefs, &mut action));
@@ -438,6 +447,8 @@ impl WallView {
         ui: &mut egui::Ui,
         prefs: &Preferences,
         others: &[(String, String, String)],
+        name: &str,
+        total_kb: Option<u32>,
         action: &mut Option<WallAction>,
     ) {
         let theme = theme::current(ui.ctx());
@@ -450,7 +461,7 @@ impl WallView {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = style::SPACE_3;
             ui.label(
-                egui::RichText::new(t!("wall-title"))
+                egui::RichText::new(name)
                     .font(style::strong(style::TEXT_EMPHASIS))
                     .color(theme.text_strong.color32()),
             );
@@ -476,12 +487,12 @@ impl WallView {
                     self.reconnect(ui.ctx(), prefs, index);
                 }
             }
-            ui.label(
-                egui::RichText::new(t!("wall-cost-short", kb = cost_kb(self.tiles.len(), self.rate)))
-                    .size(style::TEXT_CAPTION)
-                    .color(theme.text_weak.color32()),
-            )
-            .on_hover_text(t!("wall-cost-hint", kb = FRAME_KB as u32));
+            let cost = match total_kb {
+                Some(total) => t!("wall-cost-total", kb = self.cost(), total = total),
+                None => t!("wall-cost-short", kb = self.cost()),
+            };
+            ui.label(egui::RichText::new(cost).size(style::TEXT_CAPTION).color(theme.text_weak.color32()))
+                .on_hover_text(t!("wall-cost-hint", kb = FRAME_KB as u32));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = style::SPACE_2;
                 let count = self.tiles.len();
@@ -1089,6 +1100,17 @@ impl Candidate {
 }
 
 /// The Open in the wall (or Add to the wall) dialog.
+/// An open wall with room, where the checked screens can go.
+#[derive(Debug, Clone)]
+pub struct Destination {
+    pub number: usize,
+    pub name: String,
+    /// Screens already on it.
+    pub len: usize,
+    /// The rate its screens run at, which the added ones take.
+    pub rate: WallRate,
+}
+
 pub struct WallAsk {
     pub candidates: Vec<Candidate>,
     /// Picked connections left out: no VNC or already on the wall.
@@ -1096,7 +1118,16 @@ pub struct WallAsk {
     /// Screens already on the wall; `None` when the wall is closed and the
     /// dialog chooses the rate.
     pub existing: Option<usize>,
+    /// The open walls with room.
+    pub destinations: Vec<Destination>,
+    /// The number of the wall picked among `destinations`; `None` opens a
+    /// new wall.
+    pub target: Option<usize>,
+    /// The rate of the wall the screens go to: the one picked for a new
+    /// wall, or the open wall's own.
     pub rate: WallRate,
+    /// The rate picked for a new wall, kept while an open one is picked.
+    new_rate: WallRate,
     /// Narrows the list by name, host or tag.
     pub filter: String,
     /// The row a Shift+click checks or unchecks from.
@@ -1117,7 +1148,76 @@ impl WallAsk {
         for (index, candidate) in candidates.iter_mut().enumerate() {
             candidate.checked = index < room && candidate.down.is_none();
         }
-        Self { candidates, skipped, existing, rate, filter: String::new(), anchor: None, limited: false }
+        Self {
+            candidates,
+            skipped,
+            existing,
+            destinations: Vec::new(),
+            target: None,
+            rate,
+            new_rate: rate,
+            filter: String::new(),
+            anchor: None,
+            limited: false,
+        }
+    }
+
+    /// The open walls the screens can join, and the one picked first.
+    pub fn toward(mut self, destinations: Vec<Destination>, target: Option<usize>) -> Self {
+        self.destinations = destinations;
+        self.pick(target);
+        self
+    }
+
+    /// Where the screens go; the first ones that fit there come checked,
+    /// unless they were down. A wall not among the destinations is a new one.
+    fn pick(&mut self, target: Option<usize>) {
+        if self.target.is_none() {
+            self.new_rate = self.rate;
+        }
+        let wall = target.and_then(|number| self.destinations.iter().find(|wall| wall.number == number));
+        self.target = wall.map(|wall| wall.number);
+        self.existing = wall.map(|wall| wall.len);
+        self.rate = wall.map_or(self.new_rate, |wall| wall.rate);
+        let room = WALL_MAX - self.existing.unwrap_or(0);
+        for (index, candidate) in self.candidates.iter_mut().enumerate() {
+            candidate.checked = index < room && candidate.down.is_none();
+        }
+        self.limited = false;
+    }
+
+    /// The choice between a new wall and an open one with room.
+    fn target_ui(&mut self, ui: &mut egui::Ui) {
+        if self.destinations.is_empty() {
+            return;
+        }
+        let label = |target: Option<usize>| match target
+            .and_then(|number| self.destinations.iter().find(|wall| wall.number == number))
+        {
+            Some(wall) => t!("wall-ask-target-open", name = wall.name.as_str(), room = WALL_MAX - wall.len),
+            None => t!("wall-ask-target-new"),
+        };
+        let mut target = self.target;
+        egui::Grid::new("wall-ask-target")
+            .num_columns(2)
+            .min_col_width(LABEL_WIDTH - style::SPACE_4)
+            .spacing([style::SPACE_4, 0.0])
+            .show(ui, |ui| {
+                ui.label(t!("wall-ask-target"));
+                egui::ComboBox::from_id_salt("wall-ask-target-pick")
+                    .width(ui.available_width())
+                    .selected_text(label(target))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut target, None, label(None));
+                        for wall in &self.destinations {
+                            ui.selectable_value(&mut target, Some(wall.number), label(Some(wall.number)));
+                        }
+                    });
+                ui.end_row();
+            });
+        if target != self.target {
+            self.pick(target);
+        }
     }
 
     /// The rows the filter leaves, by index.
@@ -1226,6 +1326,7 @@ impl WallAsk {
                 answer = Some(false);
             }
             components::dialog_body(ui, |ui| {
+                self.target_ui(ui);
                 let note = if adding {
                     t!("wall-ask-note-add", room = room, max = WALL_MAX)
                 } else {
@@ -1425,6 +1526,10 @@ mod tests {
         assert_eq!(grid_shape(4, 1440.0), (2, 2));
         assert_eq!(grid_shape(5, 1440.0), (3, 2));
         assert_eq!(grid_shape(9, 1440.0), (3, 3));
+        // Full HD holds five of 320: twelve screens make 4 x 3.
+        assert_eq!(grid_shape(12, 1920.0), (4, 3));
+        assert_eq!(grid_shape(12, 1300.0), (4, 3));
+        assert_eq!(grid_shape(12, 1200.0), (3, 4));
         // 720 - 16 holds two of 320.
         assert_eq!(grid_shape(9, 720.0), (2, 5));
         assert_eq!(grid_shape(3, 200.0), (1, 3));
@@ -1440,6 +1545,10 @@ mod tests {
         let (cells, height) = grid_cells(9, vec2(720.0, 400.0));
         assert_eq!(cells[8].height(), MIN_ROW_HEIGHT);
         assert_eq!(height, 16.0 + 5.0 * 220.0 + 4.0 * 8.0);
+        // Twelve on a Full HD wall fit without scrolling.
+        let (cells, height) = grid_cells(12, vec2(1920.0, 1000.0));
+        assert_eq!(height, 1000.0);
+        assert_eq!(cells[11].max, pos2(1912.0, 992.0));
     }
 
     #[test]
@@ -1485,9 +1594,34 @@ mod tests {
     }
 
     #[test]
+    fn the_screens_go_to_a_new_wall_or_an_open_one_with_room() {
+        let walls = vec![
+            Destination { number: 1, name: "Mural 1".into(), len: WALL_MAX - 2, rate: WallRate::Two },
+            Destination { number: 3, name: "Mural 3".into(), len: 4, rate: WallRate::Half },
+        ];
+        let candidates = (0..10).map(|index| candidate(index, false)).collect();
+        let mut ask = WallAsk::new(candidates, 0, None, WallRate::Five).toward(walls, Some(1));
+        assert_eq!((ask.target, ask.existing), (Some(1), Some(WALL_MAX - 2)));
+        assert_eq!(ask.checked(), ids(0..2));
+        // The cost line counts what the open wall runs at, not the rate
+        // offered for a new one.
+        assert_eq!(ask.rate, WallRate::Two);
+        ask.pick(Some(3));
+        assert_eq!(ask.checked().len(), 8);
+        assert_eq!(ask.rate, WallRate::Half);
+        ask.pick(None);
+        assert_eq!((ask.target, ask.existing), (None, None));
+        assert_eq!(ask.checked().len(), 10);
+        assert_eq!(ask.rate, WallRate::Five);
+        // A wall that is not among the destinations opens a new one.
+        ask.pick(Some(2));
+        assert_eq!(ask.target, None);
+    }
+
+    #[test]
     fn check_all_stops_at_the_limit_and_says_so() {
         let mut ask =
-            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+            WallAsk::new((0..15).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
         ask.uncheck_all();
         assert!(ask.checked().is_empty());
         ask.check_all();
@@ -1495,9 +1629,13 @@ mod tests {
         assert!(ask.limited);
         assert_eq!(ask.over(), None);
 
-        // Adding to a wall with 7 screens: only 2 more fit.
-        let mut ask =
-            WallAsk::new((0..5).map(|index| candidate(index, false)).collect(), 0, Some(7), WallRate::One);
+        // Adding to a wall two short of the limit: only 2 more fit.
+        let mut ask = WallAsk::new(
+            (0..5).map(|index| candidate(index, false)).collect(),
+            0,
+            Some(WALL_MAX - 2),
+            WallRate::One,
+        );
         ask.uncheck_all();
         assert!(!ask.limited);
         ask.check_all();
@@ -1538,7 +1676,7 @@ mod tests {
     #[test]
     fn shift_click_sets_the_range_since_the_last_click_within_the_limit() {
         let mut ask =
-            WallAsk::new((0..12).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
+            WallAsk::new((0..15).map(|index| candidate(index, false)).collect(), 0, None, WallRate::One);
         ask.uncheck_all();
         ask.candidates[2].checked = true;
         ask.clicked(2, false);
@@ -1552,8 +1690,8 @@ mod tests {
         assert_eq!(ask.checked(), ids([2]));
 
         // A range past the limit checks only what fits.
-        ask.candidates[11].checked = true;
-        ask.clicked(11, true);
+        ask.candidates[14].checked = true;
+        ask.clicked(14, true);
         assert_eq!(ask.checked().len(), WALL_MAX);
         assert!(ask.limited);
         assert_eq!(ask.over(), None);
@@ -1571,17 +1709,21 @@ mod tests {
     #[test]
     fn dialog_checks_only_what_fits_and_refuses_past_the_limit() {
         let mut ask =
-            WallAsk::new((0..12).map(|index| candidate(index, index == 1)).collect(), 0, None, WallRate::One);
-        // Nine fit; the one that was down comes unchecked.
-        assert_eq!(ask.checked().len(), 8);
+            WallAsk::new((0..15).map(|index| candidate(index, index == 1)).collect(), 0, None, WallRate::One);
+        // Twelve fit; the one that was down comes unchecked.
+        assert_eq!(ask.checked().len(), 11);
         assert!(!ask.candidates[1].checked);
         assert_eq!(ask.over(), None);
-        ask.candidates[10].checked = true;
-        ask.candidates[11].checked = true;
+        ask.candidates[13].checked = true;
+        ask.candidates[14].checked = true;
         assert_eq!(ask.over(), Some(1));
 
-        let ask =
-            WallAsk::new((0..5).map(|index| candidate(index, false)).collect(), 2, Some(7), WallRate::One);
+        let ask = WallAsk::new(
+            (0..5).map(|index| candidate(index, false)).collect(),
+            2,
+            Some(WALL_MAX - 2),
+            WallRate::One,
+        );
         assert_eq!(ask.checked(), ["c0", "c1"]);
         assert_eq!(ask.over(), None);
     }
@@ -1769,7 +1911,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut wall = WallView::new(runtime.handle().clone(), no_prompt(), WallRate::One);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        for index in 0..7 {
+        for index in 0..WALL_MAX - 2 {
             wall.add_task(vnc_connection(&format!("held{index}")), hold(listener.local_addr().unwrap()));
         }
         let mut more: Vec<_> = (0..4).map(|index| (vnc_connection(&format!("new{index}")), None)).collect();

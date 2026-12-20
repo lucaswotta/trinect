@@ -65,7 +65,7 @@ With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files wi
 
 ## 4. Several machines
 
-- **Wall**: select connections and "Open in the wall", or "Open the group wall" in the group menu. Each screen is a live view-only VNC connection, up to 9, at the chosen rate (0.5 to 5 frames/s). The wall moves to a window of its own by dragging its tab.
+- **Wall**: select connections and "Open in the wall", or "Open the group wall" in the group menu. Each screen is a live view-only VNC connection, up to 12, at the chosen rate (0.5 to 5 frames/s). With a wall open, "Open in the wall" asks where to: a new wall or an open one that still has room. Each wall has its own tab, rate and screens, moves to a window of its own by dragging its tab, and closing one disconnects only its screens. With more than one wall, the header also shows the traffic of all of them.
 - **Run on several**: in the group or selection menu. A command runs one machine after the other or in parallel, with a review before and each machine's output after. `sudo`, `rm` and `reboot` ask first.
 - **Check status**: tests the SSH and VNC ports of a group, or of the whole catalog with "Check all" in the "…" menu. Interval and parallelism are in Settings > Connection.
 
@@ -91,6 +91,98 @@ With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files wi
 
 The files are in `~/.config/trinect` on Linux and `%APPDATA%\trinect` on Windows (`catalog.toml`, `preferences.toml`, `known_hosts`, `teams/`). The grid pictures are in the cache (`~/.cache/trinect/screens`), and the logs in `~/.cache/trinect/logs`. Anyone who used ShellView, the app's earlier name, has connections, passwords and themes copied at the first opening.
 
-## 7. Keyboard capture on GNOME Wayland
+## 7. Opening from a trinect:// link
+
+A button or link in another system (a dashboard, an inventory, a ticket) opens the machine in a Trinect tab. The Windows installer and the `.deb` register the `trinect://` scheme; the AppImage, the `.tar.gz` and the `.zip` do not.
+
+```text
+trinect://open?host=192.0.2.10&user=suporte&name=Caixa%2001&services=ssh,sftp,vnc
+trinect://open?id=<id of the catalog connection>
+```
+
+| Parameter | Value |
+|---|---|
+| `host` | Address of the machine. Required without `id`. |
+| `id` | Id of a catalog connection; when the catalog lacks it, `host` counts. |
+| `user` | SSH user. |
+| `port` | SSH port, or the VNC port when `services` is `vnc` alone. |
+| `name` | Name of the machine. |
+| `services` | `ssh`, `sftp` and `vnc`, comma separated. |
+
+- A machine in the catalog (by `id`, or by `host`, the one with the same `user` first): opens with its credentials and its group's and with the catalog settings; the link changes nothing in it. When it already has an open tab, the link goes to that tab.
+- A machine outside the catalog: the quick connection opens filled in, without connecting. Connect there is the confirmation, and the password is typed there.
+- With Trinect open, the link becomes a tab of the open window.
+- A link never carries a password, key or token: a parameter with `pass`, `senha`, `pwd`, `secret`, `token` or `key` in its name gets the link refused with a notice. Passwords stay in each user's vault.
+
+Whoever builds the link encodes the values, as `encodeURIComponent` in JavaScript:
+
+```html
+<a href="trinect://open?host=10.29.3.200&name=Loja%20207%20Concentrador&services=ssh,sftp,vnc">Open in Trinect</a>
+```
+
+```js
+const link = `trinect://open?host=${encodeURIComponent(host)}&name=${encodeURIComponent(name)}`;
+```
+
+From the command line, `trinect --open-link "<link>"` does the same.
+
+## 8. Keyboard capture on GNOME Wayland
 
 On GNOME Wayland the app asks the compositor to inhibit the system shortcuts while the remote screen holds the keyboard. At the first capture GNOME asks whether to allow it; accept so that Alt+Tab and Super reach the remote machine. Without it, the other keys still go to the remote screen.
+
+## 9. AI over MCP
+
+An AI client with MCP (Claude Code, Claude Desktop or another) opens and works the machines of the catalog through the Trinect window, which shows everything it does. Passwords, keys and the vault stay in Trinect: the AI gets only the result.
+
+1. In Settings > MCP, check "Let an AI client use Trinect over MCP". While it is off, the window opens no local channel and `trinect mcp` exits explaining how to turn it on.
+2. Set up the client once. The Settings pane shows the command with the path of the installed app.
+
+Claude Code:
+
+```bash
+claude mcp add trinect -- trinect mcp
+```
+
+On Windows, with the installer's path:
+
+```powershell
+claude mcp add trinect -- "C:\Program Files\Trinect\trinect.exe" mcp
+```
+
+Claude Desktop, in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "trinect": { "command": "C:\\Program Files\\Trinect\\trinect.exe", "args": ["mcp"] }
+  }
+}
+```
+
+`trinect mcp` passes each call to the open window over a local channel that only takes the user who owns the window: the `trinect-mcp-<user>` named pipe on Windows, `trinect-mcp.sock` in the user's runtime folder on Linux. With Trinect closed only `listar_conexoes` answers, reading the catalog from disk; the other tools ask to open Trinect.
+
+While a client is connected, the top of the window shows "Claude is using Trinect" (or the name the client gives). With MCP on, the AI reaches every connection of the catalog, team ones included.
+
+| Tool | What it does |
+|---|---|
+| `listar_conexoes` | Catalog connections: id, name, group, address, services, tags, notes and the state of the open tab. No password or key. |
+| `abrir_conexao` | Opens in a tab, with SSH and SFTP only, a catalog connection (id or name) or a loose address (`user@host:port`). Without a stored password, the user types it in the window. A connection already open comes forward. |
+| `sessao_atual` | The tab in front: connection, services, state, notes, tags and group. For "look at this machine" without an IP or name. |
+| `listar_sessoes` / `fechar_sessao` | Open tabs with the state of SSH, SFTP and VNC; closes a tab by its number. |
+| `resumo_maquina` | Host, uptime and disk of the session's machine. |
+| `executar_comando` | Runs a command on an SSH channel of its own, outside the user's terminal, and returns output, errors and exit code (up to 64 KB, the end; 60 s by default, up to 600 s). Reading commands from the `read_commands` list of the `[mcp]` section of `preferences.toml` (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), without `;`, `\|`, `&`, `>`, `<`, backtick, `$(` or a line break, run at once. The others ask for Allow, showing the machine, the exact command and its dangerous words; "Allow for this session" lets the next ones through when they have no dangerous word or `sudo`. |
+| `executar_comando_salvo` | Runs a Saved command of the connection, with its variables filled in, by the same rule as `executar_comando`; those marked to confirm always ask for Allow. |
+| `terminal_ler` / `terminal_digitar` | Reads the text of the tab's terminal; types in it (asks for Allow). |
+| `aguardar` | Waits for a text to show up in the terminal, up to a time limit. |
+| `listar_arquivos` / `ler_arquivo` | Lists a folder over SFTP; reads the end of a text file (`.gz` decompressed on the server). |
+| `baixar_arquivo` | Copies a file to this computer, to Downloads by default, never over another file. |
+| `enviar_arquivo` / `renomear_arquivo` / `apagar_arquivo` | Uploads, renames or moves and deletes on the machine (ask for Allow; deleting always asks). |
+| `liberar_tela` | Asks for access to the session's screen (VNC): "Let <client> access the screen of <machine>?". Without the screen open in the tab, it opens in a new tab with VNC only. Access lasts until the tab closes. |
+| `tela_capturar` | Image of the screen let in, shrunk to 1280 pixels wide by default, at most one a second per tab. |
+| `tela_clicar` / `tela_arrastar` / `tela_rolar` | Mouse, in coordinates of the last image. |
+| `tela_digitar` / `tela_tecla` | Text and combinations (Enter, F1 to F24, Ctrl+Alt+Del, Alt+Tab). |
+| `iniciar_tarefa` / `concluir_tarefa` | Asks to let in a task with a description and what it uses (screen, commands, files); ends it with a summary. |
+
+Seeing and controlling screens is a setting of its own under Settings > MCP, off by default: a screen can show customers' personal data, and the image goes to the AI's provider. With it on, each screen still asks to be let in, and each click or key of the AI asks for Allow. A screen in "View only" refuses the AI's mouse and keyboard.
+
+A task let in lets the AI use what it asked for (screen, commands, files) without further questions on that tab, until `concluir_tarefa`, the time limit `task_minutes` in `preferences.toml` (15 minutes by default) or Stop, in the bar at the top. A command with a dangerous word or `sudo` still asks for Allow. With the AI in control, the screen gets a border; a click or key of the user on the screen pauses the task until Resume.

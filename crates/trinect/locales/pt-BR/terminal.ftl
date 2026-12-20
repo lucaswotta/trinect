@@ -42,9 +42,17 @@ multi-step-review = Revisão
 multi-step-result = Resultado
 multi-pick-in = Escolher em
 multi-source-sessions = Sessões abertas
-multi-source-group = Grupo { $name }
+multi-source-groups = Grupos
 multi-all-open = Todas as abertas
-multi-all-group = Todas do grupo
+multi-all-groups = Todas dos grupos
+multi-groups-filter = Filtrar grupos
+multi-groups-all = Marcar todos
+multi-groups-none = Desmarcar todos
+multi-groups-marked = { $count ->
+    [0] nenhum grupo marcado
+    [one] 1 grupo marcado
+   *[other] { $count } grupos marcados
+}
 multi-none = Nenhuma
 multi-no-ssh = Nenhuma conexão com SSH aqui.
 multi-picked = { $count ->
@@ -73,6 +81,11 @@ multi-other-command = Outro comando
 multi-review-run = Vai executar{" "}
 multi-review-as = {" "}como{" "}
 multi-review-on = {" "}em{" "}
+multi-review-names-more = { $names } e mais { $count }
+multi-review-show-all = Ver todas
+multi-review-hide-all = Ocultar a lista
+multi-trust-new-keys = Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote
+multi-trust-new-keys-hint = Não muda a configuração "Chave de host nova". Cada chave gravada vai para o log; uma chave diferente da gravada continua bloqueando.
 multi-machines = { $count ->
     [one] 1 máquina
    *[other] { $count } máquinas

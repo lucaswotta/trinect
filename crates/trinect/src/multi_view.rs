@@ -15,7 +15,7 @@ use crate::components;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::multi_run::{self, Failure, MachineRun, Order, Plan, RunState, Runs};
-use crate::prefs::Preferences;
+use crate::prefs::{HostKeys, Preferences};
 use crate::style;
 use crate::target::{Jump, Secrets, Target};
 
@@ -25,6 +25,8 @@ type Job = std::pin::Pin<Box<dyn std::future::Future<Output = multi_run::Outcome
 const WIDTH: f32 = 760.0;
 const LIST_HEIGHT: f32 = 252.0;
 const RESULT_HEIGHT: f32 = 300.0;
+/// Machines named in the review sentence before "and N more".
+const REVIEW_NAMES: usize = 5;
 /// Room of the danger warning in step 2, so it does not push the buttons.
 const DANGER_ROOM: f32 = 52.0;
 /// Seconds the review lets each machine take, up to an hour for an update.
@@ -33,8 +35,13 @@ const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=3600;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Sessions,
-    Group(String),
+    /// Groups of the catalog, each with its subgroups; `""` is the
+    /// connections in no group.
+    Groups(Vec<String>),
 }
+
+/// Height of the list of groups to pick from.
+const GROUPS_HEIGHT: f32 = 120.0;
 
 /// An open session: its connection and, when it ended, why.
 pub struct OpenSession {
@@ -78,6 +85,54 @@ pub struct MultiWizard {
     abandoned: watch::Sender<bool>,
     /// Closing while machines run asks first whether to stop them.
     confirm_stop: bool,
+    /// The review lists every marked machine, by group.
+    show_all: bool,
+    /// The groups picked last, kept while the source is the open sessions.
+    groups: Vec<String>,
+    /// Filters the list of groups by name.
+    group_filter: String,
+    /// Records the host keys never seen of this run's machines without
+    /// asking, as "Aceitar e gravar" does, for this run only.
+    trust_new_keys: bool,
+}
+
+/// The groups with a connection with SSH, `""` first when a connection is
+/// in no group: what "Escolher em" offers.
+pub fn ssh_groups(catalog: &Catalog) -> Vec<String> {
+    let ungrouped = catalog.connections.iter().any(|c| c.services.ssh && c.folder.is_empty());
+    let mut groups: Vec<String> = catalog
+        .folders
+        .iter()
+        .filter(|g| catalog.connections.iter().any(|c| c.services.ssh && in_folder(c, g)))
+        .cloned()
+        .collect();
+    groups.sort();
+    if ungrouped {
+        groups.insert(0, String::new());
+    }
+    groups
+}
+
+/// The SSH connections of `groups`, each under the first group that holds
+/// it, so one in a group and in its subgroup is listed and run once.
+fn by_source_group<'a, 'g>(
+    catalog: &'a Catalog,
+    groups: &'g [String],
+) -> Vec<(&'g str, Vec<&'a Connection>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut sorted: Vec<&'g String> = groups.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .filter_map(|group| {
+            let rows: Vec<&Connection> = catalog
+                .connections
+                .iter()
+                .filter(|c| c.services.ssh && in_folder(c, group) && seen.insert(c.id.as_str()))
+                .collect();
+            (!rows.is_empty()).then_some((group.as_str(), rows))
+        })
+        .collect()
 }
 
 fn in_folder(connection: &Connection, folder: &str) -> bool {
@@ -116,7 +171,14 @@ impl MultiWizard {
             stop: Arc::default(),
             abandoned: watch::Sender::new(false),
             confirm_stop: false,
+            show_all: false,
+            groups: Vec::new(),
+            group_filter: String::new(),
+            trust_new_keys: false,
         };
+        if let Source::Groups(groups) = &wizard.source {
+            wizard.groups = groups.clone();
+        }
         let ids = ids.unwrap_or_else(|| wizard.source_ids(catalog, sessions, false));
         wizard.picked = ids.into_iter().filter(|id| ended(sessions, id).is_none()).collect();
         wizard
@@ -135,10 +197,9 @@ impl MultiWizard {
                 }
                 ids
             }
-            Source::Group(folder) => catalog
-                .connections
-                .iter()
-                .filter(|c| c.services.ssh && in_folder(c, folder))
+            Source::Groups(groups) => by_source_group(catalog, groups)
+                .into_iter()
+                .flat_map(|(_, rows)| rows)
                 .map(|c| c.id.clone())
                 .collect(),
         }
@@ -179,19 +240,31 @@ impl MultiWizard {
             if components::dialog_header(ui, Icon::Many, &t!("multi-title"), None, true) {
                 action = Some(MultiAction::Close);
             }
-            components::dialog_body(ui, |ui| {
-                stepper(ui, self.step);
-                match self.step {
-                    1 => self.targets_ui(ui, catalog, sessions),
-                    2 => self.command_ui(ui, catalog, runtime),
-                    3 => self.review_ui(ui, catalog),
-                    _ => {
-                        if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
-                            action = Some(notice);
+            // The steps scroll inside the window, so the buttons below stay
+            // in reach with hundreds of machines or a low window.
+            let header = ui.cursor().min.y - ui.min_rect().top();
+            let room = ctx.content_rect().height() * components::DIALOG_MAX_HEIGHT
+                - header
+                - components::DIALOG_FOOTER_HEIGHT;
+            egui::ScrollArea::vertical()
+                .id_salt("multi-steps")
+                .max_height(room.max(0.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    components::dialog_body(ui, |ui| {
+                        stepper(ui, self.step);
+                        match self.step {
+                            1 => self.targets_ui(ui, catalog, sessions),
+                            2 => self.command_ui(ui, catalog, runtime),
+                            3 => self.review_ui(ui, catalog, prefs),
+                            _ => {
+                                if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
+                                    action = Some(notice);
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    })
+                });
             let count = self.targets(catalog).len();
             let danger = !self.fetch && !multi_run::danger_words(&self.command).is_empty();
             let mut go = None;
@@ -330,10 +403,22 @@ impl MultiWizard {
         let machines = Arc::new(machines);
         self.abandoned = watch::Sender::new(false);
         let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
-        let (command, prefs) = (self.asked().trim().to_string(), prefs.clone());
+        let (command, mut prefs) = (self.asked().trim().to_string(), prefs.clone());
+        let trust_new_keys = self.trust_new_keys;
+        if trust_new_keys {
+            prefs.host_keys = HostKeys::AcceptNew;
+        }
         let fetch_to = self.fetch.then(|| self.fetch_to.lock().expect("fetch folder lock poisoned").clone());
         let login = move |index: usize, output| {
-            let (connection, jump) = machines[index].clone();
+            let (mut connection, mut jump) = machines[index].clone();
+            // The choice of this run goes over that of the groups too; a
+            // changed key is still refused.
+            if trust_new_keys {
+                connection.group_host_keys = None;
+                if let Some(jump) = jump.as_mut() {
+                    jump.host_keys = None;
+                }
+            }
             // Each machine gets its own `{host}`, `{nome}` and tags, in a
             // command or in the path of a download.
             let command =
@@ -383,37 +468,25 @@ impl MultiWizard {
 
     fn targets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, sessions: &[OpenSession]) {
         let theme = crate::theme::current(ui.ctx());
-        let mut groups: Vec<&String> = catalog
-            .folders
-            .iter()
-            .filter(|g| catalog.connections.iter().any(|c| c.services.ssh && in_folder(c, g)))
-            .collect();
-        groups.sort();
+        let groups = ssh_groups(catalog);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(t!("multi-pick-in"));
-            let name = |source: &Source| match source {
-                Source::Sessions => t!("multi-source-sessions"),
-                Source::Group(g) => t!("multi-source-group", name = catalog.folder_label(g)),
-            };
-            egui::ComboBox::from_id_salt("multi-source")
-                .selected_text(name(&self.source))
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.source, Source::Sessions, name(&Source::Sessions));
-                    for group in &groups {
-                        let source = Source::Group((*group).clone());
-                        let label = name(&source);
-                        ui.selectable_value(&mut self.source, source, label);
-                    }
-                });
+            let options = [(None, t!("multi-source-sessions")), (None, t!("multi-source-groups"))];
+            let chosen = usize::from(matches!(self.source, Source::Groups(_)));
+            if let Some(index) = components::segmented(ui, &options, chosen, &t!("multi-pick-in")) {
+                self.source = match index {
+                    0 => Source::Sessions,
+                    _ => Source::Groups(self.groups.clone()),
+                };
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(components::button(t!("multi-none")).small()).clicked() {
                     self.picked.clear();
                 }
                 let all = match self.source {
                     Source::Sessions => t!("multi-all-open"),
-                    Source::Group(_) => t!("multi-all-group"),
+                    Source::Groups(_) => t!("multi-all-groups"),
                 };
                 if ui.add(components::button(all).small()).clicked() {
                     for id in self.source_ids(catalog, sessions, false) {
@@ -424,6 +497,10 @@ impl MultiWizard {
                 }
             });
         });
+        if matches!(self.source, Source::Groups(_)) {
+            self.groups_ui(ui, catalog, &groups);
+            self.source = Source::Groups(self.groups.clone());
+        }
         let ids = self.source_ids(catalog, sessions, true);
         if ids.is_empty() {
             ui.add_sized(
@@ -431,22 +508,56 @@ impl MultiWizard {
                 egui::Label::new(RichText::new(t!("multi-no-ssh")).weak()),
             );
         } else {
+            let sections: Vec<(Option<String>, Vec<&Connection>)> = match &self.source {
+                Source::Sessions => {
+                    let rows = ids.iter().filter_map(|id| catalog.connections.iter().find(|c| &c.id == id));
+                    vec![(None, rows.collect())]
+                }
+                Source::Groups(groups) => by_source_group(catalog, groups)
+                    .into_iter()
+                    .map(|(folder, rows)| {
+                        let label = if folder.is_empty() {
+                            t!("catalog-ungrouped")
+                        } else {
+                            catalog.folder_label(folder)
+                        };
+                        (Some(format!("{label} ({})", rows.len())), rows)
+                    })
+                    .collect(),
+            };
             bordered(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(LIST_HEIGHT).auto_shrink([false, true]).show(
                     ui,
                     |ui| {
-                        for (row, id) in ids.iter().enumerate() {
-                            let Some(connection) = catalog.connections.iter().find(|c| &c.id == id) else {
-                                continue;
-                            };
-                            let why = match self.source {
-                                Source::Sessions => ended(sessions, id),
-                                Source::Group(_) => None,
-                            };
-                            if row > 0 {
-                                separator(ui);
+                        let mut first = true;
+                        for (heading, rows) in &sections {
+                            if let Some(heading) = heading {
+                                if !first {
+                                    separator(ui);
+                                }
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(
+                                        style::SPACE_3 as i8,
+                                        style::SPACE_1 as i8,
+                                    ))
+                                    .show(ui, |ui| {
+                                        let text =
+                                            RichText::new(heading).font(style::strong(style::TEXT_CAPTION));
+                                        ui.label(text.color(theme.text.color32()));
+                                    });
+                                first = false;
                             }
-                            self.target_row(ui, connection, why, &theme);
+                            for connection in rows {
+                                let why = match self.source {
+                                    Source::Sessions => ended(sessions, &connection.id),
+                                    Source::Groups(_) => None,
+                                };
+                                if !first {
+                                    separator(ui);
+                                }
+                                first = false;
+                                self.target_row(ui, connection, why, &theme);
+                            }
                         }
                     },
                 );
@@ -459,6 +570,67 @@ impl MultiWizard {
         }
         note.push_str(&t!("multi-only-ssh"));
         components::note(ui, &note);
+    }
+
+    /// The groups to pick from, filtered by name, with a count of their
+    /// connections with SSH.
+    fn groups_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, groups: &[String]) {
+        let label = |group: &String| {
+            if group.is_empty() { t!("catalog-ungrouped") } else { catalog.folder_label(group) }
+        };
+        let filter = self.group_filter.trim().to_lowercase();
+        let shown: Vec<&String> =
+            groups.iter().filter(|group| label(group).to_lowercase().contains(&filter)).collect();
+        bordered(ui, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::same(style::SPACE_2 as i8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = style::SPACE_2;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = style::SPACE_2;
+                    let edit = egui::TextEdit::singleline(&mut self.group_filter)
+                        .hint_text(t!("multi-groups-filter"))
+                        .desired_width(220.0);
+                    components::field(ui, edit, None);
+                    let every = shown.iter().all(|group| self.groups.contains(group));
+                    let toggle = if every { t!("multi-groups-none") } else { t!("multi-groups-all") };
+                    if ui.add_enabled(!shown.is_empty(), components::button(toggle).small()).clicked() {
+                        for group in &shown {
+                            let marked = self.groups.contains(group);
+                            if every && marked {
+                                self.groups.retain(|g| g != *group);
+                            } else if !every && !marked {
+                                self.groups.push((*group).clone());
+                            }
+                        }
+                    }
+                    let marked = t!("multi-groups-marked", count = self.groups.len());
+                    ui.label(RichText::new(marked).size(style::TEXT_CAPTION).weak());
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("multi-groups")
+                    .max_height(GROUPS_HEIGHT)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for group in &shown {
+                                let count = catalog
+                                    .connections
+                                    .iter()
+                                    .filter(|c| c.services.ssh && in_folder(c, group))
+                                    .count();
+                                let mut on = self.groups.contains(group);
+                                let text = format!("{} ({count})", label(group));
+                                if ui.checkbox(&mut on, text).changed() {
+                                    if on {
+                                        self.groups.push((*group).clone());
+                                    } else {
+                                        self.groups.retain(|g| g != *group);
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+        });
     }
 
     fn target_row(
@@ -605,7 +777,7 @@ impl MultiWizard {
         components::note(ui, &t!("multi-fetch-layout"));
     }
 
-    fn review_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+    fn review_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, prefs: &Preferences) {
         let theme = crate::theme::current(ui.ctx());
         let targets = self.targets(catalog);
         let count = targets.len();
@@ -628,9 +800,46 @@ impl MultiWizard {
         job.append(&t!("multi-review-on"), 0.0, plain.clone());
         job.append(&t!("multi-machines", count = count), 0.0, strong);
         let names: Vec<&str> = targets.iter().map(|c| c.name.as_str()).collect();
-        job.append(&format!(": {}.", names.join(", ")), 0.0, plain);
+        job.append(&format!(": {}.", names_summary(&names)), 0.0, plain);
         job.wrap.max_width = ui.available_width();
         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+        if count > REVIEW_NAMES {
+            let label = if self.show_all { t!("multi-review-hide-all") } else { t!("multi-review-show-all") };
+            if ui.add(components::button(label).small().on(self.show_all)).clicked() {
+                self.show_all = !self.show_all;
+            }
+            if self.show_all {
+                bordered(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("multi-review-all")
+                        .max_height(LIST_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Frame::NONE.inner_margin(egui::Margin::same(style::SPACE_3 as i8)).show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = style::SPACE_2;
+                                    for (folder, names) in by_group(&targets) {
+                                        let group = if folder.is_empty() {
+                                            t!("catalog-ungrouped")
+                                        } else {
+                                            catalog.folder_label(folder)
+                                        };
+                                        let heading = format!("{group} ({})", names.len());
+                                        ui.label(
+                                            RichText::new(heading).font(style::strong(style::TEXT_BODY)),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(names.join(", "))
+                                                .wrap_mode(egui::TextWrapMode::Wrap),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                });
+            }
+        }
         if self.fetch {
             let folder = self.fetch_to.lock().expect("fetch folder lock poisoned").display().to_string();
             components::note(ui, &t!("multi-review-fetch-to", folder = folder));
@@ -661,6 +870,16 @@ impl MultiWizard {
                 };
                 components::note(ui, &hint);
                 ui.end_row();
+                // Only where some machine would still ask: with "Aceitar e
+                // gravar" in force the box would change nothing.
+                if asks_host_keys(&targets, prefs) {
+                    ui.label("");
+                    ui.checkbox(&mut self.trust_new_keys, t!("multi-trust-new-keys"));
+                    ui.end_row();
+                    ui.label("");
+                    components::note(ui, &t!("multi-trust-new-keys-hint"));
+                    ui.end_row();
+                }
                 // A download has its own, longer limit: a log of the day
                 // can take minutes on a slow link.
                 if !self.fetch {
@@ -842,6 +1061,35 @@ fn ended<'a>(sessions: &'a [OpenSession], id: &str) -> Option<&'a str> {
         reason = Some(session.ended.as_deref()?);
     }
     reason
+}
+
+/// The review sentence names a few machines and counts the rest, so it
+/// stays short with hundreds of them.
+fn names_summary(names: &[&str]) -> String {
+    match names.len().checked_sub(REVIEW_NAMES) {
+        Some(more) if more > 0 => {
+            t!("multi-review-names-more", names = names[..REVIEW_NAMES].join(", "), count = more)
+        }
+        _ => names.join(", "),
+    }
+}
+
+/// The marked machines by group, the groups in the order they first come.
+fn by_group<'a>(targets: &[&'a Connection]) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for connection in targets {
+        match groups.iter_mut().find(|(folder, _)| *folder == connection.folder) {
+            Some((_, names)) => names.push(&connection.name),
+            None => groups.push((&connection.folder, vec![&connection.name])),
+        }
+    }
+    groups
+}
+
+/// Whether a machine of the run would ask about a host key never seen,
+/// under the preference and the "Chave de host nova" of its group.
+fn asks_host_keys(targets: &[&Connection], prefs: &Preferences) -> bool {
+    targets.iter().any(|c| !HostKeys::accept_new(prefs.host_keys, c.group_host_keys))
 }
 
 /// "root", or "root (2), ops (1)" when the logins differ.
@@ -1246,7 +1494,7 @@ mod tests {
         .concat();
         let catalog: Catalog = toml::from_str(&text).unwrap();
         let sessions = [session("srv", None)];
-        let group = MultiWizard::new(Source::Group("Filiais".into()), None, &catalog, &sessions);
+        let group = MultiWizard::new(Source::Groups(vec!["Filiais".into()]), None, &catalog, &sessions);
         assert_eq!(group.picked, ["arquivos", "web"]);
         let open = MultiWizard::new(Source::Sessions, None, &catalog, &sessions);
         assert_eq!(open.picked, ["srv"]);
@@ -1292,5 +1540,112 @@ mod tests {
         let text = report(&[stopped], true);
         assert!(text.contains(&format!("\t{}\t", t!("multi-interrupted"))), "{text}");
         assert!(text.ends_with(&format!("{} | fim", t!("multi-output-cut", kb = 3))), "{text}");
+    }
+
+    #[test]
+    fn the_review_names_a_few_machines_and_counts_the_rest() {
+        let names: Vec<String> = (1..=412).map(|n| format!("PDV {n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names_summary(&names[..5]), "PDV 1, PDV 2, PDV 3, PDV 4, PDV 5");
+        let summary = names_summary(&names);
+        assert!(summary.starts_with("PDV 1, PDV 2, PDV 3, PDV 4, PDV 5 "), "{summary}");
+        assert!(summary.ends_with(" 407"), "{summary}");
+        assert!(!summary.contains("PDV 6"), "{summary}");
+    }
+
+    #[test]
+    fn the_full_list_keeps_each_group_together() {
+        let text = [("a", "Loja 202"), ("b", "Loja 203"), ("c", "Loja 202"), ("d", "")]
+            .map(|(id, folder)| {
+                format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"192.0.2.1\"\nfolder = \"{folder}\"\n")
+            })
+            .concat();
+        let catalog: Catalog = toml::from_str(&text).unwrap();
+        let targets: Vec<&Connection> = catalog.connections.iter().collect();
+        assert_eq!(
+            by_group(&targets),
+            [("Loja 202", vec!["a", "c"]), ("Loja 203", vec!["b"]), ("", vec!["d"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn four_hundred_machines_fit_a_low_window() {
+        let text: String = (0..400)
+            .map(|n| {
+                format!(
+                    "[[connection]]\nid = \"pdv{n}\"\nname = \"PDV {n}\"\nhost = \"192.0.2.1\"\n\
+                     folder = \"Lojas/Loja {}\"\n[connection.services]\nsftp = true\nvnc = false\nssh = true\n",
+                    n / 25
+                )
+            })
+            .collect();
+        let mut catalog: Catalog = toml::from_str(&text).unwrap();
+        catalog.folders =
+            std::iter::once("Lojas".to_string()).chain((0..16).map(|n| format!("Lojas/Loja {n}"))).collect();
+        let mut wizard = MultiWizard::new(Source::Groups(vec!["Lojas".into()]), None, &catalog, &[]);
+        assert_eq!(wizard.targets(&catalog).len(), 400);
+        wizard.command = "uptime".into();
+        wizard.show_all = true;
+        let prompt: HostKeyPrompt = Arc::new(|_| Box::pin(async { false }));
+        let prefs = Preferences::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None).unwrap();
+        for step in [1, 3] {
+            wizard.step = step;
+            // The modal is measured in one frame and placed in the next.
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    wizard.show(ui.ctx(), &catalog, &[], &prefs, &tokio::runtime::Handle::current(), &prompt);
+                });
+                output.textures_delta.clear();
+            }
+            let dialog = ctx.memory(|memory| memory.area_rect(egui::Id::unique("multi-run"))).unwrap();
+            assert!(screen.contains_rect(dialog), "step {step}: {dialog:?} out of {screen:?}");
+        }
+    }
+
+    #[test]
+    fn two_groups_run_each_machine_once() {
+        let connection = |id: &str, folder: &str| {
+            format!(
+                "[[connection]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"192.0.2.1\"\nfolder = \"{folder}\"\n\
+                 [connection.services]\nsftp = true\nvnc = false\nssh = true\n"
+            )
+        };
+        let text = [
+            connection("a1", "Loja 202"),
+            connection("a2", "Loja 202/Caixas"),
+            connection("b1", "Loja 203"),
+            connection("c1", "Loja 204"),
+            connection("solta", ""),
+        ]
+        .concat();
+        let mut catalog: Catalog = toml::from_str(&text).unwrap();
+        catalog.folders = ["Loja 202", "Loja 202/Caixas", "Loja 203", "Loja 204"].map(String::from).to_vec();
+        let groups = vec!["Loja 203".to_string(), "Loja 202/Caixas".into(), "Loja 202".into()];
+        let wizard = MultiWizard::new(Source::Groups(groups.clone()), None, &catalog, &[]);
+        assert_eq!(wizard.picked, ["a1", "a2", "b1"]);
+        let sections: Vec<(&str, Vec<&str>)> = by_source_group(&catalog, &groups)
+            .into_iter()
+            .map(|(group, rows)| (group, rows.iter().map(|c| c.id.as_str()).collect()))
+            .collect();
+        assert_eq!(sections, [("Loja 202", vec!["a1", "a2"]), ("Loja 203", vec!["b1"])]);
+        assert_eq!(ssh_groups(&catalog), ["", "Loja 202", "Loja 202/Caixas", "Loja 203", "Loja 204"]);
+        let everything = MultiWizard::new(Source::Groups(ssh_groups(&catalog)), None, &catalog, &[]);
+        assert_eq!(everything.picked.len(), 5);
+    }
+
+    #[test]
+    fn the_run_offers_to_trust_new_keys_only_where_one_would_ask() {
+        let mut asking = Connection::new();
+        asking.group_host_keys = Some(HostKeys::Ask);
+        let plain = Connection::new();
+        let accept = Preferences { host_keys: HostKeys::AcceptNew, ..Preferences::default() };
+        let ask = Preferences { host_keys: HostKeys::Ask, ..Preferences::default() };
+        assert!(!asks_host_keys(&[&plain], &accept));
+        assert!(asks_host_keys(&[&plain, &asking], &accept));
+        assert!(asks_host_keys(&[&plain], &ask));
     }
 }

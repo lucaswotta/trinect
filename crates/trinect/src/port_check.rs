@@ -151,16 +151,19 @@ pub enum PictureError {
     VncRefused,
     /// The host, the VNC server or its first picture did not come in time.
     NoReply,
+    /// No port of the machine answered the check, so no session was tried.
+    Down,
     Other,
 }
 
 impl PictureError {
-    const ALL: [PictureError; 6] = [
+    const ALL: [PictureError; 7] = [
         PictureError::NoSecret,
         PictureError::HostKey,
         PictureError::LoginRefused,
         PictureError::VncRefused,
         PictureError::NoReply,
+        PictureError::Down,
         PictureError::Other,
     ];
 
@@ -200,6 +203,7 @@ impl PictureError {
             PictureError::LoginRefused => t!("app-picture-login-refused", count = count),
             PictureError::VncRefused => t!("app-picture-vnc-refused", count = count),
             PictureError::NoReply => t!("app-picture-no-reply", count = count),
+            PictureError::Down => t!("app-picture-down", count = count),
             PictureError::Other => t!("app-picture-other", count = count),
         }
     }
@@ -234,11 +238,18 @@ pub async fn grab_screen(screen: Screen) -> Result<Snapshot, PictureError> {
     let Screen { connection, jump, prefs } = screen;
     let (id, host) = (connection.id.clone(), connection.host.clone());
     let loaded = tokio::task::spawn_blocking(move || {
-        let (secrets, _) = Secrets::load(&connection.id, &connection.inherited_vaults);
-        Target::from_connection(&connection, &prefs, secrets, jump).map(|target| (target, prefs))
+        let (secrets, vault_error) = Secrets::load(&connection.id, &connection.inherited_vaults);
+        Target::from_connection(&connection, &prefs, secrets, jump).map(|target| (target, prefs, vault_error))
     });
     let picture = match loaded.await {
-        Ok(Ok((target, prefs))) => grab_target(&target, &prefs, PICTURE_TIMEOUT).await,
+        // A vault that did not answer reads as a missing secret; the log
+        // keeps why.
+        Ok(Ok((target, prefs, vault_error))) => {
+            grab_target(&target, &prefs, PICTURE_TIMEOUT).await.map_err(|(error, detail)| match vault_error {
+                Some(vault) => (error, format!("{detail} (vault: {vault})")),
+                None => (error, detail),
+            })
+        }
         Ok(Err(error)) => Err((PictureError::Other, error)),
         Err(error) => Err((PictureError::Other, error.to_string())),
     };
@@ -331,8 +342,19 @@ pub async fn run_round<P, F, G, H>(
             }
             let find = |port: Option<u16>| port.map(|p| answered.iter().any(|&(q, ok)| q == p && ok));
             let state = state_of(find(probe.ssh_port), find(probe.other_port));
-            if let Some(screen) = probe.screen.filter(|_| state != CheckState::Down) {
-                let event = match grab(screen).await {
+            if let Some(screen) = probe.screen {
+                // A machine down keeps its old picture, and the notice at
+                // the end of the round counts it with the others.
+                let picture = match state {
+                    CheckState::Down => Err(PictureError::Down),
+                    // The first session through a VPN or a slow tunnel can
+                    // miss the time of the first picture; one more try.
+                    _ => match grab(screen.clone()).await {
+                        Err(PictureError::NoReply) => grab(screen).await,
+                        picture => picture,
+                    },
+                };
+                let event = match picture {
                     Ok(snapshot) => Event::Screen(probe.id.clone(), snapshot),
                     Err(error) => Event::NoScreen(probe.id.clone(), error),
                 };
@@ -581,7 +603,9 @@ mod tests {
 
     #[test]
     fn preferences_with_the_old_periodic_check_still_load() {
-        let old: Preferences = toml::from_str("auto_reconnect = false\nperiodic_check = true\n").unwrap();
+        let old = toml::from_str::<Preferences>("auto_reconnect = false\nperiodic_check = true\n")
+            .unwrap()
+            .migrated();
         assert_eq!(old, Preferences { auto_reconnect: false, ..Preferences::default() });
     }
 
@@ -626,11 +650,57 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(pictures.len(), 2, "{pictures:?}");
-        assert!(pictures.contains(&"up@7".to_string()) && pictures.contains(&"broken:NoSecret".to_string()));
+        assert_eq!(pictures.len(), 3, "{pictures:?}");
+        for expected in ["up@7", "broken:NoSecret", "down:Down"] {
+            assert!(pictures.contains(&expected.to_string()), "{expected} not in {pictures:?}");
+        }
         let mut asked = grabbed.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, ["broken", "up"]);
+    }
+
+    /// A screen that misses the time of its first picture gets one more
+    /// try, and only one.
+    #[tokio::test]
+    async fn a_screen_late_with_its_picture_gets_one_more_try() {
+        let screen = |id: &str| {
+            let mut connection = named(id, "127.0.0.1");
+            connection.id = id.into();
+            Screen { connection, jump: None, prefs: Preferences::default() }
+        };
+        let probes: Vec<Probe> = ["late", "silent"]
+            .into_iter()
+            .map(|id| Probe { screen: Some(screen(id)), ..probe(id, 22) })
+            .collect();
+        let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counted = Arc::clone(&tries);
+        let grab = move |screen: Screen| {
+            let id = screen.connection.id.clone();
+            let mut tries = counted.lock().unwrap();
+            tries.push(id.clone());
+            let second = tries.iter().filter(|tried| **tried == id).count() == 2;
+            async move {
+                match (id.as_str(), second) {
+                    ("late", true) => Ok(Snapshot { width: 1, height: 1, rgba: vec![0; 4], taken: 9 }),
+                    _ => Err(PictureError::NoReply),
+                }
+            }
+        };
+        let (sender, events) = mpsc::channel();
+        run_round(probes, MAX_PARALLEL, |_, _| async { true }, grab, sender).await;
+        let mut pictures: Vec<String> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Screen(id, snapshot) => Some(format!("{id}@{}", snapshot.taken)),
+                Event::NoScreen(id, error) => Some(format!("{id}:{error:?}")),
+                _ => None,
+            })
+            .collect();
+        pictures.sort();
+        assert_eq!(pictures, ["late@9", "silent:NoReply"]);
+        let mut tries = tries.lock().unwrap().clone();
+        tries.sort();
+        assert_eq!(tries, ["late", "late", "silent", "silent"]);
     }
 
     /// A VNC server of 8x8 that sends one gray picture, without password,
@@ -726,7 +796,11 @@ mod tests {
         let known_hosts = dir.join("known_hosts");
         let secrets = || Secrets { ssh_password: Some(PASSWORD.into()), ..Secrets::default() };
 
-        let ask = Preferences { known_hosts: Some(known_hosts.clone()), ..Preferences::default() };
+        let ask = Preferences {
+            known_hosts: Some(known_hosts.clone()),
+            host_keys: crate::prefs::HostKeys::Ask,
+            ..Preferences::default()
+        };
         let target = Target::from_connection(&connection, &ask, secrets(), None).unwrap();
         let refused = grab_target(&target, &ask, PICTURE_TIMEOUT).await.err().map(|(error, _)| error);
         assert_eq!(refused, Some(PictureError::HostKey));
