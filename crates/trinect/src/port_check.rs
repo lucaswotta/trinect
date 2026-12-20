@@ -581,7 +581,9 @@ mod tests {
 
     #[test]
     fn preferences_with_the_old_periodic_check_still_load() {
-        let old: Preferences = toml::from_str("auto_reconnect = false\nperiodic_check = true\n").unwrap();
+        let old = toml::from_str::<Preferences>("auto_reconnect = false\nperiodic_check = true\n")
+            .unwrap()
+            .migrated();
         assert_eq!(old, Preferences { auto_reconnect: false, ..Preferences::default() });
     }
 
@@ -726,7 +728,11 @@ mod tests {
         let known_hosts = dir.join("known_hosts");
         let secrets = || Secrets { ssh_password: Some(PASSWORD.into()), ..Secrets::default() };
 
-        let ask = Preferences { known_hosts: Some(known_hosts.clone()), ..Preferences::default() };
+        let ask = Preferences {
+            known_hosts: Some(known_hosts.clone()),
+            host_keys: crate::prefs::HostKeys::Ask,
+            ..Preferences::default()
+        };
         let target = Target::from_connection(&connection, &ask, secrets(), None).unwrap();
         let refused = grab_target(&target, &ask, PICTURE_TIMEOUT).await.err().map(|(error, _)| error);
         assert_eq!(refused, Some(PictureError::HostKey));

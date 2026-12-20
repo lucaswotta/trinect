@@ -34,7 +34,7 @@ Não abra issue pública nem discussão sobre a falha antes da versão corrigida
 Contam como falha de segurança, entre outras:
 
 - senha gravada fora do cofre do sistema (no `catalog.toml`, no log, na linha de comando de outro processo);
-- conexão aceita com chave de host desconhecida ou alterada sem o diálogo de confirmação;
+- conexão aceita com chave de host alterada sem o diálogo de confirmação, ou com chave desconhecida quando "Chave de host nova" está em "Perguntar" ou quando é a chave RSA-AES de um servidor VNC;
 - tráfego VNC sem criptografia quando a barra da sessão indica conexão criptografada;
 - servidor SSH, VNC ou SFTP malicioso que consiga travar, ler ou gravar arquivos locais fora do que o usuário pediu.
 

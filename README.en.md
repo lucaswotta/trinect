@@ -46,7 +46,7 @@ The interface is in Brazilian Portuguese and English (Settings > Appearance > La
 ## Security
 
 - Passwords stay in the system vault (Secret Service on Linux, Credential Manager on Windows), never in `catalog.toml` or on the command line.
-- Host keys are accepted on first use and checked on the next connections, in a `known_hosts` of its own. That covers SSH and the RSA-AES key of a VNC server; an unknown or changed key opens a dialog before any password is sent.
+- Host keys are kept in a `known_hosts` of its own and checked on every connection. The SSH key of a host never seen is saved without asking, like OpenSSH's `StrictHostKeyChecking=accept-new`; with "Ask" (Settings > Connection, or per group) a dialog opens first. The RSA-AES key of a VNC server is always asked about on first use. A changed key opens a dialog before any password is sent.
 - By default VNC goes through the SSH tunnel. Without the tunnel, the traffic is encrypted only with VeNCrypt X509 or RSA-AES, and the session bar tells when the connection is encrypted.
 
 Security flaws are reported privately, as [SECURITY.md](SECURITY.md) describes. To build, test and propose changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
