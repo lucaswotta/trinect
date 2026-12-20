@@ -29,6 +29,7 @@ impl Renderer {
     pub fn apply(self, options: &mut eframe::NativeOptions) {
         #[cfg(windows)]
         use eframe::egui_wgpu::wgpu;
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut setup = lean_wgpu_setup();
         match self {
             Self::Wgpu => {
