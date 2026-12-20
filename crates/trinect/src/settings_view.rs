@@ -387,6 +387,19 @@ fn ai_ui(ui: &mut egui::Ui, prefs: &mut Preferences, catalog: &Catalog) {
         ui.ctx().copy_text(command);
     }
     ui.add_space(style::SPACE_4);
+    components::section_title(ui, &t!("mcp-settings-read"));
+    components::note(ui, &t!("mcp-settings-read-hint"));
+    ui.add_space(style::SPACE_2);
+    // Raw lines, blank ones too: a line just opened with Enter stays.
+    let mut read = prefs.mcp.read_commands.join("\n");
+    let edit = egui::TextEdit::multiline(&mut read)
+        .font(egui::FontId::monospace(style::TEXT_MONO))
+        .desired_rows(4)
+        .desired_width(f32::INFINITY);
+    if ui.add(edit).changed() {
+        prefs.mcp.read_commands = read.split('\n').map(str::to_owned).collect();
+    }
+    ui.add_space(style::SPACE_4);
     components::section_title(ui, &t!("mcp-settings-teams"));
     components::note(ui, &t!("mcp-settings-teams-hint"));
     ui.add_space(style::SPACE_2);

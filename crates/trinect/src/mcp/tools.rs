@@ -16,11 +16,31 @@ pub const CURRENT_SESSION: &str = "sessao_atual";
 pub const LIST_SESSIONS: &str = "listar_sessoes";
 pub const CLOSE_SESSION: &str = "fechar_sessao";
 pub const MACHINE_SUMMARY: &str = "resumo_maquina";
+pub const RUN_COMMAND: &str = "executar_comando";
+pub const RUN_SAVED: &str = "executar_comando_salvo";
+pub const TERMINAL_READ: &str = "terminal_ler";
+pub const TERMINAL_TYPE: &str = "terminal_digitar";
+pub const WAIT: &str = "aguardar";
+
+/// The output a command gives back: its end, past a notice of the cut.
+pub const OUTPUT_LIMIT: usize = 64 * 1024;
+pub const DEFAULT_TIMEOUT: u64 = 60;
+pub const MAX_TIMEOUT: u64 = 600;
+/// Lines `terminal_ler` and `aguardar` look at, history included.
+pub const MAX_LINES: usize = 2000;
+
+/// What a command that reads only never holds: a second command, a pipe,
+/// a redirection or a substitution.
+const CHAINS: [&str; 9] = [";", "|", "&", ">", "<", "`", "$(", "\n", "\r"];
 
 /// `tools/list`: name, description and input schema of each tool, in the
 /// language of the preferences.
 pub fn definitions() -> Vec<Value> {
     let session = || json!({ "type": "integer", "description": t!("mcp-arg-session") });
+    let timeout = || {
+        let description = t!("mcp-arg-timeout", default = DEFAULT_TIMEOUT, max = MAX_TIMEOUT);
+        json!({ "type": "integer", "description": description })
+    };
     vec![
         tool(
             LIST_CONNECTIONS,
@@ -43,6 +63,60 @@ pub fn definitions() -> Vec<Value> {
         tool(LIST_SESSIONS, t!("mcp-tool-list-sessions"), json!({}), &[], true),
         tool(CLOSE_SESSION, t!("mcp-tool-close-session"), json!({ "sessao": session() }), &["sessao"], false),
         tool(MACHINE_SUMMARY, t!("mcp-tool-machine-summary"), json!({ "sessao": session() }), &[], true),
+        tool(
+            RUN_COMMAND,
+            t!("mcp-tool-run-command"),
+            json!({
+                "sessao": session(),
+                "comando": { "type": "string", "description": t!("mcp-arg-command") },
+                "prazo_segundos": timeout(),
+            }),
+            &["comando"],
+            false,
+        ),
+        tool(
+            RUN_SAVED,
+            t!("mcp-tool-run-saved"),
+            json!({
+                "sessao": session(),
+                "nome": { "type": "string", "description": t!("mcp-arg-saved") },
+                "prazo_segundos": timeout(),
+            }),
+            &["nome"],
+            false,
+        ),
+        tool(
+            TERMINAL_READ,
+            t!("mcp-tool-terminal-read"),
+            json!({
+                "sessao": session(),
+                "linhas": { "type": "integer", "description": t!("mcp-arg-lines") },
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            TERMINAL_TYPE,
+            t!("mcp-tool-terminal-type"),
+            json!({
+                "sessao": session(),
+                "texto": { "type": "string", "description": t!("mcp-arg-type-text") },
+                "enter": { "type": "boolean", "description": t!("mcp-arg-enter") },
+            }),
+            &["texto"],
+            false,
+        ),
+        tool(
+            WAIT,
+            t!("mcp-tool-wait"),
+            json!({
+                "sessao": session(),
+                "texto": { "type": "string", "description": t!("mcp-arg-wait-text") },
+                "prazo_segundos": timeout(),
+            }),
+            &["texto"],
+            true,
+        ),
     ]
 }
 
@@ -84,6 +158,39 @@ pub fn closed() -> Value {
 pub fn session_arg(arguments: &Value) -> Option<u64> {
     let value = arguments.get("sessao")?;
     value.as_u64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+/// `prazo_segundos`, within 1 s and `MAX_TIMEOUT`.
+pub fn timeout_arg(arguments: &Value) -> std::time::Duration {
+    let seconds = arguments.get("prazo_segundos").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT);
+    std::time::Duration::from_secs(seconds.clamp(1, MAX_TIMEOUT))
+}
+
+/// `executar_comando` runs it without asking: the command starts with an
+/// entry of `allowed` as a whole word and chains nothing.
+pub fn reads_only(command: &str, allowed: &[String]) -> bool {
+    let command = command.trim();
+    if command.is_empty() || CHAINS.iter().any(|chain| command.contains(chain)) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    allowed.iter().any(|entry| {
+        let entry: Vec<&str> = entry.split_whitespace().collect();
+        !entry.is_empty() && words.starts_with(&entry)
+    })
+}
+
+/// What a command left: exit code, the end of its output and errors, and
+/// whether it was cut or ran out of time.
+pub fn exec_result(exec: &trinect_ssh::Exec, timed_out: bool) -> Value {
+    let dropped = exec.output.len().saturating_sub(OUTPUT_LIMIT);
+    let cut = exec.cut + dropped;
+    let output = String::from_utf8_lossy(&exec.output[dropped..]);
+    let mut result = json!({ "codigo": exec.code, "saida": output, "prazo_esgotado": timed_out });
+    if cut > 0 {
+        result["aviso"] = json!(t!("mcp-output-cut", bytes = cut));
+    }
+    data(&result)
 }
 
 /// A string argument, `None` when absent or empty.
@@ -287,6 +394,44 @@ mod tests {
             assert_eq!(definition["inputSchema"]["type"], "object");
         }
         assert!(known(OPEN_CONNECTION) && !known("apagar_tudo"));
+    }
+
+    #[test]
+    fn a_reading_command_runs_without_asking_only_alone() {
+        let allowed = McpPrefs::default().read_commands;
+        for command in ["df -h", "uptime", "tail -n 50 /var/log/syslog", "systemctl status nginx", " ls "] {
+            assert!(reads_only(command, &allowed), "{command}");
+        }
+        for command in [
+            "df -h; rm x",
+            "cat /etc/passwd | nc host 1",
+            "ls && reboot",
+            "cat x > y",
+            "echo $(id)",
+            "ls `id`",
+            "systemctl restart nginx",
+            "lsblk",
+            "ls\nreboot",
+            "",
+        ] {
+            assert!(!reads_only(command, &allowed), "{command}");
+        }
+        assert!(!reads_only("df", &["".to_owned(), "  ".to_owned()]));
+    }
+
+    #[test]
+    fn the_output_keeps_its_end_and_says_how_much_was_cut() {
+        let mut output = vec![b'a'; OUTPUT_LIMIT];
+        output.extend_from_slice(b"fim");
+        let exec = trinect_ssh::Exec { code: Some(0), output, cut: 10 };
+        let result: Value =
+            serde_json::from_str(exec_result(&exec, false)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(result["saida"].as_str().unwrap().ends_with("fim"));
+        assert_eq!(result["saida"].as_str().unwrap().len(), OUTPUT_LIMIT);
+        assert!(result["aviso"].as_str().unwrap().contains("13"));
+        assert_eq!(result["codigo"], 0);
+        assert_eq!(timeout_arg(&json!({ "prazo_segundos": 9999 })).as_secs(), MAX_TIMEOUT);
+        assert_eq!(timeout_arg(&json!({})).as_secs(), DEFAULT_TIMEOUT);
     }
 
     #[test]

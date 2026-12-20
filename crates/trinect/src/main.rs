@@ -709,6 +709,12 @@ struct Trinect {
     mcp_clients: BTreeMap<mcp::channel::ClientId, String>,
     /// The tabs `abrir_conexao` waits on.
     mcp_waits: Vec<mcp::OpenWait>,
+    /// `aguardar` calls looking at a terminal.
+    mcp_text_waits: Vec<mcp::TextWait>,
+    /// Commands and typing waiting for Permitir, one question at a time.
+    mcp_asks: VecDeque<mcp::Ask>,
+    /// Tabs where the user allowed the AI's commands for the session.
+    mcp_session_allowed: std::collections::HashSet<TabId>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -881,6 +887,9 @@ impl Trinect {
             mcp_failed: false,
             mcp_clients: BTreeMap::new(),
             mcp_waits: Vec::new(),
+            mcp_text_waits: Vec::new(),
+            mcp_asks: VecDeque::new(),
+            mcp_session_allowed: Default::default(),
             confirm_delete: None,
             walls: Vec::new(),
             wall_shown: None,
@@ -5006,6 +5015,7 @@ impl eframe::App for Trinect {
         // After the windows too: a tab moved out keeps its SFTP column.
         self.save_sftp_pin();
         self.dialogs_ui(&ctx);
+        self.mcp_ask_ui(&ctx);
         window_chrome::resize_edges(&ctx);
         if let Some(click) = click {
             self.tab_click(&ctx, click);

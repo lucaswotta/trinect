@@ -15,7 +15,7 @@ pub mod channel;
 pub mod server;
 pub mod tools;
 
-pub(crate) use app::OpenWait;
+pub(crate) use app::{Ask, OpenWait, TextWait};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 

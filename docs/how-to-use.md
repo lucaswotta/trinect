@@ -170,3 +170,7 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | `sessao_atual` | The tab in front: connection, services, state, notes, tags and group. For "look at this machine" without an IP or name. |
 | `listar_sessoes` / `fechar_sessao` | Open tabs with the state of SSH, SFTP and VNC; closes a tab by its number. |
 | `resumo_maquina` | Host, uptime and disk of the session's machine. |
+| `executar_comando` | Runs a command on an SSH channel of its own, outside the user's terminal, and returns output, errors and exit code (up to 64 KB, the end; 60 s by default, up to 600 s). Reading commands from the list in Settings > AI (MCP) (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), without `;`, `\|`, `&`, `>`, `<`, backtick, `$(` or a line break, run at once. The others ask for Allow, showing the machine, the exact command and its dangerous words; "Allow for this session" lets the next ones through when they have no dangerous word or `sudo`. |
+| `executar_comando_salvo` | Runs a Saved command of the connection, with its variables filled in. Only those marked to confirm and those with `sudo` or a dangerous word ask for Allow. |
+| `terminal_ler` / `terminal_digitar` | Reads the text of the tab's terminal; types in it (asks for Allow). |
+| `aguardar` | Waits for a text to show up in the terminal, up to a time limit. |
