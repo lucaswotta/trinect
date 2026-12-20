@@ -393,6 +393,10 @@ impl WallView {
         cost_kb(self.tiles.len(), self.rate)
     }
 
+    pub fn rate(&self) -> WallRate {
+        self.rate
+    }
+
     pub fn summary(&self) -> String {
         let count = |wanted| self.tiles.iter().filter(|tile| tile.cell_state() == wanted).count();
         let mut parts = vec![
@@ -1103,6 +1107,8 @@ pub struct Destination {
     pub name: String,
     /// Screens already on it.
     pub len: usize,
+    /// The rate its screens run at, which the added ones take.
+    pub rate: WallRate,
 }
 
 pub struct WallAsk {
@@ -1117,7 +1123,11 @@ pub struct WallAsk {
     /// The number of the wall picked among `destinations`; `None` opens a
     /// new wall.
     pub target: Option<usize>,
+    /// The rate of the wall the screens go to: the one picked for a new
+    /// wall, or the open wall's own.
     pub rate: WallRate,
+    /// The rate picked for a new wall, kept while an open one is picked.
+    new_rate: WallRate,
     /// Narrows the list by name, host or tag.
     pub filter: String,
     /// The row a Shift+click checks or unchecks from.
@@ -1145,6 +1155,7 @@ impl WallAsk {
             destinations: Vec::new(),
             target: None,
             rate,
+            new_rate: rate,
             filter: String::new(),
             anchor: None,
             limited: false,
@@ -1161,9 +1172,13 @@ impl WallAsk {
     /// Where the screens go; the first ones that fit there come checked,
     /// unless they were down. A wall not among the destinations is a new one.
     fn pick(&mut self, target: Option<usize>) {
+        if self.target.is_none() {
+            self.new_rate = self.rate;
+        }
         let wall = target.and_then(|number| self.destinations.iter().find(|wall| wall.number == number));
         self.target = wall.map(|wall| wall.number);
         self.existing = wall.map(|wall| wall.len);
+        self.rate = wall.map_or(self.new_rate, |wall| wall.rate);
         let room = WALL_MAX - self.existing.unwrap_or(0);
         for (index, candidate) in self.candidates.iter_mut().enumerate() {
             candidate.checked = index < room && candidate.down.is_none();
@@ -1581,18 +1596,23 @@ mod tests {
     #[test]
     fn the_screens_go_to_a_new_wall_or_an_open_one_with_room() {
         let walls = vec![
-            Destination { number: 1, name: "Mural 1".into(), len: WALL_MAX - 2 },
-            Destination { number: 3, name: "Mural 3".into(), len: 4 },
+            Destination { number: 1, name: "Mural 1".into(), len: WALL_MAX - 2, rate: WallRate::Two },
+            Destination { number: 3, name: "Mural 3".into(), len: 4, rate: WallRate::Half },
         ];
         let candidates = (0..10).map(|index| candidate(index, false)).collect();
-        let mut ask = WallAsk::new(candidates, 0, None, WallRate::One).toward(walls, Some(1));
+        let mut ask = WallAsk::new(candidates, 0, None, WallRate::Five).toward(walls, Some(1));
         assert_eq!((ask.target, ask.existing), (Some(1), Some(WALL_MAX - 2)));
         assert_eq!(ask.checked(), ids(0..2));
+        // The cost line counts what the open wall runs at, not the rate
+        // offered for a new one.
+        assert_eq!(ask.rate, WallRate::Two);
         ask.pick(Some(3));
         assert_eq!(ask.checked().len(), 8);
+        assert_eq!(ask.rate, WallRate::Half);
         ask.pick(None);
         assert_eq!((ask.target, ask.existing), (None, None));
         assert_eq!(ask.checked().len(), 10);
+        assert_eq!(ask.rate, WallRate::Five);
         // A wall that is not among the destinations opens a new one.
         ask.pick(Some(2));
         assert_eq!(ask.target, None);
