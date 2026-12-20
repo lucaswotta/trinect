@@ -28,6 +28,7 @@ mod link;
 mod local_vault;
 mod logging;
 mod machine_summary;
+mod mcp;
 mod menu;
 mod migrate;
 mod multi_run;
@@ -115,6 +116,11 @@ const EXPORT_FILE: &str = "trinect-catalogo.toml";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before the console is attached: the AI client gives its own pipes
+    // as standard input and output.
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return mcp::server::run();
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     if !args.is_empty() {
         // Without a console of its own the app writes the version and the
@@ -695,6 +701,12 @@ struct Trinect {
     quick_tab: Option<TabId>,
     /// The command lines of later starts of the app, handed to this one.
     incoming: Option<single_instance::Incoming>,
+    /// The channel of `trinect mcp`, open while MCP is on.
+    mcp: Option<mcp::channel::Listener>,
+    /// The channel did not open; tried again when MCP is turned on again.
+    mcp_failed: bool,
+    /// The AI clients connected, by the name each gave.
+    mcp_clients: BTreeMap<mcp::channel::ClientId, String>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -863,6 +875,9 @@ impl Trinect {
             service_help: None,
             quick_tab: None,
             incoming: None,
+            mcp: None,
+            mcp_failed: false,
+            mcp_clients: BTreeMap::new(),
             confirm_delete: None,
             walls: Vec::new(),
             wall_shown: None,
@@ -4950,6 +4965,7 @@ impl eframe::App for Trinect {
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
         self.open_handed(&ctx);
+        self.mcp_tick(&ctx);
         self.pump_open_queue(&ctx);
         self.poll_ports(&ctx);
         // The catalog and the sidebar beside a session both open groups.
@@ -4974,6 +4990,7 @@ impl eframe::App for Trinect {
         self.update_tick(&ctx);
 
         self.status_bar(ui);
+        self.mcp_banner(ui);
         let mut click = None;
         let wall = self.shown_wall().map(|wall| wall.number);
         match self.sessions.active() {
