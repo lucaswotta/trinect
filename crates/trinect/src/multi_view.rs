@@ -15,7 +15,7 @@ use crate::components;
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::multi_run::{self, Failure, MachineRun, Order, Plan, RunState, Runs};
-use crate::prefs::Preferences;
+use crate::prefs::{HostKeys, Preferences};
 use crate::style;
 use crate::target::{Jump, Secrets, Target};
 
@@ -91,6 +91,9 @@ pub struct MultiWizard {
     groups: Vec<String>,
     /// Filters the list of groups by name.
     group_filter: String,
+    /// Records the host keys never seen of this run's machines without
+    /// asking, as "Aceitar e gravar" does, for this run only.
+    trust_new_keys: bool,
 }
 
 /// The groups with a connection with SSH, `""` first when a connection is
@@ -171,6 +174,7 @@ impl MultiWizard {
             show_all: false,
             groups: Vec::new(),
             group_filter: String::new(),
+            trust_new_keys: false,
         };
         if let Source::Groups(groups) = &wizard.source {
             wizard.groups = groups.clone();
@@ -252,7 +256,7 @@ impl MultiWizard {
                         match self.step {
                             1 => self.targets_ui(ui, catalog, sessions),
                             2 => self.command_ui(ui, catalog, runtime),
-                            3 => self.review_ui(ui, catalog),
+                            3 => self.review_ui(ui, catalog, prefs),
                             _ => {
                                 if let Some(notice) = self.result_ui(ui, prefs, runtime, prompt) {
                                     action = Some(notice);
@@ -399,10 +403,22 @@ impl MultiWizard {
         let machines = Arc::new(machines);
         self.abandoned = watch::Sender::new(false);
         let prompt = withdrawn_on(prompt.clone(), self.abandoned.subscribe());
-        let (command, prefs) = (self.asked().trim().to_string(), prefs.clone());
+        let (command, mut prefs) = (self.asked().trim().to_string(), prefs.clone());
+        let trust_new_keys = self.trust_new_keys;
+        if trust_new_keys {
+            prefs.host_keys = HostKeys::AcceptNew;
+        }
         let fetch_to = self.fetch.then(|| self.fetch_to.lock().expect("fetch folder lock poisoned").clone());
         let login = move |index: usize, output| {
-            let (connection, jump) = machines[index].clone();
+            let (mut connection, mut jump) = machines[index].clone();
+            // The choice of this run goes over that of the groups too; a
+            // changed key is still refused.
+            if trust_new_keys {
+                connection.group_host_keys = None;
+                if let Some(jump) = jump.as_mut() {
+                    jump.host_keys = None;
+                }
+            }
             // Each machine gets its own `{host}`, `{nome}` and tags, in a
             // command or in the path of a download.
             let command =
@@ -761,7 +777,7 @@ impl MultiWizard {
         components::note(ui, &t!("multi-fetch-layout"));
     }
 
-    fn review_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+    fn review_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, prefs: &Preferences) {
         let theme = crate::theme::current(ui.ctx());
         let targets = self.targets(catalog);
         let count = targets.len();
@@ -854,6 +870,16 @@ impl MultiWizard {
                 };
                 components::note(ui, &hint);
                 ui.end_row();
+                // Only where some machine would still ask: with "Aceitar e
+                // gravar" in force the box would change nothing.
+                if asks_host_keys(&targets, prefs) {
+                    ui.label("");
+                    ui.checkbox(&mut self.trust_new_keys, t!("multi-trust-new-keys"));
+                    ui.end_row();
+                    ui.label("");
+                    components::note(ui, &t!("multi-trust-new-keys-hint"));
+                    ui.end_row();
+                }
                 // A download has its own, longer limit: a log of the day
                 // can take minutes on a slow link.
                 if !self.fetch {
@@ -1058,6 +1084,12 @@ fn by_group<'a>(targets: &[&'a Connection]) -> Vec<(&'a str, Vec<&'a str>)> {
         }
     }
     groups
+}
+
+/// Whether a machine of the run would ask about a host key never seen,
+/// under the preference and the "Chave de host nova" of its group.
+fn asks_host_keys(targets: &[&Connection], prefs: &Preferences) -> bool {
+    targets.iter().any(|c| !HostKeys::accept_new(prefs.host_keys, c.group_host_keys))
 }
 
 /// "root", or "root (2), ops (1)" when the logins differ.
@@ -1603,5 +1635,17 @@ mod tests {
         assert_eq!(ssh_groups(&catalog), ["", "Loja 202", "Loja 202/Caixas", "Loja 203", "Loja 204"]);
         let everything = MultiWizard::new(Source::Groups(ssh_groups(&catalog)), None, &catalog, &[]);
         assert_eq!(everything.picked.len(), 5);
+    }
+
+    #[test]
+    fn the_run_offers_to_trust_new_keys_only_where_one_would_ask() {
+        let mut asking = Connection::new();
+        asking.group_host_keys = Some(HostKeys::Ask);
+        let plain = Connection::new();
+        let accept = Preferences { host_keys: HostKeys::AcceptNew, ..Preferences::default() };
+        let ask = Preferences { host_keys: HostKeys::Ask, ..Preferences::default() };
+        assert!(!asks_host_keys(&[&plain], &accept));
+        assert!(asks_host_keys(&[&plain, &asking], &accept));
+        assert!(asks_host_keys(&[&plain], &ask));
     }
 }

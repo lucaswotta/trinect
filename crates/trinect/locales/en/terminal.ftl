@@ -84,6 +84,8 @@ multi-review-on = {" "}on{" "}
 multi-review-names-more = { $names } and { $count } more
 multi-review-show-all = See all
 multi-review-hide-all = Hide the list
+multi-trust-new-keys = Accept and record the host keys of machines never reached, for this run only
+multi-trust-new-keys-hint = The "New host key" setting does not change. Each recorded key goes to the log; a key that differs from the recorded one still blocks.
 multi-machines = { $count ->
     [one] 1 machine
    *[other] { $count } machines

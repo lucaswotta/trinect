@@ -59,6 +59,7 @@ app-host-key-title = Unknown host key
 app-host-key-first = {"First "}{ $protocol }{" connection to "}
 app-host-key-algorithm = . { $algorithm } key:
 app-host-key-check = Check the fingerprint with whoever runs the host before trusting it. When in doubt, cancel.
+app-host-key-trust-all = Trust all { $count } waiting
 app-host-key-trust = Trust and connect
 app-key-changed-title = The host key of { $name } changed
 app-key-changed-blocked = {"Connection blocked. "}
