@@ -135,10 +135,6 @@ fn main() -> ExitCode {
     // read here once more; a file that cannot be read keeps the default.
     let verbose_log =
         config_dir().is_some_and(|dir| Preferences::load(&dir.join(PREFERENCES_FILE)).0.verbose_log);
-    logging::init(verbose_log);
-    for failed in &migration.failed {
-        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
-    }
     // Without the copy the new folder would start empty and the next start
     // would no longer copy the old one, so nothing is saved this time.
     let config_dir = config_dir().filter(|dir| !migration.failed_into(dir));
@@ -146,7 +142,6 @@ fn main() -> ExitCode {
     // language of the preferences.
     if let Some(dir) = &config_dir {
         i18n::set_locale(i18n::Locale::of(Preferences::load(&dir.join(PREFERENCES_FILE)).0.language));
-        local_vault::init(dir);
     }
     let quick = if args.is_empty() {
         None
@@ -166,6 +161,18 @@ fn main() -> ExitCode {
         single_instance::Start::First(incoming) => Some(incoming),
         single_instance::Start::Alone => None,
     };
+    // Only now: opening the log turns the earlier files over, which a start
+    // that hands its command line on would do to the running instance.
+    logging::init(verbose_log);
+    if incoming.is_none() {
+        log::warn!("instance.alone");
+    }
+    for failed in &migration.failed {
+        log::error!("{} -> {}: {}", failed.from.display(), failed.to.display(), failed.error);
+    }
+    if let Some(dir) = &config_dir {
+        local_vault::init(dir);
+    }
     // Taken by the first renderer that gets as far as creating the app; a
     // renderer that fails before that leaves it for the next one.
     let startup = Cell::new(Some((runtime, config_dir, quick, incoming)));
