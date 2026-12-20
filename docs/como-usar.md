@@ -171,6 +171,6 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | `listar_sessoes` / `fechar_sessao` | Abas abertas com o estado de SSH, SFTP e VNC; fecha uma aba pelo número. |
 | `resumo_maquina` | Host, tempo ligada e disco da máquina da sessão. |
 | `executar_comando` | Roda um comando num canal SSH próprio, fora do terminal do usuário, e devolve saída, erro e código de saída (até 64 KB, o fim; prazo padrão de 60 s, até 600 s). Comandos de leitura da lista em Configurações > IA (MCP) (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), sem `;`, `\|`, `&`, `>`, `<`, crase, `$(` nem quebra de linha, rodam direto. Os demais pedem Permitir, com a máquina, o comando exato e as palavras perigosas; "Permitir nesta sessão" libera os seguintes sem palavra perigosa nem `sudo`. |
-| `executar_comando_salvo` | Roda um Comando salvo da conexão, com as variáveis preenchidas. Pede Permitir só os marcados para confirmar e os com `sudo` ou palavra perigosa. |
+| `executar_comando_salvo` | Roda um Comando salvo da conexão, com as variáveis preenchidas, pela mesma regra de `executar_comando`; os marcados para confirmar pedem Permitir sempre. |
 | `terminal_ler` / `terminal_digitar` | Lê o texto do terminal da aba; digita nele (pede Permitir). |
 | `aguardar` | Espera um texto aparecer no terminal, até um prazo. |
