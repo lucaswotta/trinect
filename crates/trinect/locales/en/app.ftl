@@ -78,7 +78,6 @@ app-forget-key-title = Remove the old key
 app-forget-key-only = Remove it only if whoever runs { $name } confirmed the key changed.
 app-forget-key-type = Type the host
 app-forget-key-done = Old key of { $name } removed. On connecting, check the new one.
-app-new-window-failed = new window not opened: { $error }
 app-grab-full = full capture
 app-grab-none = no capture of system shortcuts
 app-grab-release = { $capture }, { $key } releases the keyboard

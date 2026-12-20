@@ -47,6 +47,7 @@ mod sftp;
 mod shortcuts;
 mod shortcuts_view;
 mod shown;
+mod single_instance;
 mod snapshot;
 mod ssh_import_view;
 mod style;
@@ -150,7 +151,7 @@ fn main() -> ExitCode {
     let quick = if args.is_empty() {
         None
     } else {
-        match ConnectForm::from_args(args) {
+        match ConnectForm::from_args(args.clone()) {
             Ok(parsed) => Some(parsed),
             Err(message) => {
                 eprintln!("{message}\n{}", form::usage());
@@ -158,9 +159,16 @@ fn main() -> ExitCode {
             }
         }
     };
+    // After the arguments are checked, so a mistyped command line gets its
+    // error here instead of reaching the window already open.
+    let incoming = match single_instance::claim(&args, runtime.handle()) {
+        single_instance::Start::Handed => return ExitCode::SUCCESS,
+        single_instance::Start::First(incoming) => Some(incoming),
+        single_instance::Start::Alone => None,
+    };
     // Taken by the first renderer that gets as far as creating the app; a
     // renderer that fails before that leaves it for the next one.
-    let startup = Cell::new(Some((runtime, config_dir, quick)));
+    let startup = Cell::new(Some((runtime, config_dir, quick, incoming)));
     let mut last_error = String::new();
     for &attempt in renderer::ORDER {
         let mut options = native_options();
@@ -170,9 +178,14 @@ fn main() -> ExitCode {
                 "Trinect",
                 options,
                 Box::new(|cc| {
-                    let (runtime, config_dir, quick) = startup.take().expect("the app is created once");
+                    let (runtime, config_dir, quick, incoming) =
+                        startup.take().expect("the app is created once");
                     log::info!("renderer: {}", renderer::describe(cc));
                     let mut app = Trinect::new(runtime, config_dir);
+                    if let Some(incoming) = &incoming {
+                        incoming.attach(cc);
+                    }
+                    app.incoming = incoming;
                     app.report_migration(&migration);
                     style::apply(&cc.egui_ctx);
                     app.sync_theme(&cc.egui_ctx);
@@ -650,6 +663,8 @@ struct Trinect {
     /// connecting, or the failed one it opens again. The dialog stays open
     /// until the tab connects, or fails for another cause than the login.
     quick_tab: Option<TabId>,
+    /// The command lines of later starts of the app, handed to this one.
+    incoming: Option<single_instance::Incoming>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -818,6 +833,7 @@ impl Trinect {
             opener: None,
             service_help: None,
             quick_tab: None,
+            incoming: None,
             confirm_delete: None,
             wall: None,
             wall_shown: false,
@@ -1076,6 +1092,36 @@ impl Trinect {
             let _ = tx.send(Message::Vault(work()));
             ctx.request_repaint();
         });
+    }
+
+    /// Another start of the app brought its command line here: the window
+    /// comes forward, and an address opens as a quick connection.
+    fn open_handed(&mut self, ctx: &egui::Context) {
+        let Some(incoming) = &self.incoming else { return };
+        let handed: Vec<_> = std::iter::from_fn(|| incoming.try_recv()).collect();
+        for args in handed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if !args.is_empty() {
+                self.open_args(ctx, args);
+            }
+        }
+    }
+
+    /// A command line as at start: the quick connection dialog, connecting
+    /// at once when it names an address. A new tab, never the failed one
+    /// the dialog last came back from.
+    fn open_args(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        match ConnectForm::from_args(args) {
+            Ok((form, connect_now)) => {
+                self.quick_tab = None;
+                self.quick = Some(form);
+                if connect_now {
+                    self.start_quick_connect(ctx);
+                }
+            }
+            Err(message) => self.notices.error(message, Instant::now()),
+        }
     }
 
     fn start_quick_connect(&mut self, ctx: &egui::Context) {
@@ -4120,8 +4166,8 @@ impl Trinect {
         }
         match action {
             Some(terminal::Action::QuickConnect(target)) => {
-                if let Err(error) = quick_connect_window(&target) {
-                    self.notices.error(error, Instant::now());
+                if let Some(args) = quick_connect_args(&target) {
+                    self.open_args(&ctx, args);
                 }
             }
             Some(terminal::Action::ConfirmSaved(command)) => {
@@ -4782,6 +4828,7 @@ impl eframe::App for Trinect {
         self.check_tick(&ctx);
         let focused = ctx.memory(|memory| memory.focused());
         self.handle_messages(&ctx);
+        self.open_handed(&ctx);
         self.pump_open_queue(&ctx);
         self.poll_ports(&ctx);
         // The catalog and the sidebar beside a session both open groups.
@@ -5283,18 +5330,18 @@ fn prefs_pending(prefs: &Preferences, saved: &Preferences, failed: Option<&Prefe
 
 /// Opens a host clicked in the terminal as a quick connection in a new
 /// Trinect window, leaving this session as it is.
-fn quick_connect_window(target: &terminal::links::Target) -> Result<(), String> {
-    let terminal::links::Target::Host { user, host, port } = target else { return Ok(()) };
-    let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+/// The command line that opens a host clicked in the terminal.
+fn quick_connect_args(target: &terminal::links::Target) -> Option<Vec<String>> {
+    let terminal::links::Target::Host { user, host, port } = target else { return None };
+    let mut args = Vec::new();
     if let Some(user) = user {
-        command.args(["--ssh", user]);
+        args.extend(["--ssh".to_owned(), user.clone()]);
     }
-    let address = match port {
+    args.push(match port {
         Some(port) => format!("{host}::{port}"),
         None => host.clone(),
-    };
-    command.arg(address);
-    command.spawn().map(drop).map_err(|error| t!("app-new-window-failed", error = error.to_string()))
+    });
+    Some(args)
 }
 
 /// The VNC route of a catalog connection for the session header: through
