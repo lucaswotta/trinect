@@ -87,6 +87,11 @@ pub struct VncView {
     /// Shared with the session task, which repaints on a new frame only
     /// while this view is drawn.
     pub shown: Shown,
+    /// The user clicked, scrolled or typed on the screen since the AI's
+    /// task last looked: that pauses the task.
+    pub user_acted: bool,
+    /// An AI task controls the screen: a border goes around it.
+    pub ai_control: bool,
 }
 
 impl VncView {
@@ -120,6 +125,8 @@ impl VncView {
             was_focused: false,
             window_was_focused: false,
             shown: Shown::default(),
+            user_acted: false,
+            ai_control: false,
         }
     }
 
@@ -157,7 +164,8 @@ impl VncView {
         self.sync_texture(ui.ctx(), session);
         self.sync_cursor(ui.ctx(), session);
         // Black in every theme around the remote screen, as `.viewport` of the mockup.
-        ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::BLACK);
+        let viewport = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(viewport, 0.0, Color32::BLACK);
         let Some(texture) = &self.texture else { return };
         let (texture_id, desktop) = (texture.id(), self.desktop);
         let area = visible_area(&self.screens, self.monitor, desktop);
@@ -183,6 +191,11 @@ impl VncView {
             self.handle_input(ui, &response, rect, area, session)
         };
 
+        if self.ai_control {
+            let color = crate::theme::current(ui.ctx()).accent_fill.color32();
+            let stroke = egui::Stroke::new(3.0, color);
+            ui.painter().rect_stroke(viewport, 0.0, stroke, egui::StrokeKind::Inside);
+        }
         let window_focused = ui.input(|input| input.focused);
         grab.set_active(focused && window_focused);
         for (keysym, down) in grab.take_keys() {
@@ -295,6 +308,7 @@ impl VncView {
                 let at = to_remote(*pos, rect, area);
                 if *pressed && at.is_some() {
                     self.buttons |= bit;
+                    self.user_acted = true;
                 } else if !*pressed && self.buttons & bit != 0 {
                     self.buttons &= !bit;
                 } else {
@@ -320,6 +334,7 @@ impl VncView {
                         && delta.y != 0.0
                     {
                         let wheel = if delta.y > 0.0 { WHEEL_UP } else { WHEEL_DOWN };
+                        self.user_acted = true;
                         session.send(Input::Pointer { x: pos.0, y: pos.1, buttons: buttons | wheel });
                         session.send(Input::Pointer { x: pos.0, y: pos.1, buttons });
                     }
@@ -363,6 +378,7 @@ impl VncView {
                     }
                 }
                 egui::Event::Key { key, pressed, modifiers, .. } => {
+                    self.user_acted |= pressed;
                     self.sync_modifiers(session, modifiers);
                     if key == Key::V {
                         self.v_seen = pressed;
@@ -379,6 +395,7 @@ impl VncView {
                     }
                 }
                 egui::Event::Text(text) => {
+                    self.user_acted = true;
                     for c in text.chars() {
                         tap(session, keysym::from_char(c));
                     }
@@ -737,6 +754,13 @@ mod tests {
     }
 
     const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+    /// A task of the AI on the screen pauses when the user clicks it.
+    #[test]
+    fn a_click_on_the_screen_marks_that_the_user_acted() {
+        assert!(run_view(false, Vec::new, vec![]).1.user_acted);
+        assert!(!run_view(true, Vec::new, vec![]).1.user_acted, "view only sends nothing");
+    }
 
     #[test]
     fn view_only_sends_no_input() {

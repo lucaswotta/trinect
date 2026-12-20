@@ -13,10 +13,12 @@
 mod app;
 pub mod channel;
 mod files;
+mod screen;
 pub mod server;
 pub mod tools;
 
 pub(crate) use app::{Ask, OpenWait, TextWait};
+pub(crate) use screen::{Grant as ScreenGrant, Task};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 

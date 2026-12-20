@@ -177,3 +177,12 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | `listar_arquivos` / `ler_arquivo` | Lista uma pasta por SFTP; lê o fim de um arquivo de texto (`.gz` descompactado no servidor). |
 | `baixar_arquivo` | Copia um arquivo para este computador, por padrão para Downloads, sem gravar por cima de outro. |
 | `enviar_arquivo` / `renomear_arquivo` / `apagar_arquivo` | Envia, renomeia ou move e apaga na máquina (pedem Permitir; apagar pede sempre). |
+| `liberar_tela` | Pede acesso à tela (VNC) da sessão: "Deseja liberar o acesso à tela de <máquina> para <cliente>?". Sem a tela aberta na aba, ela abre numa aba nova, só com VNC. A liberação vale até a aba fechar. |
+| `tela_capturar` | Imagem da tela liberada, reduzida a 1280 pixels de largura por padrão, no máximo uma por segundo por aba. |
+| `tela_clicar` / `tela_arrastar` / `tela_rolar` | Mouse, nas coordenadas da última imagem. |
+| `tela_digitar` / `tela_tecla` | Texto e combinações (Enter, F1 a F24, Ctrl+Alt+Del, Alt+Tab). |
+| `iniciar_tarefa` / `concluir_tarefa` | Pede a liberação de uma tarefa com descrição e o que ela usa (tela, comandos, arquivos); encerra com um resumo. |
+
+Ver e controlar telas é uma opção à parte em Configurações > IA (MCP), desligada por padrão: a tela pode mostrar dados pessoais de clientes, e a imagem vai ao provedor da IA. Ligada, cada tela ainda pede liberação, e cada clique ou tecla da IA pede Permitir. Tela em "Só ver" recusa o mouse e o teclado da IA.
+
+Uma tarefa liberada deixa a IA usar o que ela pediu (tela, comandos, arquivos) sem novas perguntas naquela aba, até `concluir_tarefa`, até o prazo de Configurações > IA (MCP) (15 minutos por padrão) ou até Interromper, na faixa do topo. Comando com palavra perigosa ou `sudo` continua pedindo Permitir. Com a IA no controle, a tela ganha uma borda; um clique ou tecla do usuário na tela pausa a tarefa até Continuar.

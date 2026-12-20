@@ -177,3 +177,12 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | `listar_arquivos` / `ler_arquivo` | Lists a folder over SFTP; reads the end of a text file (`.gz` decompressed on the server). |
 | `baixar_arquivo` | Copies a file to this computer, to Downloads by default, never over another file. |
 | `enviar_arquivo` / `renomear_arquivo` / `apagar_arquivo` | Uploads, renames or moves and deletes on the machine (ask for Allow; deleting always asks). |
+| `liberar_tela` | Asks for access to the session's screen (VNC): "Let <client> access the screen of <machine>?". Without the screen open in the tab, it opens in a new tab with VNC only. Access lasts until the tab closes. |
+| `tela_capturar` | Image of the screen let in, shrunk to 1280 pixels wide by default, at most one a second per tab. |
+| `tela_clicar` / `tela_arrastar` / `tela_rolar` | Mouse, in coordinates of the last image. |
+| `tela_digitar` / `tela_tecla` | Text and combinations (Enter, F1 to F24, Ctrl+Alt+Del, Alt+Tab). |
+| `iniciar_tarefa` / `concluir_tarefa` | Asks to let in a task with a description and what it uses (screen, commands, files); ends it with a summary. |
+
+Seeing and controlling screens is a setting of its own under Settings > AI (MCP), off by default: a screen can show customers' personal data, and the image goes to the AI's provider. With it on, each screen still asks to be let in, and each click or key of the AI asks for Allow. A screen in "View only" refuses the AI's mouse and keyboard.
+
+A task let in lets the AI use what it asked for (screen, commands, files) without further questions on that tab, until `concluir_tarefa`, the time limit under Settings > AI (MCP) (15 minutes by default) or Stop, in the bar at the top. A command with a dangerous word or `sudo` still asks for Allow. With the AI in control, the screen gets a border; a click or key of the user on the screen pauses the task until Resume.

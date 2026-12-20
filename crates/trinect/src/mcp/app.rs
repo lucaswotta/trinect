@@ -3,6 +3,7 @@
 //! client is connected.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -11,7 +12,7 @@ use tokio::sync::oneshot;
 
 use std::path::PathBuf;
 
-use super::{channel, files, tools};
+use super::{channel, files, screen, tools};
 use crate::catalog::Services;
 use crate::catalog_list::QuickTarget;
 use crate::form::{ConnectForm, Kind};
@@ -46,6 +47,16 @@ enum Action {
         text: String,
         enter: bool,
     },
+    /// The mouse or keyboard on the screen of the tab.
+    Screen(screen::Control),
+    /// `liberar_tela` on a tab whose screen is open.
+    SeeScreen,
+    /// `liberar_tela` on a tab without the screen: it opens in a tab of
+    /// its own, with VNC only.
+    OpenScreen {
+        connection: String,
+    },
+    Task(screen::Task),
 }
 
 /// `aguardar`: the text looked for in the terminal of a tab.
@@ -71,6 +82,7 @@ impl Trinect {
             self.mcp = None;
             self.mcp_failed = false;
             self.mcp_clients.clear();
+            self.mcp_tasks.clear();
             return;
         }
         if self.mcp.is_none() && !self.mcp_failed {
@@ -96,12 +108,17 @@ impl Trinect {
                 channel::Event::Gone(client) => {
                     log::info!("mcp.gone {client}");
                     self.mcp_clients.remove(&client);
+                    // Nobody is left to carry a task on.
+                    if self.mcp_clients.is_empty() {
+                        self.mcp_tasks.clear();
+                    }
                 }
                 channel::Event::Call(client, call) => self.mcp_call(ctx, client, call),
             }
         }
         self.mcp_answer_opened(ctx);
         self.mcp_answer_waits(ctx);
+        self.mcp_screen_tick();
     }
 
     /// Runs a tool for an AI client; the call is answered here or by what
@@ -151,7 +168,7 @@ impl Trinect {
             }
             tools::RUN_COMMAND | tools::RUN_SAVED | tools::TERMINAL_TYPE => {
                 match self.mcp_action(&tool, &arguments) {
-                    Ok((tab, action)) => return self.mcp_ask_or_do(client, tab, action, reply),
+                    Ok((tab, action)) => return self.mcp_ask_or_do(ctx, client, tab, action, reply),
                     Err(text) => tools::error(text),
                 }
             }
@@ -179,7 +196,9 @@ impl Trinect {
             }
             tools::UPLOAD_FILE | tools::DELETE_FILE | tools::RENAME_FILE => {
                 match self.mcp_tab(&arguments).and_then(|tab| Ok((tab, file_change(&tool, &arguments)?))) {
-                    Ok((tab, change)) => return self.mcp_ask_or_do(client, tab, Action::File(change), reply),
+                    Ok((tab, change)) => {
+                        return self.mcp_ask_or_do(ctx, client, tab, Action::File(change), reply);
+                    }
                     Err(text) => tools::error(text),
                 }
             }
@@ -197,6 +216,49 @@ impl Trinect {
                 }
                 (Err(text), _) => tools::error(text),
                 (_, None) => tools::error(t!("mcp-text-missing")),
+            },
+            tools::RELEASE_SCREEN => match self.mcp_screen_release(&arguments) {
+                Ok((tab, action)) => return self.mcp_ask_or_do(ctx, client, tab, action, reply),
+                Err(text) => tools::error(text),
+            },
+            screen::CAPTURE => match self.mcp_capture(&arguments) {
+                Ok((framebuffer, delay, width)) => {
+                    self.runtime.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let captured =
+                            tokio::task::spawn_blocking(move || screen::capture(&framebuffer, width)).await;
+                        let answer = match captured {
+                            Ok(Ok((image, _))) => image,
+                            Ok(Err(text)) => tools::error(text),
+                            Err(error) => tools::error(error.to_string()),
+                        };
+                        let _ = reply.send(answer);
+                    });
+                    return;
+                }
+                Err(text) => tools::error(text),
+            },
+            screen::CLICK | screen::DRAG | screen::SCROLL | screen::TYPE | screen::KEY => {
+                match self.mcp_control(&tool, &arguments) {
+                    Ok((tab, control)) => {
+                        return self.mcp_ask_or_do(ctx, client, tab, Action::Screen(control), reply);
+                    }
+                    Err(text) => tools::error(text),
+                }
+            }
+            tools::START_TASK => match self.mcp_task_asked(&arguments) {
+                Ok((tab, task)) => return self.mcp_ask_or_do(ctx, client, tab, Action::Task(task), reply),
+                Err(text) => tools::error(text),
+            },
+            tools::END_TASK => match self.mcp_tab(&arguments) {
+                Ok(tab) => match self.mcp_tasks.remove(&tab) {
+                    Some(task) => {
+                        log::info!("mcp.task.end {}", tab.number());
+                        tools::text(t!("mcp-task-ended", task = task.description))
+                    }
+                    None => tools::error(t!("mcp-task-none")),
+                },
+                Err(text) => tools::error(text),
             },
             tool => tools::error(t!("mcp-error-tool", tool = tool)),
         };
@@ -258,35 +320,79 @@ impl Trinect {
     /// it in the queue of questions of the window.
     fn mcp_ask_or_do(
         &mut self,
+        ctx: &egui::Context,
         client: channel::ClientId,
         tab: TabId,
         action: Action,
         reply: oneshot::Sender<Value>,
     ) {
         let allowed_here = self.mcp_session_allowed.contains(&tab);
+        let task = self.mcp_task_uses(tab);
         let free = match &action {
             Action::Run { confirm: true, .. } => false,
+            // A dangerous word or sudo asks even inside a task: the task
+            // was let in for its description, not for any command.
             Action::Run { command, .. } => {
                 let reads = tools::reads_only(command, &self.prefs.mcp.read_commands);
                 reads
-                    || (allowed_here
+                    || ((allowed_here || task.commands)
                         && multi_run::danger_words(command).is_empty()
                         && !multi_run::has_sudo(command))
             }
-            Action::Type { .. } => allowed_here,
-            // Deleting always asks: it cannot be undone.
-            Action::File(files::Change::Delete { .. }) => false,
-            Action::File(_) => allowed_here,
+            Action::Type { .. } => allowed_here || task.commands,
+            // Deleting asks outside a task: it cannot be undone.
+            Action::File(files::Change::Delete { .. }) => task.files,
+            Action::File(_) => allowed_here || task.files,
+            Action::Screen(_) => task.screen,
+            Action::SeeScreen => self.mcp_screens.contains_key(&tab),
+            Action::OpenScreen { .. } | Action::Task(_) => false,
         };
         if free {
-            return self.mcp_do(tab, action, reply);
+            return self.mcp_do(ctx, tab, action, reply);
         }
-        let client = self.mcp_clients.get(&client).filter(|name| !name.is_empty()).cloned();
-        let client = client.unwrap_or_else(|| t!("mcp-client-unnamed"));
+        let client = self.mcp_client_name(client);
         self.mcp_asks.push_back(Ask { tab, client, action, reply });
     }
 
-    fn mcp_do(&mut self, tab: TabId, action: Action, reply: oneshot::Sender<Value>) {
+    fn mcp_client_name(&self, client: channel::ClientId) -> String {
+        let name = self.mcp_clients.get(&client).filter(|name| !name.is_empty()).cloned();
+        name.unwrap_or_else(|| t!("mcp-client-unnamed"))
+    }
+
+    fn mcp_do(&mut self, ctx: &egui::Context, tab: TabId, action: Action, reply: oneshot::Sender<Value>) {
+        let action = match action {
+            Action::SeeScreen => {
+                self.mcp_screens.entry(tab).or_default();
+                let _ = reply.send(self.mcp_screen_size(tab));
+                return;
+            }
+            Action::OpenScreen { connection } => {
+                let only = Services { ssh: false, sftp: false, vnc: true };
+                self.open_connection_only(ctx, &connection, Some(only));
+                match self.sessions.active() {
+                    Some(opened) if opened != tab => {
+                        self.mcp_screens.insert(opened, screen::Grant::default());
+                        let until = Instant::now() + OPEN_WAIT;
+                        self.mcp_waits.push(OpenWait { tab: opened, reply, until });
+                    }
+                    _ => {
+                        let _ = reply.send(tools::error(t!("mcp-open-what")));
+                    }
+                }
+                return;
+            }
+            Action::Task(task) => {
+                if task.uses.screen {
+                    self.mcp_screens.entry(tab).or_default();
+                }
+                log::info!("mcp.task {}", tab.number());
+                self.mcp_tasks.insert(tab, task);
+                let _ =
+                    reply.send(tools::text(t!("mcp-task-started", minutes = self.prefs.mcp.task_minutes)));
+                return;
+            }
+            action => action,
+        };
         let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get_mut(tab) else {
             let _ = reply.send(tools::error(t!("mcp-session-not-open")));
             return;
@@ -332,6 +438,19 @@ impl Trinect {
                 };
                 let _ = reply.send(answer);
             }
+            Action::Screen(control) => {
+                let answer = match &session.vnc {
+                    Some((_, view)) if view.view_only => tools::error(t!("mcp-screen-view-only")),
+                    Some((vnc, _)) => {
+                        log::info!("mcp.screen {}", tab.number());
+                        control.send(vnc);
+                        tools::text(t!("mcp-screen-done"))
+                    }
+                    None => tools::error(t!("mcp-screen-none")),
+                };
+                let _ = reply.send(answer);
+            }
+            Action::SeeScreen | Action::OpenScreen { .. } | Action::Task(_) => unreachable!("done above"),
         }
     }
 
@@ -350,6 +469,160 @@ impl Trinect {
         };
         let column = session.terminal.as_ref().ok_or_else(|| t!("mcp-session-no-terminal"))?;
         column.text(lines.min(tools::MAX_LINES)).ok_or_else(|| t!("mcp-session-no-terminal"))
+    }
+
+    /// What the task of the tab lets in without asking; nothing without a
+    /// task, past its time or while the user holds the screen.
+    fn mcp_task_uses(&mut self, tab: TabId) -> screen::Uses {
+        if self.mcp_tasks.get(&tab).is_some_and(|task| Instant::now() >= task.until) {
+            log::info!("mcp.task.expired {}", tab.number());
+            self.mcp_tasks.remove(&tab);
+        }
+        match self.mcp_tasks.get(&tab) {
+            Some(task) if !task.paused => task.uses,
+            _ => screen::Uses::default(),
+        }
+    }
+
+    /// The screen of the tab: its VNC session and view, when open.
+    fn mcp_vnc(&self, tab: TabId) -> Result<&(trinect_rfb::Session, Box<crate::vnc_view::VncView>), String> {
+        let Some(Tab { state: TabState::Open(session), .. }) = self.sessions.get(tab) else {
+            return Err(t!("mcp-session-not-open"));
+        };
+        session.vnc.as_ref().ok_or_else(|| t!("mcp-screen-none"))
+    }
+
+    /// The tab of a `tela_*` call, whose screen the user let the AI see.
+    fn mcp_screen_tab(&self, arguments: &Value) -> Result<TabId, String> {
+        if !self.prefs.mcp.screen {
+            return Err(t!("mcp-screen-off"));
+        }
+        let tab = self.mcp_tab(arguments)?;
+        if !self.mcp_screens.contains_key(&tab) {
+            return Err(t!("mcp-screen-ask"));
+        }
+        self.mcp_vnc(tab)?;
+        Ok(tab)
+    }
+
+    fn mcp_screen_size(&self, tab: TabId) -> Value {
+        match self.mcp_vnc(tab) {
+            Ok((vnc, _)) => {
+                let fb = vnc.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
+                tools::data(&json!({
+                    "sessao": tab.number(),
+                    "largura_tela": fb.width(),
+                    "altura_tela": fb.height(),
+                }))
+            }
+            Err(text) => tools::error(text),
+        }
+    }
+
+    /// What `liberar_tela` asks for: the screen of the tab, or a tab of its
+    /// own for the screen of the connection.
+    fn mcp_screen_release(&self, arguments: &Value) -> Result<(TabId, Action), String> {
+        if !self.prefs.mcp.screen {
+            return Err(t!("mcp-screen-off"));
+        }
+        let tab = self.mcp_tab(arguments)?;
+        if self.mcp_vnc(tab).is_ok() {
+            return Ok((tab, Action::SeeScreen));
+        }
+        let open = self.sessions.get(tab).ok_or_else(|| t!("mcp-session-gone"))?;
+        let connection = open
+            .connection
+            .as_deref()
+            .and_then(|id| self.catalog.get(id))
+            .filter(|connection| connection.services.vnc)
+            .ok_or_else(|| t!("mcp-screen-none"))?;
+        Ok((tab, Action::OpenScreen { connection: connection.id.clone() }))
+    }
+
+    /// The framebuffer a capture reads, how long it waits for the gap
+    /// between captures, and the width asked.
+    fn mcp_capture(
+        &mut self,
+        arguments: &Value,
+    ) -> Result<(Arc<Mutex<trinect_rfb::Framebuffer>>, Duration, u64), String> {
+        let tab = self.mcp_screen_tab(arguments)?;
+        let framebuffer = Arc::clone(&self.mcp_vnc(tab)?.0.framebuffer);
+        let width = screen::width_arg(arguments);
+        let screen_width = framebuffer.lock().unwrap_or_else(PoisonError::into_inner).width();
+        let now = Instant::now();
+        let grant = self.mcp_screens.entry(tab).or_default();
+        let at = grant.last_capture.map_or(now, |last| (last + screen::CAPTURE_GAP).max(now));
+        grant.last_capture = Some(at);
+        grant.scale = screen::step(screen_width, width);
+        Ok((framebuffer, at - now, width))
+    }
+
+    fn mcp_control(&self, tool: &str, arguments: &Value) -> Result<(TabId, screen::Control), String> {
+        let tab = self.mcp_screen_tab(arguments)?;
+        let (vnc, view) = self.mcp_vnc(tab)?;
+        if view.view_only {
+            return Err(t!("mcp-screen-view-only"));
+        }
+        if self.mcp_tasks.get(&tab).is_some_and(|task| task.paused && task.uses.screen) {
+            return Err(t!("mcp-task-paused"));
+        }
+        let size = {
+            let fb = vnc.framebuffer.lock().unwrap_or_else(PoisonError::into_inner);
+            (fb.width(), fb.height())
+        };
+        let scale = self.mcp_screens.get(&tab).map_or(1, |grant| grant.scale);
+        Ok((tab, screen::control(tool, arguments, scale, size)?))
+    }
+
+    /// The task `iniciar_tarefa` asks to let in.
+    fn mcp_task_asked(&self, arguments: &Value) -> Result<(TabId, screen::Task), String> {
+        let tab = self.mcp_tab(arguments)?;
+        let description =
+            tools::string_arg(arguments, "descricao").ok_or_else(|| t!("mcp-task-description"))?;
+        let uses = screen::Uses::from_arg(arguments)?;
+        if uses.screen {
+            if !self.prefs.mcp.screen {
+                return Err(t!("mcp-screen-off"));
+            }
+            self.mcp_vnc(tab).map_err(|_| t!("mcp-task-no-screen"))?;
+        }
+        let minutes = u64::from(self.prefs.mcp.task_minutes.max(1));
+        Ok((
+            tab,
+            screen::Task {
+                description: description.to_owned(),
+                uses,
+                until: Instant::now() + Duration::from_secs(minutes * 60),
+                paused: false,
+            },
+        ))
+    }
+
+    /// Ends the tasks past their time or whose tab closed, pauses a task
+    /// when the user clicks or types on its screen, and marks the screens
+    /// the AI controls.
+    fn mcp_screen_tick(&mut self) {
+        let now = Instant::now();
+        let sessions = &self.sessions;
+        self.mcp_tasks.retain(|tab, _| sessions.get(*tab).is_some());
+        self.mcp_tasks.retain(|_, task| now < task.until);
+        self.mcp_screens.retain(|tab, _| sessions.get(*tab).is_some());
+        for (tab, open) in self.sessions.iter_mut() {
+            let TabState::Open(session) = &mut open.state else { continue };
+            let Some((_, view)) = &mut session.vnc else { continue };
+            let acted = std::mem::take(&mut view.user_acted);
+            let task = self.mcp_tasks.get_mut(&tab).filter(|task| task.uses.screen);
+            view.ai_control = match task {
+                Some(task) => {
+                    if acted && !task.paused {
+                        log::info!("mcp.task.paused {}", tab.number());
+                        task.paused = true;
+                    }
+                    !task.paused
+                }
+                None => false,
+            };
+        }
     }
 
     /// Answers the `aguardar` calls whose text showed up, whose time ran out
@@ -420,7 +693,32 @@ impl Trinect {
                 }
                 (question, shown, Vec::new())
             }
+            Action::Screen(control) => {
+                let question = t!("mcp-ask-control", client = ask.client.as_str(), name = tab.name.as_str());
+                let shown = match control {
+                    screen::Control::Type(text) => visible_controls(text),
+                    control => control.shown(),
+                };
+                (question, shown, Vec::new())
+            }
+            Action::SeeScreen | Action::OpenScreen { .. } => {
+                let question = t!("mcp-ask-screen", client = ask.client.as_str(), name = tab.name.as_str());
+                (question, t!("mcp-ask-screen-detail"), Vec::new())
+            }
+            Action::Task(task) => {
+                let question = t!("mcp-ask-task", client = ask.client.as_str(), name = tab.name.as_str());
+                let shown = t!(
+                    "mcp-ask-task-detail",
+                    task = task.description.as_str(),
+                    uses = task.uses.shown(),
+                    minutes = self.prefs.mcp.task_minutes
+                );
+                (question, shown, Vec::new())
+            }
         };
+        // "Permitir nesta sessão" lets in commands, typing and files of the
+        // tab; the screen and tasks are let in one by one.
+        let by_session = matches!(ask.action, Action::Run { .. } | Action::Type { .. } | Action::File(_));
         let mut choice = None;
         let mut allow_session = false;
         let modal = components::dialog(ctx, egui::Id::unique("mcp-ask"), style::DIALOG_M, |ui| {
@@ -439,7 +737,10 @@ impl Trinect {
             components::dialog_footer(
                 ui,
                 |ui| {
-                    if words.is_empty() && ui.add(components::ghost(t!("mcp-ask-allow-session"))).clicked() {
+                    if by_session
+                        && words.is_empty()
+                        && ui.add(components::ghost(t!("mcp-ask-allow-session"))).clicked()
+                    {
                         allow_session = true;
                     }
                 },
@@ -471,9 +772,9 @@ impl Trinect {
             }
             Choice::AllowSession => {
                 self.mcp_session_allowed.insert(ask.tab);
-                self.mcp_do(ask.tab, ask.action, ask.reply);
+                self.mcp_do(ctx, ask.tab, ask.action, ask.reply);
             }
-            Choice::Allow => self.mcp_do(ask.tab, ask.action, ask.reply),
+            Choice::Allow => self.mcp_do(ctx, ask.tab, ask.action, ask.reply),
         }
     }
 
@@ -664,8 +965,8 @@ impl Trinect {
     }
 
     /// "Claude está usando o Trinect" over everything while an AI client is
-    /// connected.
-    pub(crate) fn mcp_banner(&self, ui: &mut egui::Ui) {
+    /// connected, with the task under way and its Interromper.
+    pub(crate) fn mcp_banner(&mut self, ui: &mut egui::Ui) {
         if self.mcp_clients.is_empty() {
             return;
         }
@@ -678,6 +979,22 @@ impl Trinect {
         } else {
             t!("mcp-using", client = names.join(", "))
         };
+        // The task of the tab in front, or any other.
+        let task = self
+            .sessions
+            .active()
+            .filter(|tab| self.mcp_tasks.contains_key(tab))
+            .or_else(|| self.mcp_tasks.keys().next().copied());
+        let task_text = task.and_then(|tab| self.mcp_tasks.get(&tab)).map(|task| {
+            let description = task.description.as_str();
+            if task.paused {
+                t!("mcp-task-paused-banner", task = description)
+            } else {
+                t!("mcp-task-banner", task = description)
+            }
+        });
+        let paused = task.and_then(|tab| self.mcp_tasks.get(&tab)).is_some_and(|task| task.paused);
+        let (mut resume, mut stop) = (false, false);
         let theme = theme::current(ui.ctx());
         egui::Panel::top("mcp-banner")
             .exact_size(28.0)
@@ -694,8 +1011,24 @@ impl Trinect {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     icons::paint(ui.painter(), rect, Icon::Activity, color);
                     ui.label(egui::RichText::new(text).font(style::strong(style::TEXT_BODY)).color(color));
+                    if let Some(task_text) = task_text {
+                        ui.label(egui::RichText::new(task_text).color(color));
+                        if paused && ui.add(components::button(t!("mcp-task-resume")).small()).clicked() {
+                            resume = true;
+                        }
+                        if ui.add(components::button(t!("mcp-task-stop")).small()).clicked() {
+                            stop = true;
+                        }
+                    }
                 });
             });
+        let Some(tab) = task else { return };
+        if stop {
+            log::info!("mcp.task.stopped {}", tab.number());
+            self.mcp_tasks.remove(&tab);
+        } else if resume && let Some(task) = self.mcp_tasks.get_mut(&tab) {
+            task.paused = false;
+        }
     }
 }
 
@@ -873,6 +1206,75 @@ mod tests {
         app.mcp_answer_opened(&ctx);
         let entry: Value = serde_json::from_str(text(&answer.try_recv().unwrap())).unwrap();
         assert_eq!(entry["sessao"], tab.number());
+    }
+
+    #[test]
+    fn the_screen_waits_for_the_setting_and_for_the_user() {
+        let (mut app, tab) = app_with_pdv();
+        assert_eq!(call(&mut app, tools::RELEASE_SCREEN, json!({}))["isError"], true, "off by default");
+        app.prefs.mcp.screen = true;
+        app.catalog.connections[0].services.vnc = false;
+        assert_eq!(call(&mut app, tools::RELEASE_SCREEN, json!({}))["isError"], true);
+        assert_eq!(call(&mut app, screen::CAPTURE, json!({}))["isError"], true, "not let in");
+        assert_eq!(call(&mut app, screen::CLICK, json!({ "x": 1, "y": 1 }))["isError"], true);
+        app.catalog.connections[0].services.vnc = true;
+        let mut asked = pending(&mut app, tools::RELEASE_SCREEN, json!({}));
+        assert!(matches!(app.mcp_asks.front(), Some(Ask { action: Action::OpenScreen { .. }, .. })));
+        assert!(asked.try_recv().is_err(), "waits for the user");
+        assert!(!app.mcp_screens.contains_key(&tab));
+    }
+
+    #[test]
+    fn a_task_lets_its_commands_run_until_paused_or_over() {
+        let (mut app, tab) = app_with_pdv();
+        let started = pending(
+            &mut app,
+            tools::START_TASK,
+            json!({ "descricao": "limpar a fila", "usa": ["comandos"] }),
+        );
+        assert_eq!(app.mcp_asks.len(), 1, "a task is always asked");
+        let Some(Ask { action: Action::Task(task), .. }) = app.mcp_asks.pop_front() else { panic!("a task") };
+        drop(started);
+        app.mcp_tasks.insert(tab, task);
+        let _writes = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "touch /tmp/fila" }));
+        assert!(app.mcp_asks.is_empty(), "inside the task");
+        let _sudo = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "sudo touch /tmp/fila" }));
+        assert_eq!(app.mcp_asks.len(), 1, "sudo still asks");
+        app.mcp_tasks.get_mut(&tab).unwrap().paused = true;
+        let _paused = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "touch /tmp/fila" }));
+        assert_eq!(app.mcp_asks.len(), 2, "a paused task lets nothing in");
+        let task = app.mcp_tasks.get_mut(&tab).unwrap();
+        (task.paused, task.until) = (false, Instant::now());
+        let _over = pending(&mut app, tools::RUN_COMMAND, json!({ "comando": "touch /tmp/fila" }));
+        assert_eq!(app.mcp_asks.len(), 3, "past its time");
+        assert!(app.mcp_tasks.is_empty());
+        assert_eq!(call(&mut app, tools::END_TASK, json!({}))["isError"], true);
+    }
+
+    #[test]
+    fn a_task_on_the_screen_needs_the_screen_open() {
+        let (mut app, _) = app_with_pdv();
+        app.prefs.mcp.screen = true;
+        let asked = json!({ "descricao": "sangria", "usa": ["tela"] });
+        assert_eq!(call(&mut app, tools::START_TASK, asked)["isError"], true);
+        assert_eq!(
+            call(&mut app, tools::START_TASK, json!({ "descricao": "x", "usa": [] }))["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_task_ends_with_its_tab() {
+        let (mut app, tab) = app_with_pdv();
+        let until = Instant::now() + Duration::from_secs(60);
+        let uses = screen::Uses { commands: true, ..Default::default() };
+        app.mcp_tasks.insert(tab, screen::Task { description: "x".into(), uses, until, paused: false });
+        let ended = call(&mut app, tools::END_TASK, json!({}));
+        assert_eq!(ended.get("isError"), None);
+        app.mcp_tasks.insert(tab, screen::Task { description: "x".into(), uses, until, paused: false });
+        app.close_tab(tab);
+        app.mcp_screen_tick();
+        assert!(app.mcp_tasks.is_empty());
     }
 }
 
