@@ -46,6 +46,7 @@ mod settings_view;
 mod sftp;
 mod shortcuts;
 mod shortcuts_view;
+mod shown;
 mod snapshot;
 mod ssh_import_view;
 mod style;
@@ -7145,7 +7146,7 @@ async fn open_session(
     let vnc = if target.services.vnc {
         let events_tx = tx.clone();
         let repaint = ctx.clone();
-        let shown = vnc_view::Shown::default();
+        let shown = shown::Shown::default();
         let view_shown = shown.clone();
         let on_event = move |event| {
             // A new frame changes nothing but the screen, which the view
