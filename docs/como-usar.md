@@ -134,7 +134,7 @@ No GNOME Wayland, o app pede ao compositor para inibir os atalhos do sistema enq
 
 Um cliente de IA com MCP (Claude Code, Claude Desktop ou outro) abre e opera as máquinas do catálogo pela janela do Trinect, que mostra tudo o que ele faz. Senhas, chaves e o cofre ficam no Trinect: a IA recebe só o resultado.
 
-1. Em Configurações > IA (MCP), marque "Deixar um cliente de IA usar o Trinect por MCP". Desligado, a janela não abre o canal local e `trinect mcp` sai explicando como ligar.
+1. Em Configurações > MCP, marque "Deixar um cliente de IA usar o Trinect por MCP". Desligado, a janela não abre o canal local e `trinect mcp` sai explicando como ligar.
 2. Configure o cliente uma vez. A tela de Configurações mostra o comando com o caminho do app instalado.
 
 Claude Code:
@@ -161,7 +161,7 @@ Claude Desktop, em `claude_desktop_config.json`:
 
 `trinect mcp` repassa cada chamada à janela aberta por um canal local que só aceita o usuário dono da janela: pipe nomeado `trinect-mcp-<usuário>` no Windows, `trinect-mcp.sock` na pasta de runtime do usuário no Linux. Com o Trinect fechado, só `listar_conexoes` responde, lendo o catálogo do disco; as outras ferramentas pedem para abrir o Trinect.
 
-Enquanto um cliente está conectado, o topo da janela mostra "Claude está usando o Trinect" (ou o nome que o cliente informa). As conexões de um catálogo de equipe ficam fora do alcance da IA até a equipe ser liberada em Configurações > IA (MCP).
+Enquanto um cliente está conectado, o topo da janela mostra "Claude está usando o Trinect" (ou o nome que o cliente informa). Com o MCP ligado, a IA alcança todas as conexões do catálogo, as de equipe também.
 
 | Ferramenta | O que faz |
 |---|---|
@@ -170,7 +170,7 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | `sessao_atual` | A aba em foco: conexão, serviços, estado, observações, tags e grupo. Para "olha esta máquina" sem dizer IP nem nome. |
 | `listar_sessoes` / `fechar_sessao` | Abas abertas com o estado de SSH, SFTP e VNC; fecha uma aba pelo número. |
 | `resumo_maquina` | Host, tempo ligada e disco da máquina da sessão. |
-| `executar_comando` | Roda um comando num canal SSH próprio, fora do terminal do usuário, e devolve saída, erro e código de saída (até 64 KB, o fim; prazo padrão de 60 s, até 600 s). Comandos de leitura da lista em Configurações > IA (MCP) (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), sem `;`, `\|`, `&`, `>`, `<`, crase, `$(` nem quebra de linha, rodam direto. Os demais pedem Permitir, com a máquina, o comando exato e as palavras perigosas; "Permitir nesta sessão" libera os seguintes sem palavra perigosa nem `sudo`. |
+| `executar_comando` | Roda um comando num canal SSH próprio, fora do terminal do usuário, e devolve saída, erro e código de saída (até 64 KB, o fim; prazo padrão de 60 s, até 600 s). Comandos de leitura da lista `read_commands` da seção `[mcp]` do `preferences.toml` (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), sem `;`, `\|`, `&`, `>`, `<`, crase, `$(` nem quebra de linha, rodam direto. Os demais pedem Permitir, com a máquina, o comando exato e as palavras perigosas; "Permitir nesta sessão" libera os seguintes sem palavra perigosa nem `sudo`. |
 | `executar_comando_salvo` | Roda um Comando salvo da conexão, com as variáveis preenchidas, pela mesma regra de `executar_comando`; os marcados para confirmar pedem Permitir sempre. |
 | `terminal_ler` / `terminal_digitar` | Lê o texto do terminal da aba; digita nele (pede Permitir). |
 | `aguardar` | Espera um texto aparecer no terminal, até um prazo. |
@@ -183,6 +183,6 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | `tela_digitar` / `tela_tecla` | Texto e combinações (Enter, F1 a F24, Ctrl+Alt+Del, Alt+Tab). |
 | `iniciar_tarefa` / `concluir_tarefa` | Pede a liberação de uma tarefa com descrição e o que ela usa (tela, comandos, arquivos); encerra com um resumo. |
 
-Ver e controlar telas é uma opção à parte em Configurações > IA (MCP), desligada por padrão: a tela pode mostrar dados pessoais de clientes, e a imagem vai ao provedor da IA. Ligada, cada tela ainda pede liberação, e cada clique ou tecla da IA pede Permitir. Tela em "Só ver" recusa o mouse e o teclado da IA.
+Ver e controlar telas é uma opção à parte em Configurações > MCP, desligada por padrão: a tela pode mostrar dados pessoais de clientes, e a imagem vai ao provedor da IA. Ligada, cada tela ainda pede liberação, e cada clique ou tecla da IA pede Permitir. Tela em "Só ver" recusa o mouse e o teclado da IA.
 
-Uma tarefa liberada deixa a IA usar o que ela pediu (tela, comandos, arquivos) sem novas perguntas naquela aba, até `concluir_tarefa`, até o prazo de Configurações > IA (MCP) (15 minutos por padrão) ou até Interromper, na faixa do topo. Comando com palavra perigosa ou `sudo` continua pedindo Permitir. Com a IA no controle, a tela ganha uma borda; um clique ou tecla do usuário na tela pausa a tarefa até Continuar.
+Uma tarefa liberada deixa a IA usar o que ela pediu (tela, comandos, arquivos) sem novas perguntas naquela aba, até `concluir_tarefa`, até o prazo de `task_minutes` no `preferences.toml` (15 minutos por padrão) ou até Interromper, na faixa do topo. Comando com palavra perigosa ou `sudo` continua pedindo Permitir. Com a IA no controle, a tela ganha uma borda; um clique ou tecla do usuário na tela pausa a tarefa até Continuar.

@@ -88,24 +88,22 @@ pub struct Preferences {
     pub mcp: McpPrefs,
 }
 
-/// "IA (MCP)": what an AI client may do through `trinect mcp`.
+/// "MCP": what an AI client may do through `trinect mcp`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpPrefs {
     /// Off, the window opens no channel and `trinect mcp` exits.
     pub enabled: bool,
-    /// Ids of the teams whose connections the AI may see and open; the
-    /// others stay out.
-    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub teams: std::collections::BTreeSet<String>,
-    /// Commands `executar_comando` runs without asking, one per line as
-    /// typed in the settings: the first words of a command that reads only.
+    /// Commands `executar_comando` runs without asking: the first words of
+    /// a command that reads only. Set in `preferences.toml`, not in the
+    /// settings window.
     pub read_commands: Vec<String>,
     /// The AI may ask to see and control screens (VNC). Apart from the
     /// rest: a screen can show customers' personal data, and the image
     /// goes to the AI's provider.
     pub screen: bool,
-    /// How long a task the user let in lasts, in minutes.
+    /// How long a task the user let in lasts, in minutes. Set in
+    /// `preferences.toml`.
     pub task_minutes: u32,
 }
 
@@ -126,7 +124,6 @@ impl Default for McpPrefs {
         ];
         Self {
             enabled: false,
-            teams: Default::default(),
             read_commands: read.map(str::to_owned).to_vec(),
             screen: false,
             task_minutes: 15,
@@ -618,7 +615,7 @@ mod tests {
             update_check: false,
             update_channel: crate::update::Channel::Pre,
             update_checked: Some(1_765_000_000),
-            mcp: McpPrefs { enabled: true, teams: ["suporte".to_owned()].into(), ..McpPrefs::default() },
+            mcp: McpPrefs { enabled: true, screen: true, task_minutes: 30, ..McpPrefs::default() },
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
         assert!(text.contains("host_keys = \"accept-new\""), "{text}");

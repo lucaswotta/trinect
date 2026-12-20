@@ -23,7 +23,7 @@ use super::channel::Client;
 use super::{read_line, tools};
 use crate::catalog::{self, Catalog};
 use crate::i18n::{self, t};
-use crate::prefs::{McpPrefs, Preferences};
+use crate::prefs::Preferences;
 
 /// Newest first; a client asking for another gets the newest.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -53,7 +53,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let server = Server::new(config_dir, prefs.mcp, Arc::new(|| Box::pin(super::channel::connect())));
+    let server = Server::new(config_dir, Arc::new(|| Box::pin(super::channel::connect())));
     match runtime.block_on(server.serve(tokio::io::stdin(), tokio::io::stdout())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -65,7 +65,6 @@ pub fn run() -> ExitCode {
 
 pub struct Server {
     config_dir: Option<PathBuf>,
-    prefs: McpPrefs,
     /// The name for the notice in the window, from `initialize`.
     client: Mutex<Option<String>>,
     window: tokio::sync::Mutex<Option<Client>>,
@@ -73,8 +72,8 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(config_dir: Option<PathBuf>, prefs: McpPrefs, connect: Connect) -> Arc<Self> {
-        Arc::new(Self { config_dir, prefs, client: Mutex::new(None), window: Default::default(), connect })
+    pub fn new(config_dir: Option<PathBuf>, connect: Connect) -> Arc<Self> {
+        Arc::new(Self { config_dir, client: Mutex::new(None), window: Default::default(), connect })
     }
 
     /// Answers each request of `input` on `output` until `input` ends;
@@ -197,7 +196,7 @@ impl Server {
 
     fn list_from_disk(&self, arguments: &Value) -> Value {
         match &self.config_dir {
-            Some(dir) => tools::list_connections(&read_catalog(dir), &self.prefs, arguments, |_| None),
+            Some(dir) => tools::list_connections(&read_catalog(dir), arguments, |_| None),
             None => tools::error(t!("app-no-config-dir")),
         }
     }
@@ -247,7 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_answers_a_known_version_and_offers_tools() {
-        let server = Server::new(None, McpPrefs::default(), no_window());
+        let server = Server::new(None, no_window());
         let params = json!({ "protocolVersion": "2025-03-26", "clientInfo": { "name": "claude-code" } });
         let answer = server.handle(request(1, "initialize", params)).await.unwrap();
         assert_eq!(answer["result"]["protocolVersion"], "2025-03-26");
@@ -260,7 +259,7 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_get_no_answer_and_unknown_methods_an_error() {
-        let server = Server::new(None, McpPrefs::default(), no_window());
+        let server = Server::new(None, no_window());
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert_eq!(server.handle(notification).await, None);
         let answer = server.handle(request(3, "resources/read", Value::Null)).await.unwrap();
@@ -278,7 +277,7 @@ mod tests {
             "[[connection]]\nid = \"a\"\nname = \"PDV 224501\"\nhost = \"192.0.2.10\"\n",
         )
         .unwrap();
-        let server = Server::new(Some(dir.clone()), McpPrefs::default(), no_window());
+        let server = Server::new(Some(dir.clone()), no_window());
         let call = |tool: &str| request(5, "tools/call", json!({ "name": tool, "arguments": {} }));
         let answer = server.handle(call(tools::LIST_CONNECTIONS)).await.unwrap();
         let text = answer["result"]["content"][0]["text"].as_str().unwrap();
@@ -289,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn requests_on_stdin_are_answered_on_stdout() {
-        let server = Server::new(None, McpPrefs::default(), no_window());
+        let server = Server::new(None, no_window());
         let input = format!(
             "{}\nnot json\n{}\n",
             request(1, "ping", Value::Null),
