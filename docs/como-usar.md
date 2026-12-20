@@ -65,7 +65,7 @@ Com servidores UltraVNC e TightVNC 2, a coluna VNC envia e recebe arquivos sem S
 
 ## 4. Várias máquinas
 
-- **Mural**: selecione conexões e "Abrir no mural", ou "Abrir mural do grupo" no menu do grupo. Cada tela é uma conexão VNC ao vivo só para olhar, até 9, na taxa escolhida (0,5 a 5 quadros/s). O mural também vai para uma janela própria arrastando a sua aba.
+- **Mural**: selecione conexões e "Abrir no mural", ou "Abrir mural do grupo" no menu do grupo. Cada tela é uma conexão VNC ao vivo só para olhar, até 12, na taxa escolhida (0,5 a 5 quadros/s). O mural também vai para uma janela própria arrastando a sua aba.
 - **Executar em várias**: no menu do grupo ou da seleção. Um comando roda em série ou em paralelo, com revisão antes e a saída de cada máquina depois. `sudo`, `rm` e `reboot` pedem confirmação.
 - **Verificar estado**: testa as portas SSH e VNC de um grupo, ou de todo o catálogo com "Verificar tudo" no menu "…". O intervalo e o paralelismo ficam em Configurações > Conexão.
 

@@ -65,7 +65,7 @@ With UltraVNC and TightVNC 2 servers, the VNC column sends and receives files wi
 
 ## 4. Several machines
 
-- **Wall**: select connections and "Open in the wall", or "Open the group wall" in the group menu. Each screen is a live view-only VNC connection, up to 9, at the chosen rate (0.5 to 5 frames/s). The wall moves to a window of its own by dragging its tab.
+- **Wall**: select connections and "Open in the wall", or "Open the group wall" in the group menu. Each screen is a live view-only VNC connection, up to 12, at the chosen rate (0.5 to 5 frames/s). The wall moves to a window of its own by dragging its tab.
 - **Run on several**: in the group or selection menu. A command runs one machine after the other or in parallel, with a review before and each machine's output after. `sudo`, `rm` and `reboot` ask first.
 - **Check status**: tests the SSH and VNC ports of a group, or of the whole catalog with "Check all" in the "…" menu. Interval and parallelism are in Settings > Connection.
 
