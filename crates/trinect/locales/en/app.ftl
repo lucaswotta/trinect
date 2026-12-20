@@ -254,6 +254,7 @@ app-picture-host-key = { $count } with an unknown or changed host key
 app-picture-login-refused = { $count } with the SSH login refused
 app-picture-vnc-refused = { $count } with the VNC password refused
 app-picture-no-reply = { $count } without an answer in time
+app-picture-down = { $count } down at the check
 app-picture-other = { $count } for another reason (see the log)
 
 session-jump-hint = SSH, SFTP and the VNC tunnel go through the jump { $jump } ({ $host }:{ $port }). If the jump drops, this session drops with it.

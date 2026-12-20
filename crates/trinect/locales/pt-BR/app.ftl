@@ -257,6 +257,7 @@ app-picture-host-key = { $count } com chave de host desconhecida ou mudada
 app-picture-login-refused = { $count } com login SSH recusado
 app-picture-vnc-refused = { $count } com senha VNC recusada
 app-picture-no-reply = { $count } sem resposta a tempo
+app-picture-down = { $count } fora do ar na verificação
 app-picture-other = { $count } por outro motivo (ver o log)
 
 session-jump-hint = SSH, SFTP e o túnel do VNC passam pelo salto { $jump } ({ $host }:{ $port }). Se o salto cair, esta sessão cai junto.
