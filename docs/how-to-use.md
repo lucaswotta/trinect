@@ -174,3 +174,6 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | `executar_comando_salvo` | Runs a Saved command of the connection, with its variables filled in, by the same rule as `executar_comando`; those marked to confirm always ask for Allow. |
 | `terminal_ler` / `terminal_digitar` | Reads the text of the tab's terminal; types in it (asks for Allow). |
 | `aguardar` | Waits for a text to show up in the terminal, up to a time limit. |
+| `listar_arquivos` / `ler_arquivo` | Lists a folder over SFTP; reads the end of a text file (`.gz` decompressed on the server). |
+| `baixar_arquivo` | Copies a file to this computer, to Downloads by default, never over another file. |
+| `enviar_arquivo` / `renomear_arquivo` / `apagar_arquivo` | Uploads, renames or moves and deletes on the machine (ask for Allow; deleting always asks). |

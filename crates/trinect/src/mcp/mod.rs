@@ -12,6 +12,7 @@
 
 mod app;
 pub mod channel;
+mod files;
 pub mod server;
 pub mod tools;
 

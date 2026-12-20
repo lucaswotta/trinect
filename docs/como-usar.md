@@ -174,3 +174,6 @@ Enquanto um cliente está conectado, o topo da janela mostra "Claude está usand
 | `executar_comando_salvo` | Roda um Comando salvo da conexão, com as variáveis preenchidas, pela mesma regra de `executar_comando`; os marcados para confirmar pedem Permitir sempre. |
 | `terminal_ler` / `terminal_digitar` | Lê o texto do terminal da aba; digita nele (pede Permitir). |
 | `aguardar` | Espera um texto aparecer no terminal, até um prazo. |
+| `listar_arquivos` / `ler_arquivo` | Lista uma pasta por SFTP; lê o fim de um arquivo de texto (`.gz` descompactado no servidor). |
+| `baixar_arquivo` | Copia um arquivo para este computador, por padrão para Downloads, sem gravar por cima de outro. |
+| `enviar_arquivo` / `renomear_arquivo` / `apagar_arquivo` | Envia, renomeia ou move e apaga na máquina (pedem Permitir; apagar pede sempre). |
