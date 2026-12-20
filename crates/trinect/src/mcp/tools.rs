@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 
+use super::screen;
 use crate::catalog::{Catalog, Connection};
 use crate::i18n::t;
 use crate::prefs::McpPrefs;
@@ -27,6 +28,9 @@ pub const DOWNLOAD_FILE: &str = "baixar_arquivo";
 pub const UPLOAD_FILE: &str = "enviar_arquivo";
 pub const DELETE_FILE: &str = "apagar_arquivo";
 pub const RENAME_FILE: &str = "renomear_arquivo";
+pub const RELEASE_SCREEN: &str = "liberar_tela";
+pub const START_TASK: &str = "iniciar_tarefa";
+pub const END_TASK: &str = "concluir_tarefa";
 
 /// The output a command gives back: its end, past a notice of the cut.
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -57,6 +61,7 @@ const WRITING_OPTIONS: [&str; 8] = [
 pub fn definitions() -> Vec<Value> {
     let session = || json!({ "type": "integer", "description": t!("mcp-arg-session") });
     let path = |description: String| json!({ "type": "string", "description": description });
+    let pixel = || json!({ "type": "integer", "description": t!("mcp-arg-pixel") });
     let timeout = || {
         let description = t!("mcp-arg-timeout", default = DEFAULT_TIMEOUT, max = MAX_TIMEOUT);
         json!({ "type": "integer", "description": description })
@@ -193,6 +198,86 @@ pub fn definitions() -> Vec<Value> {
                 "para": path(t!("mcp-arg-new-path")),
             }),
             &["de", "para"],
+            false,
+        ),
+        tool(RELEASE_SCREEN, t!("mcp-tool-release-screen"), json!({ "sessao": session() }), &[], false),
+        tool(
+            screen::CAPTURE,
+            t!("mcp-tool-capture", width = screen::DEFAULT_WIDTH),
+            json!({
+                "sessao": session(),
+                "largura_max": { "type": "integer", "description": t!("mcp-arg-max-width") },
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            screen::CLICK,
+            t!("mcp-tool-click"),
+            json!({
+                "sessao": session(),
+                "x": pixel(),
+                "y": pixel(),
+                "botao": { "type": "string", "enum": ["esquerdo", "direito", "meio"] },
+                "duplo": { "type": "boolean", "description": t!("mcp-arg-double") },
+            }),
+            &["x", "y"],
+            false,
+        ),
+        tool(
+            screen::DRAG,
+            t!("mcp-tool-drag"),
+            json!({ "sessao": session(), "x": pixel(), "y": pixel(), "ate_x": pixel(), "ate_y": pixel() }),
+            &["x", "y", "ate_x", "ate_y"],
+            false,
+        ),
+        tool(
+            screen::SCROLL,
+            t!("mcp-tool-scroll"),
+            json!({
+                "sessao": session(),
+                "x": pixel(),
+                "y": pixel(),
+                "direcao": { "type": "string", "enum": ["cima", "baixo"] },
+                "vezes": { "type": "integer", "description": t!("mcp-arg-times") },
+            }),
+            &["x", "y"],
+            false,
+        ),
+        tool(
+            screen::TYPE,
+            t!("mcp-tool-screen-type"),
+            json!({ "sessao": session(), "texto": { "type": "string", "description": t!("mcp-arg-screen-text") } }),
+            &["texto"],
+            false,
+        ),
+        tool(
+            screen::KEY,
+            t!("mcp-tool-key"),
+            json!({ "sessao": session(), "tecla": { "type": "string", "description": t!("mcp-arg-key") } }),
+            &["tecla"],
+            false,
+        ),
+        tool(
+            START_TASK,
+            t!("mcp-tool-start-task"),
+            json!({
+                "sessao": session(),
+                "descricao": { "type": "string", "description": t!("mcp-arg-task") },
+                "usa": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["tela", "comandos", "arquivos"] },
+                    "description": t!("mcp-arg-uses"),
+                },
+            }),
+            &["descricao", "usa"],
+            false,
+        ),
+        tool(
+            END_TASK,
+            t!("mcp-tool-end-task"),
+            json!({ "sessao": session(), "resumo": { "type": "string", "description": t!("mcp-arg-summary") } }),
+            &[],
             false,
         ),
     ]

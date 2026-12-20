@@ -400,6 +400,16 @@ fn ai_ui(ui: &mut egui::Ui, prefs: &mut Preferences, catalog: &Catalog) {
         prefs.mcp.read_commands = read.split('\n').map(str::to_owned).collect();
     }
     ui.add_space(style::SPACE_4);
+    components::section_title(ui, &t!("mcp-settings-screen-title"));
+    components::note(ui, &t!("mcp-settings-screen-hint"));
+    ui.add_space(style::SPACE_2);
+    components::checkbox(ui, &mut prefs.mcp.screen, t!("mcp-settings-screen"));
+    ui.add_space(style::SPACE_2);
+    ui.horizontal(|ui| {
+        ui.label(t!("mcp-settings-task-minutes"));
+        ui.add(egui::DragValue::new(&mut prefs.mcp.task_minutes).range(1..=240));
+    });
+    ui.add_space(style::SPACE_4);
     components::section_title(ui, &t!("mcp-settings-teams"));
     components::note(ui, &t!("mcp-settings-teams-hint"));
     ui.add_space(style::SPACE_2);

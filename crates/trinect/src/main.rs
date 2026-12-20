@@ -717,6 +717,10 @@ struct Trinect {
     mcp_asks: VecDeque<mcp::Ask>,
     /// Tabs where the user allowed the AI's commands for the session.
     mcp_session_allowed: std::collections::HashSet<TabId>,
+    /// The tabs whose screen the user let the AI see.
+    mcp_screens: HashMap<TabId, mcp::ScreenGrant>,
+    /// The task the user let in on each tab.
+    mcp_tasks: HashMap<TabId, mcp::Task>,
     confirm_delete: Option<Vec<String>>,
     undo: UndoStack,
     /// The team being synced; one at a time, as `ui.syncing` of the mockup.
@@ -892,6 +896,8 @@ impl Trinect {
             mcp_text_waits: Vec::new(),
             mcp_asks: VecDeque::new(),
             mcp_session_allowed: Default::default(),
+            mcp_screens: HashMap::new(),
+            mcp_tasks: HashMap::new(),
             confirm_delete: None,
             walls: Vec::new(),
             wall_shown: None,

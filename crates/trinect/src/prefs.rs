@@ -101,6 +101,12 @@ pub struct McpPrefs {
     /// Commands `executar_comando` runs without asking, one per line as
     /// typed in the settings: the first words of a command that reads only.
     pub read_commands: Vec<String>,
+    /// The AI may ask to see and control screens (VNC). Apart from the
+    /// rest: a screen can show customers' personal data, and the image
+    /// goes to the AI's provider.
+    pub screen: bool,
+    /// How long a task the user let in lasts, in minutes.
+    pub task_minutes: u32,
 }
 
 impl Default for McpPrefs {
@@ -118,7 +124,13 @@ impl Default for McpPrefs {
             "journalctl",
             "systemctl status", // shell
         ];
-        Self { enabled: false, teams: Default::default(), read_commands: read.map(str::to_owned).to_vec() }
+        Self {
+            enabled: false,
+            teams: Default::default(),
+            read_commands: read.map(str::to_owned).to_vec(),
+            screen: false,
+            task_minutes: 15,
+        }
     }
 }
 
