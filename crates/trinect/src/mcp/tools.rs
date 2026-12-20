@@ -33,6 +33,19 @@ pub const MAX_LINES: usize = 2000;
 /// a redirection or a substitution.
 const CHAINS: [&str; 9] = [";", "|", "&", ">", "<", "`", "$(", "\n", "\r"];
 
+/// Options that make a reading command of the default list write:
+/// `journalctl` deletes, rotates or moves the journal with them.
+const WRITING_OPTIONS: [&str; 8] = [
+    "--vacuum",
+    "--rotate",
+    "--flush",
+    "--sync",
+    "--relinquish-var",
+    "--smart-relinquish-var",
+    "--setup-keys",
+    "--update-catalog",
+];
+
 /// `tools/list`: name, description and input schema of each tool, in the
 /// language of the preferences.
 pub fn definitions() -> Vec<Value> {
@@ -167,13 +180,17 @@ pub fn timeout_arg(arguments: &Value) -> std::time::Duration {
 }
 
 /// `executar_comando` runs it without asking: the command starts with an
-/// entry of `allowed` as a whole word and chains nothing.
+/// entry of `allowed` as a whole word, chains nothing and has no option
+/// that writes.
 pub fn reads_only(command: &str, allowed: &[String]) -> bool {
     let command = command.trim();
     if command.is_empty() || CHAINS.iter().any(|chain| command.contains(chain)) {
         return false;
     }
     let words: Vec<&str> = command.split_whitespace().collect();
+    if words.iter().any(|word| WRITING_OPTIONS.iter().any(|option| word.starts_with(option))) {
+        return false;
+    }
     allowed.iter().any(|entry| {
         let entry: Vec<&str> = entry.split_whitespace().collect();
         !entry.is_empty() && words.starts_with(&entry)
@@ -412,6 +429,8 @@ mod tests {
             "systemctl restart nginx",
             "lsblk",
             "ls\nreboot",
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
             "",
         ] {
             assert!(!reads_only(command, &allowed), "{command}");
