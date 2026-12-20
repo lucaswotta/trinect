@@ -27,6 +27,8 @@ cargo test --workspace
 
 Teste que depende de caminho, separador ou plataforma precisa passar nos dois sistemas; use `cfg` quando a regra for de um só. Correção de bug traz teste de regressão na suíte existente, de preferência contra os servidores falsos de `crates/trinect-rfb/tests` e `crates/trinect-ssh/tests` (`sftp_fake.rs` para o SFTP).
 
+Todo bloco `unsafe` tem antes um comentário `// SAFETY:` que diz por que a chamada é segura. O clippy recusa o bloco sem ele (`undocumented_unsafe_blocks`, no `Cargo.toml` da raiz).
+
 O CI também roda `cargo deny check` (avisos do RustSec, licenças e origens das dependências, configurados em `deny.toml`). Dependência com licença fora da lista de `deny.toml` precisa de motivo no pull request.
 
 ## Testes contra OpenSSH
@@ -48,6 +50,19 @@ cargo test -p trinect -- --ignored three_machines_one_down probe_goes_through_th
 ```
 
 Sem `TRINECT_SFTP_MB`, o teste de queda do SFTP transfere 1 GB e precisa de 2 GB livres. Os dois testes do cofre (`cargo test -p trinect -- --ignored vault`) gravam e apagam uma entrada no Secret Service da sessão.
+
+## Espaço em disco
+
+O perfil `dev` compila as dependências sem informação de debug (`[profile.dev.package."*"]` no `Cargo.toml` da raiz). Os crates do workspace mantêm o debug completo. Medido no Windows em 20/12/2026, depois de `cargo build` e `cargo test --workspace --no-run`, o `target/` ocupa 7,1 GB, contra 9,8 GB com debug em tudo.
+
+O fuzz é um workspace separado e tem o próprio `fuzz/target/`, que o `cargo clean` da raiz não apaga:
+
+```bash
+cargo clean
+cargo clean --manifest-path fuzz/Cargo.toml
+```
+
+O teste de queda do SFTP sem `TRINECT_SFTP_MB` precisa de mais 2 GB livres (veja Testes contra OpenSSH).
 
 ## Commits
 
