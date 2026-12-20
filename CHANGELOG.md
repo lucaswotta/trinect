@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Alterado
 
+- Terminal: a saída de uma aba em segundo plano, ou de uma coluna minimizada, não redesenha mais a janela. A aba mostra tudo o que chegou quando volta a ficar visível, como o VNC já fazia.
 - O app pede ao driver de vídeo que economize memória em vez de reservar blocos grandes para desempenho. No Windows com DirectX 12, ao abrir, a memória privada caiu de 388 MB para 250 MB e a memória de vídeo dedicada de 192 MB para 88 MB.
 
 ### Corrigido

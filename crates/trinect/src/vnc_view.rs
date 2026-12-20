@@ -1,15 +1,16 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::PoisonError;
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
-    TextureHandle, TextureOptions, Vec2, ViewportCommand, ViewportId,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use trinect_rfb::{Changes, Framebuffer, Input, Screen, Session, keysym};
 
 use crate::grab::KeyboardGrab;
 use crate::keyboard::{ReleaseTap, modifier_changes, shortcut_keysym, special_keysym};
+use crate::shown::Shown;
 use crate::vnc_files::VncFiles;
 
 const WHEEL_UP: u8 = 1 << 3;
@@ -24,27 +25,6 @@ struct RemoteCursor {
 /// transparent.
 fn shows_anything(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0)
-}
-
-/// The pass and window that last drew a screen, shared with the session
-/// task: a new frame repaints only a screen someone sees, so tabs in the
-/// background and minimized columns cost no repaint. The texture catches
-/// up from the framebuffer's accumulated changes when it is drawn again.
-#[derive(Clone, Default)]
-pub struct Shown(Arc<Mutex<Option<(ViewportId, u64)>>>);
-
-impl Shown {
-    fn mark(&self, ctx: &egui::Context) {
-        let drawn = (ctx.viewport_id(), ctx.cumulative_pass_nr());
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(drawn);
-    }
-
-    /// The window that drew the screen in its last finished pass, or in
-    /// the one running now.
-    pub fn viewport(&self, ctx: &egui::Context) -> Option<ViewportId> {
-        let (viewport, pass) = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
-        (pass + 1 >= ctx.cumulative_pass_nr_for(viewport)).then_some(viewport)
-    }
 }
 
 /// Remote screen widget: keeps the texture in sync with the framebuffer,
@@ -1097,20 +1077,6 @@ mod tests {
         assert_eq!((origin, image.size), ([1, 0], [1, 1]));
         let (origin, image) = texture_patch(&fb, rect, 1);
         assert_eq!((origin, image.size), ([5, 1], [3, 2]));
-    }
-
-    #[test]
-    fn only_a_screen_drawn_in_the_last_pass_asks_for_repaint() {
-        let ctx = egui::Context::default();
-        let shown = Shown::default();
-        assert_eq!(shown.viewport(&ctx), None, "never drawn");
-        ctx.run_ui(RawInput::default(), |ui| shown.mark(ui.ctx())).textures_delta.clear();
-        assert_eq!(shown.viewport(&ctx), Some(ViewportId::ROOT));
-        // Idle: no pass ran since, the screen is still the one in sight.
-        assert_eq!(shown.viewport(&ctx), Some(ViewportId::ROOT));
-        // Another tab drawn in its place.
-        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
-        assert_eq!(shown.viewport(&ctx), None);
     }
 
     #[test]
