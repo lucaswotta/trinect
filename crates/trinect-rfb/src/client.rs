@@ -321,6 +321,7 @@ pub struct Session {
     /// Shape of the remote cursor; `None` until the server sends one.
     pub cursor: Arc<Mutex<Option<Cursor>>>,
     rect_counts: Arc<Mutex<BTreeMap<i32, u64>>>,
+    pause: Arc<Pause>,
     input: mpsc::UnboundedSender<Vec<u8>>,
     files: mpsc::UnboundedSender<FileCommand>,
     next_transfer: AtomicU64,
@@ -330,6 +331,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// Stops asking for new frames while the screen is out of sight, and
+    /// asks for the whole screen once it is back. The link stays checked
+    /// and comes back after a drop as before.
+    pub fn set_paused(&self, paused: bool) {
+        let was = self.pause.paused.swap(paused, Ordering::Relaxed);
+        if was && !paused {
+            self.pause.resumed.notify_one();
+        }
+    }
+
     /// Queues an input event; dropped while reconnecting or once the session
     /// has ended, which the caller learns through `Event`.
     pub fn send(&self, input: Input) {
@@ -388,6 +399,43 @@ struct Shared {
     framebuffer: Arc<Mutex<Framebuffer>>,
     cursor: Arc<Mutex<Option<Cursor>>>,
     rect_counts: Arc<Mutex<BTreeMap<i32, u64>>>,
+    pause: Arc<Pause>,
+}
+
+/// Whether frames are asked for, and whether one is owed: an update came
+/// while paused and the next request was held back.
+#[derive(Default)]
+struct Pause {
+    paused: AtomicBool,
+    owed: AtomicBool,
+    resumed: Notify,
+}
+
+impl Pause {
+    /// After an update: holds the next request back while paused. `true`
+    /// when it goes now. A resume between the two loads sends it here,
+    /// so it is never held with nobody left to send it.
+    fn after_update(&self) -> bool {
+        if !self.paused.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.owed.store(true, Ordering::Relaxed);
+        !self.paused.load(Ordering::Relaxed) && self.owed.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Asks for the whole screen when the session resumes with a frame owed.
+async fn resume(pause: &Pause, framebuffer: &Mutex<Framebuffer>, requests: &mpsc::UnboundedSender<Vec<u8>>) {
+    loop {
+        pause.resumed.notified().await;
+        if pause.owed.swap(false, Ordering::Relaxed) {
+            let full = {
+                let fb = lock(framebuffer);
+                Rect { x: 0, y: 0, width: fb.width(), height: fb.height() }
+            };
+            let _ = requests.send(update_request(false, full));
+        }
+    }
 }
 
 struct Handshake {
@@ -447,6 +495,7 @@ fn start(
         framebuffer: Arc::new(Mutex::new(Framebuffer::new(handshake.width, handshake.height))),
         cursor: Arc::new(Mutex::new(None)),
         rect_counts: Arc::new(Mutex::new(BTreeMap::new())),
+        pause: Arc::new(Pause::default()),
     };
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (files_tx, files_rx) = mpsc::unbounded_channel();
@@ -459,6 +508,7 @@ fn start(
         framebuffer: Arc::clone(&shared.framebuffer),
         cursor: Arc::clone(&shared.cursor),
         rect_counts: Arc::clone(&shared.rect_counts),
+        pause: Arc::clone(&shared.pause),
         input: input_tx,
         files: files_tx,
         next_transfer: AtomicU64::new(1),
@@ -1127,6 +1177,7 @@ async fn run_connection(
         error = watchdog(started, &last_received, &requests_tx, dead_after) => Err(error),
         result = files::run(files, tight_files, file_link) => result,
         () = pace => Ok(()),
+        () = resume(&shared.pause, &shared.framebuffer, &requests_tx) => Ok(()),
     }
 }
 
@@ -1277,6 +1328,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 on_event(Event::FramebufferUpdated);
                 if outcome.cursor_changed {
                     on_event(Event::CursorChanged);
+                }
+                if !shared.pause.after_update() {
+                    continue;
                 }
                 match next_request {
                     NextRequest::Now(requests) => {
@@ -1452,6 +1506,35 @@ fn ensure_inside(framebuffer: &Mutex<Framebuffer>, rect: Rect) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_screen_owes_its_frame_until_it_resumes() {
+        let pause = Pause::default();
+        assert!(pause.after_update(), "not paused: the next frame is asked at once");
+        pause.paused.store(true, Ordering::Relaxed);
+        assert!(!pause.after_update(), "paused: held back");
+        assert!(pause.owed.load(Ordering::Relaxed));
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let framebuffer = Mutex::new(Framebuffer::new(4, 3));
+        let (requests, mut sent) = mpsc::unbounded_channel();
+        runtime.block_on(async {
+            let resuming = resume(&pause, &framebuffer, &requests);
+            tokio::pin!(resuming);
+            let wait = Duration::from_millis(50);
+            assert!(tokio::time::timeout(wait, &mut resuming).await.is_err());
+            assert!(sent.try_recv().is_err(), "nothing while paused");
+            pause.paused.store(false, Ordering::Relaxed);
+            pause.resumed.notify_one();
+            assert!(tokio::time::timeout(wait, &mut resuming).await.is_err());
+            // The whole screen, not incremental.
+            assert_eq!(
+                sent.try_recv().unwrap(),
+                update_request(false, Rect { x: 0, y: 0, width: 4, height: 3 })
+            );
+            assert!(!pause.owed.load(Ordering::Relaxed));
+        });
+    }
 
     #[test]
     fn the_reader_waits_once_the_file_queue_is_full() {

@@ -1645,6 +1645,18 @@ impl Trinect {
         }
     }
 
+    /// A screen no window drew in the last pass asks for no frames until it
+    /// is drawn again: a tab in the background, a minimized column.
+    fn pause_hidden_screens(&self, ctx: &egui::Context) {
+        for (_, tab) in self.sessions.iter() {
+            if let TabState::Open(session) = &tab.state
+                && let Some((vnc, view)) = &session.vnc
+            {
+                vnc.set_paused(view.shown.viewport(ctx).is_none());
+            }
+        }
+    }
+
     /// The wall shown in place of the Catalog, if it is not in a window.
     fn shown_wall(&self) -> Option<&OpenWall> {
         self.walls.iter().find(|wall| Some(wall.number) == self.wall_shown && wall.window.is_none())
@@ -5013,6 +5025,7 @@ impl eframe::App for Trinect {
             Some(id) => self.session_tab_ui(ui, id, &mut click, numbers, false),
         }
         self.session_windows_ui(&ctx, &mut click);
+        self.pause_hidden_screens(&ctx);
         self.wall_windows_ui(&ctx, &mut click);
         // After the windows too: a tab moved out keeps its SFTP column.
         self.save_sftp_pin();
