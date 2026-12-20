@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use super::screen;
 use crate::catalog::{Catalog, Connection};
 use crate::i18n::t;
-use crate::prefs::McpPrefs;
 
 pub const LIST_CONNECTIONS: &str = "listar_conexoes";
 pub const OPEN_CONNECTION: &str = "abrir_conexao";
@@ -365,17 +364,11 @@ pub fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
     arguments.get(name).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Team groups stay out until the user lets each team in.
-pub fn in_scope(catalog: &Catalog, connection: &Connection, prefs: &McpPrefs) -> bool {
-    catalog.team_of(&connection.folder).is_none_or(|team| prefs.teams.contains(&team.id))
-}
-
-/// `listar_conexoes`: the connections in scope that match `filtro` in
+/// `listar_conexoes`: the connections that match `filtro` in
 /// name, address, group or tags; `session` tells the state of the tab
 /// open for a connection, if any.
 pub fn list_connections(
     catalog: &Catalog,
-    prefs: &McpPrefs,
     arguments: &Value,
     session: impl Fn(&str) -> Option<&'static str>,
 ) -> Value {
@@ -383,7 +376,6 @@ pub fn list_connections(
     let entries: Vec<Value> = catalog
         .connections
         .iter()
-        .filter(|connection| in_scope(catalog, connection, prefs))
         .map(|connection| (connection, catalog.folder_label(&connection.folder)))
         .filter(|(connection, group)| {
             filter.as_deref().is_none_or(|filter| {
@@ -398,21 +390,15 @@ pub fn list_connections(
     data(&json!({ "conexoes": entries }))
 }
 
-/// The connection in scope named by `wanted`: its id, or its name
+/// The connection named by `wanted`: its id, or its name
 /// ignoring case when only one has it.
-pub fn find_connection<'a>(
-    catalog: &'a Catalog,
-    prefs: &McpPrefs,
-    wanted: &str,
-) -> Result<&'a Connection, String> {
-    let in_scope = |connection: &&Connection| in_scope(catalog, connection, prefs);
-    if let Some(connection) = catalog.get(wanted).filter(in_scope) {
+pub fn find_connection<'a>(catalog: &'a Catalog, wanted: &str) -> Result<&'a Connection, String> {
+    if let Some(connection) = catalog.get(wanted) {
         return Ok(connection);
     }
     let named: Vec<&Connection> = catalog
         .connections
         .iter()
-        .filter(in_scope)
         .filter(|connection| connection.name.trim().eq_ignore_ascii_case(wanted.trim()))
         .collect();
     match named.as_slice() {
@@ -425,18 +411,13 @@ pub fn find_connection<'a>(
     }
 }
 
-/// The connection in scope at `host`, for an address the AI typed that
+/// The connection at `host`, for an address the AI typed that
 /// the catalog already has, with its credentials.
-pub fn connection_at<'a>(
-    catalog: &'a Catalog,
-    prefs: &McpPrefs,
-    host: &str,
-    user: &str,
-) -> Option<&'a Connection> {
+pub fn connection_at<'a>(catalog: &'a Catalog, host: &str, user: &str) -> Option<&'a Connection> {
     let mut at_host = catalog
         .connections
         .iter()
-        .filter(|connection| in_scope(catalog, connection, prefs) && connection.services.ssh)
+        .filter(|connection| connection.services.ssh)
         .filter(|connection| connection.host.eq_ignore_ascii_case(host));
     let first = at_host.next()?;
     if user.is_empty() || first.ssh.user == user {
@@ -491,7 +472,7 @@ mod tests {
         let mut catalog = Catalog::default();
         catalog.connections.push(connection("a", "PDV 224501", "Loja 224"));
         catalog.normalize();
-        let result = list_connections(&catalog, &McpPrefs::default(), &Value::Null, |_| Some("open"));
+        let result = list_connections(&catalog, &Value::Null, |_| Some("open"));
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("suporte") && !text.contains("id_pdv"), "{text}");
         let entry = &listed(&result)["conexoes"][0];
@@ -510,8 +491,7 @@ mod tests {
             .push(Connection { host: "10.0.0.7".into(), ..connection("b", "Balança", "Loja 230") });
         catalog.normalize();
         let names = |filter: &str| -> Vec<String> {
-            let result =
-                list_connections(&catalog, &McpPrefs::default(), &json!({ "filtro": filter }), |_| None);
+            let result = list_connections(&catalog, &json!({ "filtro": filter }), |_| None);
             listed(&result)["conexoes"]
                 .as_array()
                 .unwrap()
@@ -532,18 +512,14 @@ mod tests {
         catalog.connections.push(connection("b", "Concentrador", "Loja 224"));
         catalog.connections.push(connection("c", "Concentrador", "Loja 230"));
         catalog.normalize();
-        let prefs = McpPrefs::default();
-        assert_eq!(find_connection(&catalog, &prefs, "a").unwrap().id, "a");
-        assert_eq!(find_connection(&catalog, &prefs, "pdv 224501").unwrap().id, "a");
-        let ambiguous = find_connection(&catalog, &prefs, "Concentrador").unwrap_err();
+        assert_eq!(find_connection(&catalog, "a").unwrap().id, "a");
+        assert_eq!(find_connection(&catalog, "pdv 224501").unwrap().id, "a");
+        let ambiguous = find_connection(&catalog, "Concentrador").unwrap_err();
         assert!(ambiguous.contains("b, c"), "{ambiguous}");
-        assert!(find_connection(&catalog, &prefs, "Balança").is_err());
-        assert_eq!(
-            connection_at(&catalog, &prefs, "192.0.2.10", "suporte").map(|c| c.id.as_str()),
-            Some("a")
-        );
-        assert!(connection_at(&catalog, &prefs, "192.0.2.10", "root").is_none());
-        assert!(connection_at(&catalog, &prefs, "192.0.2.99", "").is_none());
+        assert!(find_connection(&catalog, "Balança").is_err());
+        assert_eq!(connection_at(&catalog, "192.0.2.10", "suporte").map(|c| c.id.as_str()), Some("a"));
+        assert!(connection_at(&catalog, "192.0.2.10", "root").is_none());
+        assert!(connection_at(&catalog, "192.0.2.99", "").is_none());
     }
 
     #[test]
@@ -565,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_reading_command_runs_without_asking_only_alone() {
-        let allowed = McpPrefs::default().read_commands;
+        let allowed = crate::prefs::McpPrefs::default().read_commands;
         for command in ["df -h", "uptime", "tail -n 50 /var/log/syslog", "systemctl status nginx", " ls "] {
             assert!(reads_only(command, &allowed), "{command}");
         }
@@ -604,19 +580,12 @@ mod tests {
     }
 
     #[test]
-    fn team_connections_stay_out_until_the_team_is_let_in() {
+    fn team_connections_are_in_reach_without_a_setting() {
         let mut catalog = Catalog::default();
         catalog.teams.push(toml::from_str("id = \"suporte\"\nname = \"Suporte\"\nsrc = \"/x\"").unwrap());
         let part = Catalog { connections: vec![connection("t", "Servidor", "")], ..Catalog::default() };
         crate::team::attach(&mut catalog, "suporte", &part);
-        let count = |prefs: &McpPrefs| {
-            listed(&list_connections(&catalog, prefs, &Value::Null, |_| None))["conexoes"]
-                .as_array()
-                .unwrap()
-                .len()
-        };
-        assert_eq!(count(&McpPrefs::default()), 0);
-        let prefs = McpPrefs { teams: ["suporte".to_owned()].into(), ..McpPrefs::default() };
-        assert_eq!(count(&prefs), 1);
+        let listed = listed(&list_connections(&catalog, &Value::Null, |_| None));
+        assert_eq!(listed["conexoes"].as_array().unwrap().len(), 1);
     }
 }

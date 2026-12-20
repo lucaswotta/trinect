@@ -133,9 +133,7 @@ impl Trinect {
                     .iter()
                     .filter_map(|(_, tab)| Some((tab.connection.as_deref()?, tab_state(tab))))
                     .collect();
-                tools::list_connections(&self.catalog, &self.prefs.mcp, &arguments, |id| {
-                    open.get(id).copied()
-                })
+                tools::list_connections(&self.catalog, &arguments, |id| open.get(id).copied())
             }
             tools::OPEN_CONNECTION => match self.mcp_open(ctx, &arguments) {
                 Ok(tab) => {
@@ -145,8 +143,7 @@ impl Trinect {
                 Err(text) => tools::error(text),
             },
             tools::LIST_SESSIONS => {
-                let tabs: Vec<TabId> =
-                    self.sessions.iter().map(|(tab, _)| tab).filter(|&tab| self.mcp_reaches(tab)).collect();
+                let tabs: Vec<TabId> = self.sessions.iter().map(|(tab, _)| tab).collect();
                 let sessions: Vec<Value> = tabs.into_iter().map(|tab| self.mcp_session_entry(tab)).collect();
                 tools::data(&json!({ "sessoes": sessions }))
             }
@@ -786,13 +783,9 @@ impl Trinect {
             address.map(|address| QuickTarget::parse(address).ok_or_else(|| t!("mcp-address-invalid")));
         let quick = quick.transpose()?;
         let connection = match (tools::string_arg(arguments, "conexao"), &quick) {
-            (Some(wanted), _) => {
-                Some(tools::find_connection(&self.catalog, &self.prefs.mcp, wanted)?.clone())
-            }
+            (Some(wanted), _) => Some(tools::find_connection(&self.catalog, wanted)?.clone()),
             // An address the catalog has opens with its credentials.
-            (None, Some(target)) => {
-                tools::connection_at(&self.catalog, &self.prefs.mcp, &target.host, &target.user).cloned()
-            }
+            (None, Some(target)) => tools::connection_at(&self.catalog, &target.host, &target.user).cloned(),
             (None, None) => return Err(t!("mcp-open-what")),
         };
         if let Some(connection) = connection {
@@ -872,19 +865,9 @@ impl Trinect {
             None => self.sessions.active(),
         };
         match (tab, given) {
-            (Some(tab), _) if self.mcp_reaches(tab) => Ok(tab),
+            (Some(tab), _) => Ok(tab),
             (_, Some(_)) => Err(t!("mcp-session-gone")),
             (_, None) => Err(t!("mcp-no-current-session")),
-        }
-    }
-
-    /// A tab of a team connection the user has not let in stays out of
-    /// sight, as the connection does.
-    fn mcp_reaches(&self, tab: TabId) -> bool {
-        let Some(tab) = self.sessions.get(tab) else { return false };
-        match tab.connection.as_deref().and_then(|id| self.catalog.get(id)) {
-            Some(connection) => tools::in_scope(&self.catalog, connection, &self.prefs.mcp),
-            None => true,
         }
     }
 
@@ -1111,18 +1094,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_a_team_not_let_in_stays_out_of_sight() {
+    fn a_tab_of_a_team_is_in_reach_without_a_setting() {
         let (mut app, tab) = app_with_pdv();
         app.catalog.teams.push(toml::from_str("id = \"suporte\"\nname = \"Suporte\"\nsrc = \"/x\"").unwrap());
         let part =
             crate::catalog::Catalog { connections: app.catalog.connections.clone(), ..Default::default() };
         app.catalog.connections.clear();
         crate::team::attach(&mut app.catalog, "suporte", &part);
-        assert_eq!(call(&mut app, tools::CURRENT_SESSION, json!({}))["isError"], true);
         let listed: Value =
             serde_json::from_str(text(&call(&mut app, tools::LIST_SESSIONS, json!({})))).unwrap();
-        assert_eq!(listed["sessoes"], json!([]));
-        app.prefs.mcp.teams.insert("suporte".into());
+        assert_eq!(listed["sessoes"].as_array().unwrap().len(), 1);
         let entry: Value =
             serde_json::from_str(text(&call(&mut app, tools::CURRENT_SESSION, json!({})))).unwrap();
         assert_eq!(entry["sessao"], tab.number());

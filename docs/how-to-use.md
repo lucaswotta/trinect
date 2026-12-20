@@ -134,7 +134,7 @@ On GNOME Wayland the app asks the compositor to inhibit the system shortcuts whi
 
 An AI client with MCP (Claude Code, Claude Desktop or another) opens and works the machines of the catalog through the Trinect window, which shows everything it does. Passwords, keys and the vault stay in Trinect: the AI gets only the result.
 
-1. In Settings > AI (MCP), check "Let an AI client use Trinect over MCP". While it is off, the window opens no local channel and `trinect mcp` exits explaining how to turn it on.
+1. In Settings > MCP, check "Let an AI client use Trinect over MCP". While it is off, the window opens no local channel and `trinect mcp` exits explaining how to turn it on.
 2. Set up the client once. The Settings pane shows the command with the path of the installed app.
 
 Claude Code:
@@ -161,7 +161,7 @@ Claude Desktop, in `claude_desktop_config.json`:
 
 `trinect mcp` passes each call to the open window over a local channel that only takes the user who owns the window: the `trinect-mcp-<user>` named pipe on Windows, `trinect-mcp.sock` in the user's runtime folder on Linux. With Trinect closed only `listar_conexoes` answers, reading the catalog from disk; the other tools ask to open Trinect.
 
-While a client is connected, the top of the window shows "Claude is using Trinect" (or the name the client gives). The connections of a team catalog stay out of the AI's reach until the team is let in under Settings > AI (MCP).
+While a client is connected, the top of the window shows "Claude is using Trinect" (or the name the client gives). With MCP on, the AI reaches every connection of the catalog, team ones included.
 
 | Tool | What it does |
 |---|---|
@@ -170,7 +170,7 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | `sessao_atual` | The tab in front: connection, services, state, notes, tags and group. For "look at this machine" without an IP or name. |
 | `listar_sessoes` / `fechar_sessao` | Open tabs with the state of SSH, SFTP and VNC; closes a tab by its number. |
 | `resumo_maquina` | Host, uptime and disk of the session's machine. |
-| `executar_comando` | Runs a command on an SSH channel of its own, outside the user's terminal, and returns output, errors and exit code (up to 64 KB, the end; 60 s by default, up to 600 s). Reading commands from the list in Settings > AI (MCP) (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), without `;`, `\|`, `&`, `>`, `<`, backtick, `$(` or a line break, run at once. The others ask for Allow, showing the machine, the exact command and its dangerous words; "Allow for this session" lets the next ones through when they have no dangerous word or `sudo`. |
+| `executar_comando` | Runs a command on an SSH channel of its own, outside the user's terminal, and returns output, errors and exit code (up to 64 KB, the end; 60 s by default, up to 600 s). Reading commands from the `read_commands` list of the `[mcp]` section of `preferences.toml` (`df`, `uptime`, `ls`, `cat`, `head`, `tail`, `grep`, `ps`, `free`, `journalctl`, `systemctl status`), without `;`, `\|`, `&`, `>`, `<`, backtick, `$(` or a line break, run at once. The others ask for Allow, showing the machine, the exact command and its dangerous words; "Allow for this session" lets the next ones through when they have no dangerous word or `sudo`. |
 | `executar_comando_salvo` | Runs a Saved command of the connection, with its variables filled in, by the same rule as `executar_comando`; those marked to confirm always ask for Allow. |
 | `terminal_ler` / `terminal_digitar` | Reads the text of the tab's terminal; types in it (asks for Allow). |
 | `aguardar` | Waits for a text to show up in the terminal, up to a time limit. |
@@ -183,6 +183,6 @@ While a client is connected, the top of the window shows "Claude is using Trinec
 | `tela_digitar` / `tela_tecla` | Text and combinations (Enter, F1 to F24, Ctrl+Alt+Del, Alt+Tab). |
 | `iniciar_tarefa` / `concluir_tarefa` | Asks to let in a task with a description and what it uses (screen, commands, files); ends it with a summary. |
 
-Seeing and controlling screens is a setting of its own under Settings > AI (MCP), off by default: a screen can show customers' personal data, and the image goes to the AI's provider. With it on, each screen still asks to be let in, and each click or key of the AI asks for Allow. A screen in "View only" refuses the AI's mouse and keyboard.
+Seeing and controlling screens is a setting of its own under Settings > MCP, off by default: a screen can show customers' personal data, and the image goes to the AI's provider. With it on, each screen still asks to be let in, and each click or key of the AI asks for Allow. A screen in "View only" refuses the AI's mouse and keyboard.
 
-A task let in lets the AI use what it asked for (screen, commands, files) without further questions on that tab, until `concluir_tarefa`, the time limit under Settings > AI (MCP) (15 minutes by default) or Stop, in the bar at the top. A command with a dangerous word or `sudo` still asks for Allow. With the AI in control, the screen gets a border; a click or key of the user on the screen pauses the task until Resume.
+A task let in lets the AI use what it asked for (screen, commands, files) without further questions on that tab, until `concluir_tarefa`, the time limit `task_minutes` in `preferences.toml` (15 minutes by default) or Stop, in the bar at the top. A command with a dangerous word or `sudo` still asks for Allow. With the AI in control, the screen gets a border; a click or key of the user on the screen pauses the task until Resume.
