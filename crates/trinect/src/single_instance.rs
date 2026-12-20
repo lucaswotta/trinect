@@ -176,21 +176,27 @@ fn listen(endpoint: &str, runtime: &Handle) -> std::io::Result<Incoming> {
     runtime.spawn(async move {
         let mut server = first;
         loop {
-            if let Err(error) = server.connect().await {
-                log::warn!("instance.stopped {endpoint:?}: {error}");
-                return;
-            }
-            let client = server;
-            // The next instance exists before this one is read, so a start
-            // that comes meanwhile finds the pipe.
-            server = match ServerOptions::new().reject_remote_clients(true).create(&endpoint) {
-                Ok(server) => server,
+            let connected = server.connect().await;
+            // The next instance exists before this one is read or dropped,
+            // so the pipe never disappears and a start that comes meanwhile
+            // finds it.
+            let next = match ServerOptions::new().reject_remote_clients(true).create(&endpoint) {
+                Ok(next) => next,
                 Err(error) => {
                     log::warn!("instance.stopped {endpoint:?}: {error}");
                     return;
                 }
             };
-            tokio::spawn(receive(client, send.clone(), Arc::clone(&shared_window)));
+            let client = std::mem::replace(&mut server, next);
+            match connected {
+                Ok(()) => {
+                    tokio::spawn(receive(client, send.clone(), Arc::clone(&shared_window)));
+                }
+                // A start that wrote and closed between the instance's
+                // creation and `connect` (ERROR_NO_DATA): its command line
+                // is lost, the pipe goes on.
+                Err(error) => log::warn!("instance.connect {endpoint:?}: {error}"),
+            }
         }
     });
     Ok(Incoming { received, window })
@@ -239,9 +245,11 @@ fn listen(endpoint: &std::path::Path, runtime: &Handle) -> std::io::Result<Incom
                 Ok((stream, _)) => {
                     tokio::spawn(receive(stream, send.clone(), Arc::clone(&shared_window)));
                 }
+                // Too many open files, for one: the listener stays, and a
+                // later start gets through once it clears.
                 Err(error) => {
-                    log::warn!("instance.stopped {endpoint:?}: {error}");
-                    return;
+                    log::warn!("instance.accept {endpoint:?}: {error}");
+                    tokio::time::sleep(ROUND_PAUSE).await;
                 }
             }
         }
