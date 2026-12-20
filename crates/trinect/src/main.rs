@@ -119,6 +119,8 @@ fn main() -> ExitCode {
     if !args.is_empty() {
         // Without a console of its own the app writes the version and the
         // argument errors to the console it was started from.
+        // SAFETY: AttachConsole takes a process id and fails harmlessly
+        // when the parent has no console.
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(
                 windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,

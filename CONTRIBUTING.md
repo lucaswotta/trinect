@@ -27,6 +27,8 @@ cargo test --workspace
 
 Teste que depende de caminho, separador ou plataforma precisa passar nos dois sistemas; use `cfg` quando a regra for de um só. Correção de bug traz teste de regressão na suíte existente, de preferência contra os servidores falsos de `crates/trinect-rfb/tests` e `crates/trinect-ssh/tests` (`sftp_fake.rs` para o SFTP).
 
+Todo bloco `unsafe` tem antes um comentário `// SAFETY:` que diz por que a chamada é segura. O clippy recusa o bloco sem ele (`undocumented_unsafe_blocks`, no `Cargo.toml` da raiz).
+
 O CI também roda `cargo deny check` (avisos do RustSec, licenças e origens das dependências, configurados em `deny.toml`). Dependência com licença fora da lista de `deny.toml` precisa de motivo no pull request.
 
 ## Testes contra OpenSSH
