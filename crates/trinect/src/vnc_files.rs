@@ -80,6 +80,31 @@ pub struct VncFiles {
     notices: Vec<(Kind, String)>,
     /// The system window of "Enviar arquivos…", while open.
     picking: Option<Picked>,
+    /// The folder of the session's SFTP column, set by the app each frame:
+    /// files this server cannot take go there instead.
+    pub sftp_dir: Option<String>,
+    /// Files dropped or pasted on the screen for the SFTP column to send.
+    for_sftp: Vec<PathBuf>,
+}
+
+/// Where files dropped or pasted on the screen go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    Vnc,
+    Sftp(String),
+    Unsupported,
+    Refused,
+}
+
+/// VNC when the server moves files; otherwise the SFTP of the same
+/// session, if it has one; otherwise the reason it cannot.
+fn route(offer: Offer, sftp_dir: Option<&str>) -> Route {
+    match (offer, sftp_dir) {
+        (Offer::Available(_) | Offer::Ready(_), _) => Route::Vnc,
+        (Offer::Unknown | Offer::Refused, Some(dir)) => Route::Sftp(dir.to_string()),
+        (Offer::Unknown, None) => Route::Unsupported,
+        (Offer::Refused, None) => Route::Refused,
+    }
 }
 
 impl Default for VncFiles {
@@ -100,7 +125,14 @@ impl VncFiles {
             download_dir: sftp::download_dir(),
             notices: Vec::new(),
             picking: None,
+            sftp_dir: None,
+            for_sftp: Vec::new(),
         }
+    }
+
+    /// The files the SFTP column is to send, taken once.
+    pub fn take_for_sftp(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.for_sftp)
     }
 
     pub fn take_notices(&mut self) -> Vec<(Kind, String)> {
@@ -208,10 +240,11 @@ impl VncFiles {
 
     /// Sends `paths` to the folder shown, or says why it cannot.
     pub fn send(&mut self, session: &Session, paths: Vec<PathBuf>) {
-        match self.offer {
-            Offer::Unknown => return self.notices.push((Kind::Warn, t!("vnc-files-unsupported"))),
-            Offer::Refused => return self.notices.push((Kind::Warn, t!("vnc-files-refused"))),
-            Offer::Available(_) | Offer::Ready(_) => {}
+        match route(self.offer, self.sftp_dir.as_deref()) {
+            Route::Sftp(_) => return self.for_sftp.extend(paths),
+            Route::Unsupported => return self.notices.push((Kind::Warn, t!("vnc-files-unsupported"))),
+            Route::Refused => return self.notices.push((Kind::Warn, t!("vnc-files-refused"))),
+            Route::Vnc => {}
         }
         let (files, folders): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| !path.is_dir());
@@ -314,10 +347,11 @@ impl VncFiles {
         }
         if hovering {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
-            let text = match self.offer {
-                Offer::Available(_) | Offer::Ready(_) => t!("vnc-files-drop", folder = self.folder_label()),
-                Offer::Refused => t!("vnc-files-refused"),
-                Offer::Unknown => t!("vnc-files-unsupported"),
+            let text = match route(self.offer, self.sftp_dir.as_deref()) {
+                Route::Vnc => t!("vnc-files-drop", folder = self.folder_label()),
+                Route::Sftp(dir) => t!("vnc-files-drop-sftp", folder = dir),
+                Route::Refused => t!("vnc-files-refused"),
+                Route::Unsupported => t!("vnc-files-unsupported"),
             };
             let layer = egui::LayerId::new(
                 egui::Order::Foreground,
@@ -364,16 +398,20 @@ impl VncFiles {
                 }
             });
         });
-        match self.offer {
-            Offer::Unknown => {
+        match route(self.offer, self.sftp_dir.as_deref()) {
+            Route::Sftp(dir) => {
+                components::note_box(ui, Icon::Info, &t!("vnc-files-via-sftp", folder = dir));
+                return;
+            }
+            Route::Unsupported => {
                 components::note_box(ui, Icon::Info, &t!("vnc-files-unsupported"));
                 return;
             }
-            Offer::Refused => {
+            Route::Refused => {
                 components::note_box(ui, Icon::Info, &t!("vnc-files-refused"));
                 return;
             }
-            Offer::Available(_) | Offer::Ready(_) => {}
+            Route::Vnc => {}
         }
         ui.horizontal(|ui| {
             let parent = self.folder.as_ref().filter(|folder| !folder.is_empty()).map(|folder| {
@@ -677,6 +715,16 @@ pub fn clipboard_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_take_vnc_then_the_sessions_sftp_then_say_why_not() {
+        let ready = Offer::Ready(Channel::UltraVnc);
+        assert_eq!(route(ready, Some("/home/pdv")), Route::Vnc, "a server that moves files keeps them");
+        assert_eq!(route(Offer::Unknown, Some("/home/pdv")), Route::Sftp("/home/pdv".into()));
+        assert_eq!(route(Offer::Refused, Some("/tmp")), Route::Sftp("/tmp".into()));
+        assert_eq!(route(Offer::Unknown, None), Route::Unsupported);
+        assert_eq!(route(Offer::Refused, None), Route::Refused);
+    }
 
     #[test]
     fn remote_paths_read_as_windows_writes_them() {

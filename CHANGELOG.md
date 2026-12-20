@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Adicionado
 
+- Arquivos soltos ou colados (Ctrl+V) na tela VNC de um servidor sem transferência de arquivos (RealVNC, x11vnc) vão pelo SFTP da mesma conexão, para a pasta aberta na coluna SFTP, com a fila e o progresso do SFTP. O destaque de soltar e o painel de arquivos dizem o destino.
 - Chaves de host em lote: com "Chave de host nova" em "Perguntar", a revisão do "Executar em várias" oferece "Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote", sem mudar a configuração. A pergunta de chave ganha "Confiar nas N da fila" quando várias máquinas perguntam ao mesmo tempo, como ao abrir um grupo ou um mural. Cada chave aceita vai para o log, e uma chave diferente da gravada continua bloqueando.
 - Executar em várias: "Escolher em" aceita vários grupos de uma vez, com filtro por nome e "Marcar todos". A lista mostra as conexões separadas por grupo, e uma máquina que está num grupo e num subgrupo marcados roda uma vez só. O menu do catálogo ganhou "Executar em várias…" para o catálogo inteiro, com todos os grupos marcados.
 - Links `trinect://open?host=…`: um botão ou link em outro sistema abre a máquina numa aba do Trinect. Máquina do catálogo abre com as credenciais e os ajustes dela, ou vai para a aba já aberta; máquina fora do catálogo abre a conexão rápida preenchida, sem conectar. Link com senha, chave ou token é recusado. O instalador do Windows e o `.deb` registram o esquema. Formato e exemplos no guia.
@@ -13,6 +14,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 ### Alterado
 
 - O mural aceita até 12 telas (antes 9). Numa tela Full HD, as 12 ficam em 4 × 3 sem rolar.
+- Nova conexão: o campo Host aceita `usuário@host:porta`, que vai para host, usuário e porta (porta 5900–5999 vai para o VNC), e Enter salva e conecta. Num grupo com credencial padrão, criar e abrir uma máquina pede só o IP e Enter.
 - (+) da barra de abas: "Nova conexão…" fica fixo abaixo da lista que rola, sempre visível. ↓ depois da última conexão chega nele, e o atalho de nova conexão (Ctrl+N) abre o editor direto.
 - "Onde fica o catálogo", no menu do catálogo, abre a pasta de configuração no gerenciador de arquivos em vez de só mostrar o caminho. Se a pasta não abrir, o aviso traz o erro e o caminho.
 - SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
