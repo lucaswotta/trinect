@@ -1,4 +1,4 @@
-﻿//! App preferences, in their own TOML file next to the catalog.
+//! App preferences, in their own TOML file next to the catalog.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ pub struct Preferences {
     pub layout: Layout,
     /// Size of the interface in percent, one of `UI_SCALES`.
     pub ui_scale: u16,
-    /// The layout a connection keeps ("Fixar layout desta conexÃ£o"), by
+    /// The layout a connection keeps ("Fixar layout desta conexão"), by
     /// connection id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_layouts: BTreeMap<String, PinnedLayout>,

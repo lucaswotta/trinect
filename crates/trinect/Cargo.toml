@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "trinect"
 description = "Your remote access that brings VNC, SSH and SFTP together in one window"
 version.workspace = true
