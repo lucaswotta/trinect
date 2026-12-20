@@ -129,3 +129,40 @@ From the command line, `trinect --open-link "<link>"` does the same.
 ## 8. Keyboard capture on GNOME Wayland
 
 On GNOME Wayland the app asks the compositor to inhibit the system shortcuts while the remote screen holds the keyboard. At the first capture GNOME asks whether to allow it; accept so that Alt+Tab and Super reach the remote machine. Without it, the other keys still go to the remote screen.
+
+## 9. AI over MCP
+
+An AI client with MCP (Claude Code, Claude Desktop or another) opens and works the machines of the catalog through the Trinect window, which shows everything it does. Passwords, keys and the vault stay in Trinect: the AI gets only the result.
+
+1. In Settings > AI (MCP), check "Let an AI client use Trinect over MCP". While it is off, the window opens no local channel and `trinect mcp` exits explaining how to turn it on.
+2. Set up the client once. The Settings pane shows the command with the path of the installed app.
+
+Claude Code:
+
+```bash
+claude mcp add trinect -- trinect mcp
+```
+
+On Windows, with the installer's path:
+
+```powershell
+claude mcp add trinect -- "C:\Program Files\Trinect\trinect.exe" mcp
+```
+
+Claude Desktop, in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "trinect": { "command": "C:\\Program Files\\Trinect\\trinect.exe", "args": ["mcp"] }
+  }
+}
+```
+
+`trinect mcp` passes each call to the open window over a local channel that only takes the user who owns the window: the `trinect-mcp-<user>` named pipe on Windows, `trinect-mcp.sock` in the user's runtime folder on Linux. With Trinect closed only `listar_conexoes` answers, reading the catalog from disk; the other tools ask to open Trinect.
+
+While a client is connected, the top of the window shows "Claude is using Trinect" (or the name the client gives). The connections of a team catalog stay out of the AI's reach until the team is let in under Settings > AI (MCP).
+
+| Tool | What it does |
+|---|---|
+| `listar_conexoes` | Catalog connections: id, name, group, address, services, tags, notes and the state of the open tab. No password or key. |

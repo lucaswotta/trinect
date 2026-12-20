@@ -129,3 +129,40 @@ Pela linha de comando, `trinect --open-link "<link>"` faz o mesmo.
 ## 8. Captura de teclado no GNOME Wayland
 
 No GNOME Wayland, o app pede ao compositor para inibir os atalhos do sistema enquanto a tela remota tem o teclado. Na primeira captura o GNOME pergunta se permite; aceite para que Alt+Tab e Super cheguem à máquina remota. Sem a permissão, as outras teclas continuam indo para a tela remota.
+
+## 9. IA pelo MCP
+
+Um cliente de IA com MCP (Claude Code, Claude Desktop ou outro) abre e opera as máquinas do catálogo pela janela do Trinect, que mostra tudo o que ele faz. Senhas, chaves e o cofre ficam no Trinect: a IA recebe só o resultado.
+
+1. Em Configurações > IA (MCP), marque "Deixar um cliente de IA usar o Trinect por MCP". Desligado, a janela não abre o canal local e `trinect mcp` sai explicando como ligar.
+2. Configure o cliente uma vez. A tela de Configurações mostra o comando com o caminho do app instalado.
+
+Claude Code:
+
+```bash
+claude mcp add trinect -- trinect mcp
+```
+
+No Windows, com o caminho do instalador:
+
+```powershell
+claude mcp add trinect -- "C:\Program Files\Trinect\trinect.exe" mcp
+```
+
+Claude Desktop, em `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "trinect": { "command": "C:\\Program Files\\Trinect\\trinect.exe", "args": ["mcp"] }
+  }
+}
+```
+
+`trinect mcp` repassa cada chamada à janela aberta por um canal local que só aceita o usuário dono da janela: pipe nomeado `trinect-mcp-<usuário>` no Windows, `trinect-mcp.sock` na pasta de runtime do usuário no Linux. Com o Trinect fechado, só `listar_conexoes` responde, lendo o catálogo do disco; as outras ferramentas pedem para abrir o Trinect.
+
+Enquanto um cliente está conectado, o topo da janela mostra "Claude está usando o Trinect" (ou o nome que o cliente informa). As conexões de um catálogo de equipe ficam fora do alcance da IA até a equipe ser liberada em Configurações > IA (MCP).
+
+| Ferramenta | O que faz |
+|---|---|
+| `listar_conexoes` | Conexões do catálogo: id, nome, grupo, endereço, serviços, tags, observações e o estado da aba aberta. Sem senha nem chave. |

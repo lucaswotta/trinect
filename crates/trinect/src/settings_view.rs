@@ -363,10 +363,57 @@ impl SettingsView {
                 self.data_ui(ui);
                 self.team_ui(ui, runtime, catalog);
             }
+            Pane::Ai => ai_ui(ui, prefs, catalog),
             Pane::Updates => updates_ui(ui, prefs),
             Pane::About => self.about_ui(ui, prefs),
         }
     }
+}
+
+/// "IA (MCP)": MCP on or off, how to set up a client, and the teams the
+/// AI may reach.
+fn ai_ui(ui: &mut egui::Ui, prefs: &mut Preferences, catalog: &Catalog) {
+    components::section_title(ui, &t!("mcp-settings-title"));
+    components::note(ui, &t!("mcp-settings-note"));
+    ui.add_space(style::SPACE_3);
+    components::checkbox(ui, &mut prefs.mcp.enabled, t!("mcp-settings-enabled"));
+    ui.add_space(style::SPACE_3);
+    ui.label(t!("mcp-settings-setup"));
+    let command = mcp_setup_command();
+    // The path of the app may be long: the command wraps over its own lines.
+    let text = egui::RichText::new(&command).font(egui::FontId::monospace(style::TEXT_MONO));
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
+    if ui.add(components::ghost(t!("mcp-settings-copy")).icon(Icon::Copy).small()).clicked() {
+        ui.ctx().copy_text(command);
+    }
+    ui.add_space(style::SPACE_4);
+    components::section_title(ui, &t!("mcp-settings-teams"));
+    components::note(ui, &t!("mcp-settings-teams-hint"));
+    ui.add_space(style::SPACE_2);
+    if catalog.teams.is_empty() {
+        components::note(ui, &t!("mcp-settings-no-teams"));
+    }
+    for team in &catalog.teams {
+        let mut allowed = prefs.mcp.teams.contains(&team.id);
+        components::checkbox(ui, &mut allowed, team.name.clone());
+        if allowed {
+            prefs.mcp.teams.insert(team.id.clone());
+        } else {
+            prefs.mcp.teams.remove(&team.id);
+        }
+    }
+}
+
+/// `claude mcp add` with the path of this copy of the app, which the
+/// Windows installer does not put on the `PATH`.
+fn mcp_setup_command() -> String {
+    let exe = std::env::current_exe().ok().map(|exe| exe.display().to_string());
+    let exe = match exe {
+        Some(exe) if exe.contains(' ') => format!("\"{exe}\""),
+        Some(exe) => exe,
+        None => "trinect".to_owned(),
+    };
+    format!("claude mcp add trinect -- {exe} mcp") // shell
 }
 
 /// "Atualizações": the check, its channel, and what a newer release
@@ -2509,12 +2556,13 @@ pub enum Pane {
     Commands,
     Connection,
     Catalog,
+    Ai,
     Updates,
     About,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 9] = [
+    pub const ALL: [Pane; 10] = [
         Pane::Appearance,
         Pane::Session,
         Pane::Terminal,
@@ -2522,6 +2570,7 @@ impl Pane {
         Pane::Commands,
         Pane::Connection,
         Pane::Catalog,
+        Pane::Ai,
         Pane::Updates,
         Pane::About,
     ];
@@ -2535,6 +2584,7 @@ impl Pane {
             Pane::Commands => t!("settings-pane-commands"),
             Pane::Connection => t!("settings-pane-connection"),
             Pane::Catalog => t!("settings-pane-catalog"),
+            Pane::Ai => t!("settings-pane-ai"),
             Pane::Updates => t!("settings-pane-updates"),
             Pane::About => t!("settings-pane-about"),
         }

@@ -85,6 +85,19 @@ pub struct Preferences {
     /// Unix seconds of the last check at opening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_checked: Option<u64>,
+    pub mcp: McpPrefs,
+}
+
+/// "IA (MCP)": what an AI client may do through `trinect mcp`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpPrefs {
+    /// Off, the window opens no channel and `trinect mcp` exits.
+    pub enabled: bool,
+    /// Ids of the teams whose connections the AI may see and open; the
+    /// others stay out.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub teams: std::collections::BTreeSet<String>,
 }
 
 /// A session window in interface points: its size, and its place on the
@@ -190,6 +203,7 @@ impl Default for Preferences {
             update_check: true,
             update_channel: crate::update::Channel::Stable,
             update_checked: None,
+            mcp: McpPrefs::default(),
         }
     }
 }
@@ -570,6 +584,7 @@ mod tests {
             update_check: false,
             update_channel: crate::update::Channel::Pre,
             update_checked: Some(1_765_000_000),
+            mcp: McpPrefs { enabled: true, teams: ["suporte".to_owned()].into() },
         };
         let text = toml::to_string_pretty(&prefs).unwrap();
         assert!(text.contains("host_keys = \"accept-new\""), "{text}");

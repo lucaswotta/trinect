@@ -91,12 +91,9 @@ pub fn session_dir() -> PathBuf {
 }
 
 /// Removes the edit folders of Trinect processes that are gone, which a
-/// forced exit leaves behind with their copies. Only Linux tells through
-/// `/proc` whether a process runs; the runtime folder is emptied at logout.
+/// forced exit leaves behind with their copies. Where the system does not
+/// tell whether a process runs, the folders stay.
 fn remove_stale(base: &Path) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -105,13 +102,46 @@ fn remove_stale(base: &Path) {
             .and_then(|name| name.strip_prefix(EDIT_PREFIX)?.split('-').next()?.parse::<u32>().ok());
         if let Some(pid) = pid
             && pid != std::process::id()
-            && !Path::new("/proc").join(pid.to_string()).exists()
+            && process_runs(pid) == Some(false)
         {
             // Best effort: a folder of another user in a shared /tmp is not
             // ours to remove, and the sticky bit refuses it.
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Whether the process `pid` runs, as `/proc` tells on Linux.
+#[cfg(target_os = "linux")]
+fn process_runs(pid: u32) -> Option<bool> {
+    Some(Path::new("/proc").join(pid.to_string()).exists())
+}
+
+/// Whether the process `pid` runs. One that is gone but still held open
+/// by another program has an exit code; one of another user that refuses
+/// to open runs.
+#[cfg(windows)]
+fn process_runs(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked before use and closed once read.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return Some(GetLastError() == ERROR_ACCESS_DENIED);
+        }
+        let mut code = 0u32;
+        let read = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        Some(read == 0 || code == STILL_ACTIVE as u32)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn process_runs(_pid: u32) -> Option<bool> {
+    None
 }
 
 /// Creates `path` for the user alone, failing when it exists: a folder
@@ -400,16 +430,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn folders_of_ended_processes_are_removed() {
         let base = std::env::temp_dir().join(format!("trinect-edit-stale-{}", std::process::id()));
-        // A pid above the kernel's limit never runs.
-        let ended = base.join(format!("{EDIT_PREFIX}4194305-0"));
+        // Above Linux's limit, and a multiple of 4 as Windows ids are: no
+        // process has it.
+        let ended = base.join(format!("{EDIT_PREFIX}4294967292-0"));
         let running = base.join(format!("{EDIT_PREFIX}{}-0", std::process::id()));
         for dir in [&ended, &running] {
             std::fs::create_dir_all(dir.join("0")).unwrap();
         }
+        assert_eq!(process_runs(std::process::id()), Some(true));
         remove_stale(&base);
         assert!(!ended.exists());
         assert!(running.exists());

@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 trinect-rfb.workspace = true
 trinect-ssh.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-std"] }
 # glow is the renderer tried last, when wgpu cannot start on the GPU.
 eframe = { version = "0.37", features = ["glow"] }
 raw-window-handle = "0.6"
@@ -80,6 +80,8 @@ windows = { version = "0.62", features = [
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Adicionado
 
+- IA pelo MCP: `trinect mcp` é um servidor MCP por stdio que repassa as chamadas à janela aberta, por um canal local que só aceita o usuário dono da janela. Liga em Configurações > IA (MCP), desligado por padrão; desligado, a janela não abre o canal. `listar_conexoes` lista o catálogo sem senhas nem chaves, também com a janela fechada. O topo da janela mostra "Claude está usando o Trinect" enquanto um cliente está conectado. Conexões de equipe ficam fora até a equipe ser liberada.
 - Vários murais abertos ao mesmo tempo, cada um na sua aba ("Mural 1", "Mural 2"), com taxa, telas e janela próprias. "Abrir no mural" escolhe entre um mural novo e um aberto com espaço, e fechar um mural desconecta só as telas dele. O cabeçalho mostra o consumo do mural e, com mais de um, o total.
 - Arquivos soltos ou colados (Ctrl+V) na tela VNC de um servidor sem transferência de arquivos (RealVNC, x11vnc) vão pelo SFTP da mesma conexão, para a pasta aberta na coluna SFTP, com a fila e o progresso do SFTP. O destaque de soltar e o painel de arquivos dizem o destino.
 - Chaves de host em lote: com "Chave de host nova" em "Perguntar", a revisão do "Executar em várias" oferece "Aceitar e gravar as chaves de host de máquinas nunca acessadas, só neste lote", sem mudar a configuração. A pergunta de chave ganha "Confiar nas N da fila" quando várias máquinas perguntam ao mesmo tempo, como ao abrir um grupo ou um mural. Cada chave aceita vai para o log, e uma chave diferente da gravada continua bloqueando.
@@ -26,6 +27,8 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Corrigido
 
+- No Windows, as pastas de edição e de arraste do SFTP que um Trinect encerrado à força deixava no `%TEMP%` são apagadas na próxima abertura, como já acontecia no Linux.
+- Recebimento de arquivo pelo VNC: a gravação no disco sai da tarefa da sessão, e a fila entre a rede e o disco tem limite de 64 mensagens (2 MiB). Um disco lento não atrasa mais as atualizações da tela nem acumula o arquivo na memória.
 - Verificar tudo e atualizar as imagens: uma máquina com tela que não responde à verificação de portas aparece no aviso do fim da rodada como "fora do ar na verificação", em vez de ficar sem imagem e sem explicação. Uma tela que não manda a primeira imagem a tempo ganha mais uma tentativa, e a falha do cofre ao ler a senha vai para o log da imagem.
 - Executar em várias: com centenas de máquinas, a revisão listava todos os nomes numa frase só, que passava da janela e escondia a ordem, a confirmação e os botões. A frase passa a citar cinco máquinas e "e mais N", "Ver todas" mostra a lista por grupo com rolagem, e as etapas rolam dentro da altura da janela, com os botões sempre à vista.
 - Windows: o app não abria em computadores cujo driver Vulkan falha ao ser carregado; só abria com a variável de ambiente `VK_ICD_FILENAMES=none`. O wgpu carregava o Vulkan antes do DirectX 12 e o preferia, e a falha do driver acontecia antes de o app tentar outro modo de desenho. No Windows o app passa a desenhar só por DirectX 12 e não carrega mais o Vulkan; a variável deixa de ser necessária. `WGPU_BACKEND=vulkan` volta ao Vulkan.
