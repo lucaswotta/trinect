@@ -4,6 +4,10 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ## [Não lançado]
 
+### Adicionado
+
+- Links `trinect://open?host=…`: um botão ou link em outro sistema abre a máquina numa aba do Trinect. Máquina do catálogo abre com as credenciais e os ajustes dela, ou vai para a aba já aberta; máquina fora do catálogo abre a conexão rápida preenchida, sem conectar. Link com senha, chave ou token é recusado. O instalador do Windows e o `.deb` registram o esquema. Formato e exemplos no guia.
+
 ### Alterado
 
 - SSH: "Chave de host nova" (Configurações > Conexão) passa a vir em "Aceitar e gravar". A chave de uma máquina nunca acessada é gravada sem pergunta, como o `StrictHostKeyChecking=accept-new` do OpenSSH; chave diferente da gravada continua bloqueando. Quem tem as preferências da 1.0 ou da 1.1 passa para "Aceitar e gravar" uma vez, ao abrir a 1.2.0; quem escolher "Perguntar" depois disso continua com "Perguntar". A chave RSA-AES do VNC continua sendo perguntada.
