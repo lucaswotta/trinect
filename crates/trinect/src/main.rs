@@ -2290,7 +2290,9 @@ impl Trinect {
             }
             CatalogAction::Wall(ids) => self.ask_wall(&ids),
             CatalogAction::Multi(folder) => {
-                let source = multi_view::Source::Group(folder);
+                let groups =
+                    folder.map_or_else(|| multi_view::ssh_groups(&self.catalog), |folder| vec![folder]);
+                let source = multi_view::Source::Groups(groups);
                 let sessions = self.open_sessions();
                 self.multi = Some(multi_view::MultiWizard::new(source, None, &self.catalog, &sessions));
             }

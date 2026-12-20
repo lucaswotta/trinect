@@ -76,7 +76,8 @@ pub enum CatalogAction {
     /// Open the picked connections in the wall.
     Wall(Vec<String>),
     /// "Executar em várias" with the SSH connections of a group.
-    Multi(String),
+    /// "Executar em várias" on a group, or on the whole catalog.
+    Multi(Option<String>),
     CancelCheck,
     /// Sync the team catalog with this id now.
     SyncTeam(String),
@@ -816,6 +817,10 @@ impl CatalogView {
                 if ui.add_enabled(!running && has_vnc, screens).clicked() {
                     *action = Some(CatalogAction::CheckScreens(None));
                 }
+                let multi = menu_item(t!("multi-group-menu")).icon(Icon::Many);
+                if ui.add_enabled(catalog.connections.iter().any(|c| c.services.ssh), multi).clicked() {
+                    *action = Some(CatalogAction::Multi(None));
+                }
                 let cancel = menu_item(t!("catalog-check-cancel-menu")).icon(Icon::X);
                 if ui.add_enabled(running, cancel).clicked() {
                     *action = Some(CatalogAction::CancelCheck);
@@ -1265,7 +1270,7 @@ impl CatalogView {
         }
         let multi = menu_item(t!("multi-group-menu")).icon(Icon::Many);
         if ui.add_enabled(inside.iter().any(|c| c.services.ssh), multi).clicked() {
-            *action = Some(CatalogAction::Multi(folder.to_string()));
+            *action = Some(CatalogAction::Multi(Some(folder.to_string())));
         }
         let wall = menu_item(t!("team-wall-group")).icon(Icon::Wall);
         if ui.add_enabled(inside.iter().any(|c| c.services.vnc), wall).clicked() {
@@ -2745,7 +2750,7 @@ fn team_group_menu(
     }
     let multi = menu_item(t!("multi-group-menu")).icon(Icon::Many);
     if ui.add_enabled(inside.iter().any(|c| c.services.ssh), multi).clicked() {
-        *action = Some(CatalogAction::Multi(folder.to_string()));
+        *action = Some(CatalogAction::Multi(Some(folder.to_string())));
     }
     let wall = menu_item(t!("team-wall-group")).icon(Icon::Wall);
     if ui.add_enabled(inside.iter().any(|c| c.services.vnc), wall).clicked() {

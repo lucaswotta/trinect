@@ -42,9 +42,17 @@ multi-step-review = Revisão
 multi-step-result = Resultado
 multi-pick-in = Escolher em
 multi-source-sessions = Sessões abertas
-multi-source-group = Grupo { $name }
+multi-source-groups = Grupos
 multi-all-open = Todas as abertas
-multi-all-group = Todas do grupo
+multi-all-groups = Todas dos grupos
+multi-groups-filter = Filtrar grupos
+multi-groups-all = Marcar todos
+multi-groups-none = Desmarcar todos
+multi-groups-marked = { $count ->
+    [0] nenhum grupo marcado
+    [one] 1 grupo marcado
+   *[other] { $count } grupos marcados
+}
 multi-none = Nenhuma
 multi-no-ssh = Nenhuma conexão com SSH aqui.
 multi-picked = { $count ->

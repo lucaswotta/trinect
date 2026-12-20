@@ -6,6 +6,7 @@ Mudanças do Trinect por versão, no formato de [Keep a Changelog](https://keepa
 
 ### Adicionado
 
+- Executar em várias: "Escolher em" aceita vários grupos de uma vez, com filtro por nome e "Marcar todos". A lista mostra as conexões separadas por grupo, e uma máquina que está num grupo e num subgrupo marcados roda uma vez só. O menu do catálogo ganhou "Executar em várias…" para o catálogo inteiro, com todos os grupos marcados.
 - Links `trinect://open?host=…`: um botão ou link em outro sistema abre a máquina numa aba do Trinect. Máquina do catálogo abre com as credenciais e os ajustes dela, ou vai para a aba já aberta; máquina fora do catálogo abre a conexão rápida preenchida, sem conectar. Link com senha, chave ou token é recusado. O instalador do Windows e o `.deb` registram o esquema. Formato e exemplos no guia.
 
 ### Alterado
